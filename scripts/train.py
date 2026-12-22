@@ -69,6 +69,8 @@ def main():
                     help="cpp: the C++ simulator on threads (csim/, build with csim/build.sh); py: the Python "
                          "reference simulator in DataLoader processes")
     ap.add_argument("--depth", type=int, default=16, help="--sim cpp: batches rendered ahead")
+    ap.add_argument("--agc-prob", type=float, default=0.0,
+                    help="share of training scenes whose receiver has an AGC (0: a steady IQ stream at constant gain)")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -124,10 +126,11 @@ def main():
             sys.exit("--sim cpp: subnoise._csim is not built (csim/build.sh)")
         ds = loader = sim_cpp.CppStream(seed=args.seed + step, batch=args.batch, threads=args.workers,
                                         depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
-                                        difficulty=0.2, pin_memory=device == "cuda")
+                                        difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
-        ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2)
+        ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,
+                         p_agc=args.agc_prob)
         loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,

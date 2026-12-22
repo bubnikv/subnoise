@@ -170,6 +170,10 @@ SNR500_EASY_FLOOR = 10.0          # the SNR floor at difficulty 0 (it falls to S
 MEAN_IMPAIRMENTS = 1.6
 MAX_IMPAIRMENTS = 4
 P_EMPTY = 0.04                    # no target: the label is empty
+# The receiver's AGC (and its pumping) in this share of scenes. Off by default: the target use is a
+# steady IQ stream at a constant gain, and how DeepCW was trained is unknown. An AGC-capable model (for
+# rig audio) can be trained by raising it.
+P_AGC = 0.0
 
 IMPAIRMENTS: dict[str, float] = {
     "fading": 3.0,       # a Watterson preset (ITU/CCIR, mid/low/high latitude, flutter, NVIS)
@@ -183,7 +187,7 @@ IMPAIRMENTS: dict[str, float] = {
     "impulses": 1.0,     # QRN crashes and/or crackle
     "interferers": 0.6,  # carriers, SSB splatter, RTTY/FT8, radar
     "powerline": 0.3,    # mains-harmonic buzz
-    "receiver": 0.6,     # a harsh receiver: narrow filter, fast AGC, clipping, few ADC bits, blanker
+    "receiver": 0.6,     # a harsh receiver: narrow filter, clipping, few ADC bits, blanker (fast AGC if p_agc)
 }
 
 
@@ -202,11 +206,11 @@ def random_tx(rng: np.random.Generator, kinds: set[str]) -> TxImpairments:
     return tx
 
 
-def benign_receiver(rng: np.random.Generator, pitch_hz: float) -> ReceiverConfig:
+def benign_receiver(rng: np.random.Generator, pitch_hz: float, p_agc: float = P_AGC) -> ReceiverConfig:
     bw = float(np.exp(rng.uniform(np.log(250), np.log(2700))))
     lo = max(50.0, pitch_hz - bw * rng.uniform(0.3, 0.7))
     r = ReceiverConfig(filter_low_hz=lo, filter_high_hz=max(lo + bw, pitch_hz + 100), filter_edge_hz=float(rng.uniform(20, 150)))
-    r.agc = rng.random() < 0.7
+    r.agc = rng.random() < p_agc
     r.agc_attack_ms = float(rng.uniform(1, 10))
     r.agc_decay_ms = float(np.exp(rng.uniform(np.log(150), np.log(2000))))
     r.agc_hang_ms = float(rng.choice([0.0, rng.uniform(50, 500)]))
@@ -217,8 +221,9 @@ def benign_receiver(rng: np.random.Generator, pitch_hz: float) -> ReceiverConfig
     return r
 
 
-def harsh_receiver(rng: np.random.Generator, pitch_hz: float, fs: float) -> ReceiverConfig:
+def harsh_receiver(rng: np.random.Generator, pitch_hz: float, fs: float, p_agc: float = P_AGC) -> ReceiverConfig:
     r = random_receiver(rng, pitch_hz, fs)
+    r.agc = rng.random() < p_agc
     if rng.random() < 0.4:  # a narrow CW filter
         bw = float(rng.uniform(100, 300))
         r.filter_low_hz = pitch_hz - bw * rng.uniform(0.35, 0.65)
@@ -232,8 +237,9 @@ def _impairment_count(rng: np.random.Generator, d: float) -> int:
 
 def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, duration_s: float = 12.0,
                         n_ant: int = 1, center_hz: float = 800.0, snr_range=SNR500_RANGE,
-                        p_empty: float = P_EMPTY, force: set[str] | None = None) -> SceneConfig:
-    """force: impairments to apply regardless of the draw (tests and diagnostics)."""
+                        p_empty: float = P_EMPTY, force: set[str] | None = None, p_agc: float = P_AGC) -> SceneConfig:
+    """force: impairments to apply regardless of the draw (tests and diagnostics); p_agc: the share of
+    scenes whose receiver has an AGC."""
     d = float(np.clip(difficulty, 0.0, 1.0))
     cfg = SceneConfig(duration_s=duration_s, n_ant=n_ant)
     names = list(IMPAIRMENTS)
@@ -298,5 +304,6 @@ def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, durat
         nc.powerline_db = float(rng.uniform(0, 20))
         nc.line_hz = float(rng.choice([50.0, 60.0]))
 
-    cfg.receiver = harsh_receiver(rng, center_hz, cfg.fs) if "receiver" in kinds else benign_receiver(rng, center_hz)
+    cfg.receiver = (harsh_receiver(rng, center_hz, cfg.fs, p_agc) if "receiver" in kinds
+                    else benign_receiver(rng, center_hz, p_agc))
     return cfg

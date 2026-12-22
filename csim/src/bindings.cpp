@@ -234,10 +234,11 @@ NB_MODULE(_csim, m) {
                                            "cochannel", "impulses", "interferers", "powerline", "receiver");
 
     // One sampled scene's parameters (for the sampler's statistics against scene.py).
-    m.def("sample_scene", [](uint64_t seed, double difficulty, uint32_t allowed) {
+    m.def("sample_scene", [](uint64_t seed, double difficulty, uint32_t allowed, double p_agc) {
         Rng rng(seed);
         SamplerCfg cfg;
         cfg.allowed = allowed;
+        cfg.p_agc = p_agc;
         uint32_t kinds = 0;
         const Scene sc = random_scene(rng, difficulty, cfg, &kinds);
         nb::dict d;
@@ -255,11 +256,12 @@ NB_MODULE(_csim, m) {
         d["noisy"] = nc.qrn_rate_hz > 0 || nc.crackle_prob > 0 || !std::isnan(nc.powerline_db) || !nc.carriers.empty() ||
                      !nc.ssb.empty() || !nc.fsk.empty() || !std::isnan(nc.radar_db);
         return d;
-    }, nb::arg("seed"), nb::arg("difficulty"), nb::arg("allowed") = kRenderedImpairments);
+    }, nb::arg("seed"), nb::arg("difficulty"), nb::arg("allowed") = kRenderedImpairments, nb::arg("p_agc") = 0.0);
 
     nb::class_<BatchStream>(m, "BatchStream")
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
-                            int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty) {
+                            int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
+                            double p_agc) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -267,10 +269,11 @@ NB_MODULE(_csim, m) {
             cfg.snr_hi = snr_hi;
             cfg.p_empty = p_empty;
             cfg.allowed = allowed;
+            cfg.p_agc = p_agc;
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
-           nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0)
+           nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

@@ -86,9 +86,9 @@ class CppStream:
 
     def __init__(self, seed: int, batch: int, threads: int, depth: int = 8, duration_s: float = 12.0,
                  n_ant: int = 1, difficulty: float = 1.0, snr_range=(-12.0, 30.0), p_empty: float = 0.04,
-                 pin_memory: bool = False):
+                 pin_memory: bool = False, p_agc: float = 0.0):
         self._s = _csim.BatchStream(seed, batch, threads, depth, duration_s, n_ant, snr_range[0], snr_range[1],
-                                    p_empty, _csim.RENDERED_IMPAIRMENTS, difficulty)
+                                    p_empty, _csim.RENDERED_IMPAIRMENTS, difficulty, p_agc)
         self.pin_memory = pin_memory
 
     @property

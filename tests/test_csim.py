@@ -196,3 +196,12 @@ def test_full_scene_renders_everything():
         cfg = random_scene_config(rng, 1.0, force={"impulses", "interferers", "powerline", "qrm_near"})
         feats, label, _ = sim_cpp.render(cfg, i, rng)
         assert feats.shape == (1, 801, 3) and np.all(np.isfinite(feats))
+
+
+@pytest.mark.parametrize("p", [0.0, 0.5])
+def test_agc_share_is_configurable(p):
+    from subnoise.sim.scene import random_scene_config
+    rng = np.random.default_rng(3)
+    py = np.mean([random_scene_config(rng, 1.0, p_agc=p).receiver.agc for _ in range(2000)])
+    cp = np.mean([C.sample_scene(i, 1.0, p_agc=p)["agc"] for i in range(2000)])
+    assert abs(py - p) < 0.04 and abs(cp - p) < 0.04, (py, cp)

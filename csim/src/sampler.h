@@ -24,6 +24,7 @@ struct SamplerCfg {
     double center_hz = 800.0;
     double snr_lo = -12.0, snr_hi = 30.0;   // SNR500
     double p_empty = 0.04;
+    double p_agc = 0.0;                     // scenes whose receiver has an AGC (scene.py P_AGC)
     uint32_t allowed = kRenderedImpairments;
 };
 

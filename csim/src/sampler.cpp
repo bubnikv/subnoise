@@ -105,13 +105,13 @@ Tx random_tx(Rng &rng, uint32_t kinds) {
     return tx;
 }
 
-Receiver benign_receiver(Rng &rng, double pitch) {
+Receiver benign_receiver(Rng &rng, double pitch, double p_agc) {
     Receiver r;
     const double bw = log_uniform(rng, 250, 2700);
     r.filter_low_hz = std::max(50.0, pitch - bw * rng.uniform(0.3, 0.7));
     r.filter_high_hz = std::max(r.filter_low_hz + bw, pitch + 100);
     r.filter_edge_hz = rng.uniform(20, 150);
-    r.agc = rng.uniform() < 0.7;
+    r.agc = rng.uniform() < p_agc;
     r.agc_attack_ms = rng.uniform(1, 10);
     r.agc_decay_ms = log_uniform(rng, 150, 2000);
     const double hang = rng.uniform(50, 500);
@@ -123,7 +123,7 @@ Receiver benign_receiver(Rng &rng, double pitch) {
     return r;
 }
 
-Receiver harsh_receiver(Rng &rng, double pitch, double fs) {   // random_receiver(), then maybe a narrow filter
+Receiver harsh_receiver(Rng &rng, double pitch, double fs, double p_agc) {   // random_receiver(), then maybe a narrow filter
     Receiver r;
     const double bw = log_uniform(rng, 100, 2700);
     const double lo = std::max(50.0, pitch - bw * rng.uniform(0.3, 0.7));
@@ -131,7 +131,7 @@ Receiver harsh_receiver(Rng &rng, double pitch, double fs) {   // random_receive
     r.filter_low_hz = lo;
     r.filter_high_hz = std::max(hi, pitch + 40);
     r.filter_edge_hz = rng.uniform(10, 150);
-    r.agc = rng.uniform() < 0.8;
+    r.agc = rng.uniform() < 0.8;   // random_receiver's draw; the AGC itself by p_agc below
     r.agc_attack_ms = rng.uniform(0.5, 10);
     r.agc_decay_ms = log_uniform(rng, 50, 2000);
     const double hang = rng.uniform(50, 500);
@@ -141,6 +141,7 @@ Receiver harsh_receiver(Rng &rng, double pitch, double fs) {   // random_receive
     static const int bits[] = {8, 10, 12, 16, 16, 24};
     r.adc_bits = bits[rng.integers(6)];
     r.blanker_threshold = rng.uniform() < 0.15 ? rng.uniform(3, 8) : kNaN;
+    r.agc = rng.uniform() < p_agc;
     if (rng.uniform() < 0.4) {
         const double nbw = rng.uniform(100, 300);
         r.filter_low_hz = pitch - nbw * rng.uniform(0.35, 0.65);
@@ -304,7 +305,8 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         nc.line_hz = rng.uniform() < 0.5 ? 50.0 : 60.0;
     }
 
-    sc.receiver = has(kReceiverHarsh) ? harsh_receiver(rng, cfg.center_hz, sc.fs) : benign_receiver(rng, cfg.center_hz);
+    sc.receiver = has(kReceiverHarsh) ? harsh_receiver(rng, cfg.center_hz, sc.fs, cfg.p_agc)
+                                      : benign_receiver(rng, cfg.center_hz, cfg.p_agc);
     return sc;
 }
 
