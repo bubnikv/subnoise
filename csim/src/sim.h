@@ -117,6 +117,7 @@ struct Scene {
     int n_ant = 1;
     bool has_target = true;
     Station target;
+    std::vector<Station> qrm;              // other CW stations (fit = false)
     Receiver receiver;
 };
 

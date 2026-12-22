@@ -1,0 +1,36 @@
+// sampler.h — random scene configurations, as subnoise/sim/scene.py random_scene_config(): a clean
+// baseline (one station, static channel, benign receiver) plus K ~ Poisson(1.6 d) impairments drawn
+// from a weighted menu without replacement. Part of subnoise.
+#pragma once
+
+#include <cstdint>
+
+#include "sim.h"
+
+namespace csim {
+
+// The impairment menu, in scene.py's order.
+enum Impairment : uint32_t {
+    kFading, kDrift, kChirp, kTxMisc, kCut, kQrmNear, kQrmFar, kCochannel, kImpulses, kInterferers, kPowerline,
+    kReceiverHarsh, kNumImpairments
+};
+
+// The impairments the C++ renderer draws so far (the noise sources come with the next step).
+constexpr uint32_t kRenderedImpairments = ~((1u << kImpulses) | (1u << kInterferers) | (1u << kPowerline)) &
+                                          ((1u << kNumImpairments) - 1);
+
+struct SamplerCfg {
+    double duration_s = 12.0;
+    int n_ant = 1;
+    double center_hz = 800.0;
+    double snr_lo = -12.0, snr_hi = 30.0;   // SNR500
+    double p_empty = 0.04;
+    uint32_t allowed = kRenderedImpairments;
+};
+
+Style random_style(Rng &rng, double wpm_lo, double wpm_hi);
+Channel random_channel(Rng &rng);
+// difficulty in [0, 1]; *kinds (optional) receives the drawn impairments as a bit mask
+Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t *kinds = nullptr);
+
+} // namespace csim

@@ -66,3 +66,36 @@ def render(cfg: SceneConfig, seed: int, rng: np.random.Generator | None = None, 
     if not supported(cfg):
         raise ValueError("the C++ simulator does not render this scene's QRM or noise sources yet")
     return _csim.render(spec(cfg, rng), int(seed), keep_audio)
+
+
+class CppStream:
+    """Training batches from the C++ simulator, rendered on `threads` C++ threads up to `depth` batches
+    ahead of the trainer. Iterating yields (feats [B, n_ant, T, 3], targets, target lengths, SNR500) as
+    torch tensors, the form of subnoise.data.collate. `difficulty` is read when a batch is claimed.
+    The sampler draws only the impairments the C++ renderer has (sim_cpp.rendered_impairments())."""
+
+    def __init__(self, seed: int, batch: int, threads: int, depth: int = 8, duration_s: float = 12.0,
+                 n_ant: int = 1, difficulty: float = 1.0, snr_range=(-12.0, 30.0), p_empty: float = 0.04,
+                 pin_memory: bool = False):
+        self._s = _csim.BatchStream(seed, batch, threads, depth, duration_s, n_ant, snr_range[0], snr_range[1],
+                                    p_empty, _csim.RENDERED_IMPAIRMENTS, difficulty)
+        self.pin_memory = pin_memory
+
+    @property
+    def difficulty(self) -> float:
+        return self._s.difficulty
+
+    @difficulty.setter
+    def difficulty(self, v: float) -> None:
+        self._s.difficulty = float(v)
+
+    def __iter__(self):
+        import torch
+        while True:
+            f, t, n, s = self._s.next()
+            f = torch.from_numpy(f)
+            yield (f.pin_memory() if self.pin_memory else f), torch.from_numpy(t), torch.from_numpy(n), torch.from_numpy(s)
+
+
+def rendered_impairments() -> list[str]:
+    return [k for i, k in enumerate(_csim.IMPAIRMENTS) if (_csim.RENDERED_IMPAIRMENTS >> i) & 1]

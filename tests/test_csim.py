@@ -91,3 +91,64 @@ def test_render_snr_and_label():
     tone = spec[(f > 790) & (f < 810)].sum()
     noise = np.median(spec[(f > 1000) & (f < 1500)]) * np.sum((f > 790) & (f < 810))
     assert tone > 10 * noise
+
+
+def _py_stats(n, d, monkeypatch):
+    import subnoise.sim.scene as sc
+    for k in ("impulses", "interferers", "powerline"):   # the menu the C++ renderer has so far
+        monkeypatch.setitem(sc.IMPAIRMENTS, k, 0.0)
+    rng = np.random.default_rng(5)
+    rows = []
+    for _ in range(n):
+        c = sc.random_scene_config(rng, d)
+        t = c.target
+        rows.append(dict(has_target=t is not None, faded=bool(c.target.channel.paths) if t else None,
+                         cut=(not t.fit) if t else None, n_qrm=len(c.qrm), agc=c.receiver.agc,
+                         bits8=c.receiver.adc_bits == 8, snr=t.snr_db if t else None,
+                         wpm=t.style.wpm if t else None, straight=(t.style.keyer == "straight") if t else None))
+    return rows
+
+
+def _cpp_stats(n, d):
+    rows = []
+    for i in range(n):
+        s = C.sample_scene(1000 + i, d)
+        rows.append(dict(has_target=s["has_target"], faded=s["n_paths"] > 0, cut=not s["fit"], n_qrm=s["n_qrm"],
+                         agc=s["agc"], bits8=s["adc_bits"] == 8, snr=s["snr_db"], wpm=s["wpm"],
+                         straight=s["keyer"] == 2))
+    return rows
+
+
+@pytest.mark.parametrize("d", [0.3, 1.0])
+def test_sampler_matches_python(d, monkeypatch):
+    n = 4000
+    py, cp = _py_stats(n, d, monkeypatch), _cpp_stats(n, d)
+    for key in ("has_target", "faded", "cut", "agc", "bits8", "straight"):
+        a = np.mean([r[key] for r in py if r[key] is not None])
+        b = np.mean([r[key] for r in cp if r[key] is not None])
+        tol = 4 * np.sqrt(max(a * (1 - a), 1e-4) / n * 2) + 0.005
+        assert abs(a - b) < tol, (key, a, b)
+    for key, tol in (("n_qrm", 0.12), ("snr", 0.8), ("wpm", 0.8)):
+        a = np.mean([r[key] for r in py if r[key] is not None])
+        b = np.mean([r[key] for r in cp if r[key] is not None])
+        assert abs(a - b) < tol, (key, a, b)
+
+
+def test_random_message_alphabet():
+    from subnoise.config import CHAR_TO_INDEX
+    for s in range(200):
+        m = C.random_message(s)
+        assert m and all(c in CHAR_TO_INDEX for c in m), m
+
+
+def test_stream_is_deterministic_and_well_formed():
+    a = sim_cpp.CppStream(seed=7, batch=8, threads=1, depth=2)
+    b = sim_cpp.CppStream(seed=7, batch=8, threads=4, depth=6)
+    ia, ib = iter(a), iter(b)
+    for _ in range(3):
+        fa, ta, la, sa = next(ia)
+        fb, tb, lb, sb = next(ib)
+        assert fa.shape == (8, 1, 801, 3)
+        assert int(la.sum()) == ta.numel() and ta.min() >= 0 and ta.max() <= 40
+        assert np.array_equal(fa.numpy(), fb.numpy()) and np.array_equal(ta.numpy(), tb.numpy())
+        assert np.allclose(sa.numpy(), sb.numpy(), equal_nan=True)

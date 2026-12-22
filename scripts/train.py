@@ -65,6 +65,9 @@ def main():
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "none"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--no-compile", action="store_true", help="eager mode (torch.compile is the default)")
+    ap.add_argument("--sim", default="py", choices=["py", "cpp"],
+                    help="py: the Python simulator in DataLoader processes; cpp: the C++ one on threads (csim/)")
+    ap.add_argument("--depth", type=int, default=16, help="--sim cpp: batches rendered ahead")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -114,11 +117,20 @@ def main():
     val = make_fixed_set(args.val_size, seed=12345, duration_s=args.duration, n_ant=args.n_ant, difficulty=1.0)
     quick = QuickBench(overs=args.quick_overs)
 
-    ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2)
-    loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
-                        num_workers=args.workers, collate_fn=collate,
-                        persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,
-                        pin_memory=device == "cuda")
+    if args.sim == "cpp":
+        from subnoise import sim_cpp
+        if not sim_cpp.available():
+            sys.exit("--sim cpp: subnoise._csim is not built (csim/build.sh)")
+        ds = loader = sim_cpp.CppStream(seed=args.seed + step, batch=args.batch, threads=args.workers,
+                                        depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
+                                        difficulty=0.2, pin_memory=device == "cuda")
+        print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
+    else:
+        ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2)
+        loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
+                            num_workers=args.workers, collate_fn=collate,
+                            persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,
+                            pin_memory=device == "cuda")
     ctc = torch.nn.CTCLoss(blank=BLANK_INDEX, zero_infinity=True)
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "none": None}[args.amp]
     scaler = torch.amp.GradScaler(enabled=args.amp == "fp16")

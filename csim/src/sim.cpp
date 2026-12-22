@@ -586,6 +586,7 @@ Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool 
         for (float &v : ch) v = static_cast<float>(rng.normal());
     Rendered r;
     if (sc.has_target) r.label = render_station(sc.target, sc, rng, audio);
+    for (const Station &st : sc.qrm) render_station(st, sc, rng, audio);
     for (auto &ch : audio) receive(ch, sc.fs, sc.receiver);
     r.frames = num_frames(n, f);
     r.bins = f.bin_hi - f.bin_lo;

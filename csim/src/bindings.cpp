@@ -7,7 +7,10 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include "sampler.h"
 #include "sim.h"
+#include "stream.h"
+#include "text.h"
 
 namespace nb = nanobind;
 using namespace csim;
@@ -175,4 +178,62 @@ NB_MODULE(_csim, m) {
     m.def("estimate_duration", [](const std::string &text, nb::dict style) {
         return estimate_duration(text, style_from(style));
     });
+
+    m.def("random_message", [](uint64_t seed) {
+        Rng rng(seed);
+        return random_message(rng);
+    });
+
+    m.attr("RENDERED_IMPAIRMENTS") = kRenderedImpairments;
+    m.attr("IMPAIRMENTS") = nb::make_tuple("fading", "drift", "chirp", "tx_misc", "cut", "qrm_near", "qrm_far",
+                                           "cochannel", "impulses", "interferers", "powerline", "receiver");
+
+    // One sampled scene's parameters (for the sampler's statistics against scene.py).
+    m.def("sample_scene", [](uint64_t seed, double difficulty, uint32_t allowed) {
+        Rng rng(seed);
+        SamplerCfg cfg;
+        cfg.allowed = allowed;
+        uint32_t kinds = 0;
+        const Scene sc = random_scene(rng, difficulty, cfg, &kinds);
+        nb::dict d;
+        d["kinds"] = kinds;
+        d["has_target"] = sc.has_target;
+        d["snr_db"] = sc.target.snr_db;
+        d["wpm"] = sc.target.style.wpm;
+        d["keyer"] = sc.target.style.keyer;
+        d["n_paths"] = sc.target.channel.paths.size();
+        d["n_qrm"] = sc.qrm.size();
+        d["fit"] = sc.target.fit;
+        d["agc"] = sc.receiver.agc;
+        d["adc_bits"] = sc.receiver.adc_bits;
+        return d;
+    }, nb::arg("seed"), nb::arg("difficulty"), nb::arg("allowed") = kRenderedImpairments);
+
+    nb::class_<BatchStream>(m, "BatchStream")
+        .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
+                            int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty) {
+            SamplerCfg cfg;
+            cfg.duration_s = duration_s;
+            cfg.n_ant = n_ant;
+            cfg.snr_lo = snr_lo;
+            cfg.snr_hi = snr_hi;
+            cfg.p_empty = p_empty;
+            cfg.allowed = allowed;
+            new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
+        }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
+           nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
+           nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0)
+        .def("next", [](BatchStream &st) {
+            Batch b;
+            {
+                nb::gil_scoped_release rel;
+                b = st.next();
+            }
+            const size_t B = static_cast<size_t>(b.batch), ntg = b.targets.size();
+            auto feats = to_numpy(std::move(b.feats), {B, static_cast<size_t>(b.n_ant), static_cast<size_t>(b.frames),
+                                                       static_cast<size_t>(b.bins)});
+            return nb::make_tuple(feats, to_numpy(std::move(b.targets), {ntg}), to_numpy(std::move(b.lengths), {B}),
+                                  to_numpy(std::move(b.snr), {B}));
+        }, "-> (features [B, n_ant, frames, 3], targets (concatenated), target lengths [B], SNR500 [B])")
+        .def_prop_rw("difficulty", &BatchStream::difficulty, &BatchStream::set_difficulty);
 }
