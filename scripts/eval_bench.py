@@ -1,0 +1,134 @@
+"""Run a narrow model over the cw_bench condition grid and compare with the baseline CSV.
+
+    python scripts/eval_bench.py --onnx ref/deepcw-engine/model_narrow.onnx --name e04 --groups speed fading
+    python scripts/eval_bench.py --ckpt checkpoints/narrow/best.pt --name run1
+
+Writes runs/eval/<name>.csv (group, condition, snr500_db, payload_chars, payload_errors: the baseline's
+format) and prints SNR500 at payload CER 10 % / 3 % and the top-SNR floor, against the baseline's
+dcw2n (e04 narrow in SDRIAK's pipeline) and v3.
+"""
+import os
+
+for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+import argparse
+import collections
+import csv
+import multiprocessing as mp
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from subnoise.eval.conditions import GROUPS, conditions  # noqa: E402
+from subnoise.eval.decoder import WIDE, Decoder, Stitch  # noqa: E402
+from subnoise.eval.overs import render_over, snr500_amplitude  # noqa: E402
+from subnoise.eval.score import crossing, payload_errors  # noqa: E402
+from subnoise.features import stft_complex  # noqa: E402
+
+BASELINE = ROOT / "engine/experiments/cw_bench/baselines/deepcw_vs_v3_points.csv"
+CONDS = conditions()
+
+
+def render_job(job):
+    ci, seed = job
+    ov = render_over(CONDS[ci], seed)
+    return ci, seed, stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE), ov.payload
+
+
+def load_model(a):
+    import torch
+    if a.onnx:
+        from subnoise.onnx_io import load_reference_onnx
+        return load_reference_onnx(a.onnx, emulate_qdq=True)
+    from subnoise.config import ModelConfig
+    from subnoise.model import NarrowConformer
+    ck = torch.load(a.ckpt, map_location="cpu")
+    m = NarrowConformer(ModelConfig(**{k: v for k, v in ck.get("cfg", {}).items() if k in ModelConfig.__dataclass_fields__}))
+    m.load_state_dict(ck["model"])
+    return m
+
+
+def baseline_points():
+    pts = collections.defaultdict(list)
+    with open(BASELINE) as f:
+        for r in csv.DictReader(f):
+            if r["snr500_db"]:
+                pts[(r["decoder"], r["group"], r["condition"])].append(
+                    (float(r["snr500_db"]), int(r["payload_errors"]) / int(r["payload_chars"])))
+    return pts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--onnx")
+    src.add_argument("--ckpt")
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--groups", nargs="+", default=GROUPS, choices=GROUPS)
+    ap.add_argument("--overs", type=int, default=30, help="overs a point (scaled per group as compare.py)")
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
+    ap.add_argument("--stitch", type=float, nargs=3, default=(1.0, 2.0, 3.0), metavar=("L", "G", "S"))
+    a = ap.parse_args()
+
+    sel = [i for i, c in enumerate(CONDS) if c.group in a.groups]
+    jobs = [(i, s) for i in sel for s in range(max(1, round(a.overs * CONDS[i].overs_scale)))]
+    pool = mp.get_context("fork").Pool(a.workers)      # before torch touches CUDA
+    dec = Decoder(load_model(a), stitch=Stitch(*a.stitch))
+    tot = collections.defaultdict(lambda: [0, 0])      # (ci, snr) -> [chars, errors]
+    t0 = time.time()
+    pending = collections.defaultdict(list)
+    left = collections.Counter(ci for ci, _ in jobs)
+    for ci, seed, S, N, pay in pool.imap_unordered(render_job, jobs, chunksize=2):
+        pending[ci].append((S, N, pay))
+        left[ci] -= 1
+        if left[ci]:
+            continue
+        c = CONDS[ci]
+        mags, meta = [], []
+        for S, N, pay in pending.pop(ci):
+            for snr in c.snrs:
+                mags.append(np.abs(snr500_amplitude(snr) * S + N).astype(np.float32))
+                meta.append((snr, pay))
+        for hyp, (snr, pay) in zip(dec.decode_many(mags), meta):
+            t = tot[(ci, snr)]
+            t[0] += len(pay)
+            t[1] += payload_errors(pay, hyp)
+        print(f"  {c.group}/{c.label}: done ({time.time() - t0:.0f} s)", file=sys.stderr, flush=True)
+    pool.close()
+
+    out = ROOT / "runs/eval" / f"{a.name}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["group", "condition", "decoder", "snr500_db", "payload_chars", "payload_errors"])
+        for (ci, snr), (n, e) in sorted(tot.items()):
+            w.writerow([CONDS[ci].group, CONDS[ci].label, a.name, snr, n, e])
+    print(f"wrote {out}")
+
+    base = baseline_points()
+    print(f"\nSNR500 (dB) at payload CER 10 % and 3 %; floor = CER at the top SNR. "
+          f"{a.name}: {a.overs} overs a point; baseline: 300 (SDRIAK pipeline, L/G/S 1/2/3)")
+    print(f"  {'condition':34s} {a.name + ' 10%':>9s} {'dcw2n':>6s} {'Δ':>5s} {'v3':>6s} | "
+          f"{a.name + ' 3%':>8s} {'dcw2n':>6s} {'Δ':>5s} | {'floor':>6s} {'dcw2n':>6s}")
+    group = None
+    for ci in sel:
+        c = CONDS[ci]
+        if c.group != group:
+            group = c.group
+            print(f"  [{group}]")
+        ours = [(s, tot[(ci, s)][1] / tot[(ci, s)][0]) for s in c.snrs]
+        b = base.get(("dcw2n", c.group, c.label), [])
+        v = base.get(("v3", c.group, c.label), [])
+        x10, b10, v10 = crossing(ours, 0.10), crossing(b, 0.10), crossing(v, 0.10)
+        x3, b3 = crossing(ours, 0.03), crossing(b, 0.03)
+        fl, bfl = ours[-1][1], (sorted(b)[-1][1] if b else float("nan"))
+        print(f"  {c.label:34s} {x10:9.1f} {b10:6.1f} {x10 - b10:+5.1f} {v10:6.1f} | {x3:8.1f} {b3:6.1f} "
+              f"{x3 - b3:+5.1f} | {100 * fl:5.2f}% {100 * bfl:5.2f}%")
+
+
+if __name__ == "__main__":
+    main()

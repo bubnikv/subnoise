@@ -1,0 +1,235 @@
+"""Test overs as SDRIAK's cw_bench keys them (engine/experiments/cw_bench/cw_bench.cpp), rendered as
+3200 Hz audio for the narrow model's front end.
+
+An over is "VVV " + a 12-token payload, keyed with ITU timing (1/3/1/3/7 dits), every run (marks,
+gaps, lead and tail) scaled by 1 + U(-jitter, +jitter), raised-cosine edges of `edge_ms`, `lead_s` of
+noise before and 2 s + `tail_s` after. Fading is cw_bench's: ITU-R F.1487 conditions as two equal
+paths (the second delayed), or one flat path, each a unit-power Gaussian-Doppler process with spread
+B = 2 sigma_f. SNR500 is the carrier (key-down, mean over the fading) over the noise in 500 Hz.
+
+The signal and the noise are returned separately at unit scale, so one over is rendered once and
+mixed at every SNR point: `audio = snr500_amplitude(snr) * signal + noise`. As in cw_bench, the
+text, keying and noise of seed s are the same at every SNR and for every decoder.
+
+Seeds and draws differ from cw_bench's (numpy, not std::mt19937): same distributions, other samples.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ..sim.channel import gaussian_doppler_process
+from ..sim.morse import MORSE
+
+FS = 3200
+CENTER_HZ = 800.0
+
+# ITU-R F.1487 as cw_bench models them: (differential delay ms, Doppler spread Hz), two equal paths.
+ITU = {
+    "good": (0.5, 0.1), "moderate": (1.0, 0.5), "poor": (2.0, 1.0),
+    "lowlat": (6.0, 10.0), "highlat": (3.0, 10.0), "highlat-poor": (7.0, 30.0),
+}
+
+TRAFFIC = ["CQ", "DE", "TEST", "5NN", "TU", "K", "UR", "RST"]
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ALNUM = LETTERS + "0123456789"
+QSO_PREFIXES = ["OK1", "OK2", "OL5", "OM3", "DL1", "DK2", "DJ5", "G3", "G4", "M0", "F5", "F6", "I2", "IK4", "EA3",
+                "EA5", "SP9", "SQ2", "HA5", "HA8", "ON4", "PA3", "LZ1", "YU1", "S5", "9A2", "UA3", "UR5", "LY2",
+                "ES1", "OH2", "SM5", "LA9", "OZ1", "W1", "W6", "K3", "N2", "AA4", "KB9", "VE3", "VE7", "JA1",
+                "JH8", "VK2", "VK3", "ZL1", "PY2", "LU1", "ZS6", "4X4", "UN7", "BV2"]
+QSO_NAMES = ["PETR", "JAN", "PAVEL", "JOHN", "BOB", "HANS", "MIKE", "TOM", "KARL", "IVAN", "LUIS", "MARCO", "JOSE",
+             "PIERRE", "KEN", "OLE", "ANDY", "STEVE"]
+QSO_QTHS = ["PRAGUE", "BRNO", "BERLIN", "LONDON", "PARIS", "ROMA", "WIEN", "MADRID", "OSLO", "WARSAW", "TOKYO",
+            "SYDNEY", "BOSTON", "OTTAWA", "LYON", "MUNICH", "ZAGREB"]
+QSO_RST = ["599", "5NN", "579", "559", "589", "449", "339", "569"]
+
+
+# ---- texts (cw_bench --text payload | letters | random | qso) -----------------------------------
+
+def payload_text(rng: np.random.Generator) -> str:
+    """12 tokens: traffic words or callsign-like (1-2 letters, a digit, 1-3 letters)."""
+    out = []
+    for _ in range(12):
+        if rng.integers(2):
+            out.append(TRAFFIC[rng.integers(len(TRAFFIC))])
+        else:
+            pre = "".join(LETTERS[rng.integers(26)] for _ in range(1 + rng.integers(2)))
+            suf = "".join(LETTERS[rng.integers(26)] for _ in range(1 + rng.integers(3)))
+            out.append(pre + str(rng.integers(10)) + suf)
+    return " ".join(out)
+
+
+def groups_text(rng: np.random.Generator, alphabet: str) -> str:
+    """12 groups of 2-6 characters."""
+    return " ".join("".join(alphabet[rng.integers(len(alphabet))] for _ in range(2 + rng.integers(5)))
+                    for _ in range(12))
+
+
+def _qso_call(rng):
+    return QSO_PREFIXES[rng.integers(len(QSO_PREFIXES))] + "".join(LETTERS[rng.integers(26)]
+                                                                  for _ in range(1 + rng.integers(3)))
+
+
+def qso_text(rng: np.random.Generator) -> str:
+    """Two different parts of a usual exchange: CQ, contest, ragchew, sign-off, QRZ."""
+    me, dx = _qso_call(rng), _qso_call(rng)
+    rst = QSO_RST[rng.integers(len(QSO_RST))]
+    first = int(rng.integers(5))
+    kinds = [first, (first + 1 + int(rng.integers(4))) % 5]
+    parts = []
+    for k in kinds:
+        if k == 0:
+            parts.append(f"CQ CQ DE {me} {me} K")
+        elif k == 1:
+            parts.append(f"{dx} TU 5NN {1 + rng.integers(999):03d} {me}")
+        elif k == 2:
+            parts.append(f"{dx} DE {me} GM TNX FER CALL UR RST {rst} {rst} NAME "
+                         f"{QSO_NAMES[rng.integers(len(QSO_NAMES))]} QTH {QSO_QTHS[rng.integers(len(QSO_QTHS))]} BK")
+        elif k == 3:
+            parts.append(f"R R TNX FER QSO 73 73 {dx} DE {me} SK")
+        else:
+            parts.append(f"QRZ DE {me} {me} TEST")
+    return " ".join(parts)
+
+
+def make_text(kind: str, rng: np.random.Generator) -> str:
+    if kind == "payload":
+        return payload_text(rng)
+    if kind == "letters":
+        return groups_text(rng, LETTERS)
+    if kind == "random":
+        return groups_text(rng, ALNUM)
+    if kind == "qso":
+        return qso_text(rng)
+    raise ValueError(kind)
+
+
+# ---- keying ------------------------------------------------------------------------------------------
+
+def envelope(text: str, wpm: float, jitter: float, lead_s: float, edge_ms: float, rng: np.random.Generator,
+             fs: int = FS) -> np.ndarray:
+    """cw_bench's envelope(): every run x (1 + U(-jitter, jitter)), 2 s of silence after the text,
+    raised-cosine edges by a causal FIR of edge_ms."""
+    dit = 1.2 / wpm * fs
+    runs: list[tuple[int, float]] = []
+
+    def run(n, v):
+        runs.append((int(round(n * (1.0 + rng.uniform(-jitter, jitter)))), v))
+
+    run(lead_s * fs, 0.0)
+    for c in text:
+        if c == " ":
+            run(4 * dit, 0.0)  # + the 3-dit character space = 7
+            continue
+        code = MORSE.get(c)
+        if not code:
+            continue
+        for i, el in enumerate(code):
+            run(3 * dit if el == "-" else dit, 1.0)
+            if i + 1 < len(code):
+                run(dit, 0.0)
+        run(3 * dit, 0.0)
+    run(2.0 * fs, 0.0)
+    e = np.concatenate([np.full(max(n, 0), v, np.float32) for n, v in runs])
+    L = max(1, int(edge_ms * 1e-3 * fs))
+    if L < 3:
+        return e
+    w = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(L) / (L - 1))
+    return (np.convolve(e, w / w.sum())[: e.size]).astype(np.float32)
+
+
+# ---- conditions ------------------------------------------------------------------------------------------
+
+@dataclass
+class Condition:
+    group: str
+    label: str
+    wpm: float = 24.0
+    text: str = "payload"
+    jitter: float = 0.03
+    edge_ms: float = 5.0
+    offset_hz: float = 10.0          # cw_bench's default: the tone 10 Hz from the channel centre
+    fade: str = "none"               # none | itu:<name> | flat:<B>
+    drift_hz_s: float = 0.0
+    chirp: tuple[float, float] | None = None   # (Hz, ms): each key-down starts off and settles back
+    wpm_step: float | None = None    # the text's second half at this speed, after the first's 2 s
+    lead_s: float = 2.0              # compare.py: --lead 2 --tail 6
+    tail_s: float = 6.0
+    snrs: list[float] = field(default_factory=list)
+    overs_scale: float = 1.0
+
+
+def fade_paths(fade: str) -> list[tuple[float, float, float]]:
+    """[(power, spread_hz, delay_ms)]"""
+    if fade == "none":
+        return []
+    kind, _, arg = fade.partition(":")
+    if kind == "itu":
+        d, b = ITU[arg]
+        return [(0.5, b, 0.0), (0.5, b, d)]
+    if kind == "flat":
+        return [(1.0, float(arg), 0.0)]
+    raise ValueError(fade)
+
+
+def snr500_amplitude(snr_db: float, fs: int = FS) -> float:
+    """Tone amplitude for SNR500 against unit-variance real white noise: (a^2/2) / (N0 * 500 Hz) with
+    the one-sided N0 = 2 / fs."""
+    return float(np.sqrt(2000.0 * 10 ** (snr_db / 10) / fs))
+
+
+@dataclass
+class Over:
+    signal: np.ndarray   # float32 [n], unit tone amplitude (mean over the fading)
+    noise: np.ndarray    # float32 [n], unit variance
+    ref: str             # "VVV <payload>"
+    payload: str
+
+
+def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
+    rng = np.random.default_rng([1000, seed])      # text and keying
+    rng_ch = np.random.default_rng([5000, seed])   # fading
+    rng_n = np.random.default_rng([7000, seed])    # noise
+    pay = make_text(c.text, rng)
+    ref = "VVV " + pay
+    if c.wpm_step:
+        cut = ref.find(" ", len(ref) // 2)
+        cut = len(ref) if cut < 0 else cut
+        env = envelope(ref[:cut], c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs)
+        if cut < len(ref):
+            env = np.concatenate([env, envelope(ref[cut + 1:], c.wpm_step, c.jitter, 0.0, c.edge_ms, rng, fs)])
+    else:
+        env = envelope(ref, c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs)
+    env = np.concatenate([env, np.zeros(int(c.tail_s * fs), np.float32)])
+    n = env.size
+    k = np.arange(n, dtype=np.float64)
+
+    # the phase beyond the carrier: a linear drift and, per key-down, a decaying chirp offset
+    f_extra = c.drift_hz_s * k / fs
+    if c.chirp:
+        hz, ms = c.chirp
+        on = env > 0
+        onset = np.flatnonzero(on & ~np.concatenate([[False], on[:-1]]))
+        since = np.full(n, 1e9)
+        if onset.size:
+            last = np.maximum.accumulate(np.where(np.isin(k, onset), k, -1e18))
+            since = np.where(last >= 0, k - last, 1e9)
+        f_extra = f_extra + hz * np.exp(-since / (ms * 1e-3 * fs))
+    phase = 2 * np.pi * ((CENTER_HZ + c.offset_hz) * k + np.cumsum(f_extra) - f_extra) / fs
+
+    paths = fade_paths(c.fade)
+    if not paths:
+        s = env * np.exp(1j * phase)
+    else:
+        s = np.zeros(n, np.complex128)
+        for power, spread, delay_ms in paths:
+            g = gaussian_doppler_process(n, fs, spread, rng_ch).astype(np.complex128)
+            d = delay_ms * 1e-3 * fs
+            kd = k - d
+            env_d = np.interp(kd, k, env, left=0.0)
+            ph_d = np.interp(kd, k, phase, left=0.0)
+            s += np.sqrt(power) * g * env_d * np.exp(1j * ph_d)
+    signal = s.real.astype(np.float32)
+    noise = rng_n.standard_normal(n).astype(np.float32)
+    return Over(signal, noise, ref, pay)

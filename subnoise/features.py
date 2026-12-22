@@ -13,6 +13,12 @@ NOISE_LEVEL_MIN = 1e-5
 
 def stft_magnitude(audio: np.ndarray, cfg: FeatureConfig) -> np.ndarray:
     """|STFT| restricted to the configured bins. audio: [..., samples] -> [..., frames, bins]."""
+    return np.abs(stft_complex(audio, cfg)).astype(np.float32)
+
+
+def stft_complex(audio: np.ndarray, cfg: FeatureConfig) -> np.ndarray:
+    """Complex STFT restricted to the configured bins (linear in the audio, so a signal and its noise
+    can be transformed once and mixed at any SNR). audio: [..., samples] -> [..., frames, bins]."""
     n = cfg.fft_length
     if audio.shape[-1] < n:
         raise ValueError(f"audio too short for fft_length={n}")
@@ -27,7 +33,7 @@ def stft_magnitude(audio: np.ndarray, cfg: FeatureConfig) -> np.ndarray:
     # Direct DFT for the few needed bins is much cheaper than a full rfft.
     k = np.arange(a, b)
     basis = np.exp(-2j * np.pi * np.outer(np.arange(n), k) / n).astype(np.complex64)
-    return np.abs(framed @ basis).astype(np.float32)
+    return (framed @ basis).astype(np.complex64)
 
 
 def normalize(spec: np.ndarray, quantile: float = 0.9) -> np.ndarray:

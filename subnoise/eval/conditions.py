@@ -1,0 +1,63 @@
+"""The cw_bench condition grid of SDRIAK's compare.py (engine/experiments/cw_bench/compare.py), for the
+groups this Python bench can render. Labels match the baseline CSV
+(engine/experiments/cw_bench/baselines/deepcw_vs_v3_points.csv) so results compare cell by cell.
+
+Not here yet: impulse, interference, impulse_repair and the false-text hours (they need the impulse
+and other-station generators), position / position_flat (they need the channelizer's passband).
+"""
+from __future__ import annotations
+
+from .overs import Condition
+
+
+def frange(a: float, b: float, step: float) -> list[float]:
+    out, x = [], a
+    while x <= b + 1e-9:
+        out.append(round(x, 2))
+        x += step
+    return out
+
+
+SNR_AWGN = frange(-12, 20, 1)
+SNR_FADE = frange(-9, 30, 1.5)
+SNR_MID = frange(-9, 20, 1)
+
+TEXTS = [("letters", "letter groups 2–6"), ("random", "alphanumeric groups 2–6"), ("qso", "ham exchanges"),
+         ("payload", "words and calls (default)")]
+
+
+def conditions() -> list[Condition]:
+    c: list[Condition] = []
+    for w in (10, 12, 15, 18, 22, 25, 30, 35, 40, 45):
+        c.append(Condition("speed", f"{w} WPM", wpm=w, snrs=SNR_AWGN))
+    for j in (0.0, 0.03, 0.06, 0.1, 0.15, 0.2, 0.3):
+        c.append(Condition("jitter", f"±{j * 100:.0f} %", jitter=j, snrs=SNR_AWGN))
+    for f in ("none", "itu:good", "itu:moderate", "itu:poor", "itu:lowlat", "itu:highlat", "itu:highlat-poor",
+              "flat:0.1", "flat:0.3", "flat:1", "flat:3", "flat:10"):
+        c.append(Condition("fading", f, fade=f, snrs=SNR_FADE))
+    for w in (12, 35):
+        for f in ("itu:poor", "flat:1", "flat:3"):
+            c.append(Condition("fading_speed", f"{f}, {w} WPM", wpm=w, fade=f, snrs=SNR_FADE))
+    for off in (0, 15, 30, 45, 60):
+        c.append(Condition("offset", f"{off} Hz", offset_hz=off, snrs=SNR_MID, overs_scale=0.6))
+    c += [
+        Condition("keying", "none", snrs=SNR_MID, overs_scale=0.6),
+        Condition("keying", "drift 0.5 Hz/s", drift_hz_s=0.5, snrs=SNR_MID, overs_scale=0.6),
+        Condition("keying", "drift 1 Hz/s", drift_hz_s=1.0, snrs=SNR_MID, overs_scale=0.6),
+        Condition("keying", "drift 2 Hz/s", drift_hz_s=2.0, snrs=SNR_MID, overs_scale=0.6),
+        Condition("keying", "chirp 10 Hz, 20 ms", chirp=(10.0, 20.0), snrs=SNR_MID, overs_scale=0.6),
+        Condition("keying", "chirp 30 Hz, 10 ms", chirp=(30.0, 10.0), snrs=SNR_MID, overs_scale=0.6),
+        Condition("keying", "18 → 30 WPM", wpm=18, wpm_step=30, snrs=SNR_MID, overs_scale=0.6),
+        Condition("keying", "30 → 18 WPM", wpm=30, wpm_step=18, snrs=SNR_MID, overs_scale=0.6),
+    ]
+    for text, tname in TEXTS:
+        for fade, fname in (("none", "AWGN"), ("itu:poor", "ITU poor"), ("flat:3", "flat 3 Hz")):
+            c.append(Condition("text", f"{tname}, {fname}", text=text, fade=fade,
+                               snrs=SNR_AWGN if fade == "none" else SNR_FADE))
+        for w in (12, 35):
+            c.append(Condition("text_speed", f"{tname}, {w} WPM", wpm=w, text=text, snrs=SNR_AWGN,
+                               overs_scale=0.6))
+    return c
+
+
+GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed"]
