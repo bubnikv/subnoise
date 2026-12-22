@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -50,7 +51,8 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--warmup", type=int, default=2000)
-    ap.add_argument("--workers", type=int, default=14)
+    # leave the main thread a core: it issues thousands of small kernels a step
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 4))
     ap.add_argument("--n-ant", type=int, default=1)
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--curriculum-steps", type=int, default=20_000, help="ramp difficulty 0.2 -> 1")
@@ -62,6 +64,7 @@ def main():
     ap.add_argument("--init-from-onnx", default=None, help="start from deepcw model_narrow.onnx weights")
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "none"])
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--no-compile", action="store_true", help="eager mode (torch.compile is the default)")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -84,7 +87,14 @@ def main():
     model.to(device)
     print(f"params {sum(p.numel() for p in model.parameters()):,}  device {device}")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01, betas=(0.9, 0.98))
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01, betas=(0.9, 0.98),
+                            fused=device == "cuda")
+    # The training step runs a compiled handle (LayerNorm, residual and activation kernels fused; shapes are
+    # fixed: batch x duration); evaluation runs `model` itself, whose window lengths vary. Both share the
+    # parameters, and checkpoints save `model`'s state dict (no _orig_mod. prefix).
+    train_fwd = model if args.no_compile or device != "cuda" else torch.compile(model)
+    # flash attention first: with 4 heads of 16, PyTorch's default pick (memory-efficient) is 14 % slower
+    attn_backends = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
     step = 0
     if args.resume:
         ck = torch.load(args.resume, map_location=device)
@@ -105,7 +115,8 @@ def main():
     quick = QuickBench(overs=args.quick_overs)
 
     ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2)
-    loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch, num_workers=args.workers, collate_fn=collate,
+    loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
+                        num_workers=args.workers, collate_fn=collate,
                         persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,
                         pin_memory=device == "cuda")
     ctc = torch.nn.CTCLoss(blank=BLANK_INDEX, zero_infinity=True)
@@ -122,8 +133,9 @@ def main():
         feats = feats.to(device, non_blocking=True)
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
-        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None and device == "cuda"):
-            lp = model(feats)
+        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None and device == "cuda"), \
+                sdpa_kernel(attn_backends):
+            lp = train_fwd(feats)
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
         loss = ctc(lp, targets, in_len, tlen)
