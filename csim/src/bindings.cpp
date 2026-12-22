@@ -1,0 +1,178 @@
+// bindings.cpp — the _csim Python module (nanobind). Specs come in as plain dicts built by
+// subnoise/sim_cpp.py from subnoise's SceneConfig; arrays go out as numpy arrays. Every entry point
+// releases the GIL while it computes. Part of subnoise.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
+
+#include "sim.h"
+
+namespace nb = nanobind;
+using namespace csim;
+
+namespace {
+
+template <typename T>
+T get(const nb::dict &d, const char *key, T dflt) {
+    if (!d.contains(key)) return dflt;
+    nb::handle v = d[key];
+    if (v.is_none()) return dflt;
+    return nb::cast<T>(v);
+}
+
+Style style_from(const nb::dict &d) {
+    Style s;
+    s.wpm = get(d, "wpm", s.wpm);
+    s.farnsworth_wpm = get(d, "farnsworth_wpm", 0.0);
+    s.keyer = get(d, "keyer", s.keyer);
+    s.weight = get(d, "weight", s.weight);
+    s.dit_ratio = get(d, "dit_ratio", s.dit_ratio);
+    s.element_gap = get(d, "element_gap", s.element_gap);
+    s.char_gap = get(d, "char_gap", s.char_gap);
+    s.word_gap = get(d, "word_gap", s.word_gap);
+    s.jitter = get(d, "jitter", s.jitter);
+    s.speed_drift = get(d, "speed_drift", s.speed_drift);
+    s.rise_ms = get(d, "rise_ms", s.rise_ms);
+    s.ramp = get(d, "ramp", s.ramp);
+    s.on_off_imbalance = get(d, "on_off_imbalance", s.on_off_imbalance);
+    return s;
+}
+
+Channel channel_from(const nb::dict &d) {
+    Channel c;
+    if (d.contains("paths"))
+        for (nb::handle h : nb::cast<nb::list>(d["paths"])) {
+            nb::dict p = nb::cast<nb::dict>(h);
+            Path q;
+            q.delay_ms = get(p, "delay_ms", 0.0);
+            q.doppler_spread_hz = get(p, "doppler_spread_hz", 0.1);
+            q.doppler_shift_hz = get(p, "doppler_shift_hz", 0.0);
+            q.gain_db = get(p, "gain_db", 0.0);
+            q.rician_k_db = get(p, "rician_k_db", kNaN);
+            c.paths.push_back(q);
+        }
+    c.qsb_depth_db = get(d, "qsb_depth_db", 0.0);
+    c.qsb_period_s = get(d, "qsb_period_s", 20.0);
+    c.antenna_correlation = get(d, "antenna_correlation", 0.3);
+    return c;
+}
+
+Receiver receiver_from(const nb::dict &d) {
+    Receiver r;
+    r.filter_low_hz = get(d, "filter_low_hz", r.filter_low_hz);
+    r.filter_high_hz = get(d, "filter_high_hz", r.filter_high_hz);
+    r.filter_edge_hz = get(d, "filter_edge_hz", r.filter_edge_hz);
+    r.agc = get(d, "agc", r.agc);
+    r.agc_attack_ms = get(d, "agc_attack_ms", r.agc_attack_ms);
+    r.agc_decay_ms = get(d, "agc_decay_ms", r.agc_decay_ms);
+    r.agc_hang_ms = get(d, "agc_hang_ms", r.agc_hang_ms);
+    r.agc_target = get(d, "agc_target", r.agc_target);
+    r.agc_max_gain_db = get(d, "agc_max_gain_db", r.agc_max_gain_db);
+    r.clip_level = get(d, "clip_level", kNaN);
+    r.adc_bits = get(d, "adc_bits", 0);
+    r.blanker_threshold = get(d, "blanker_threshold", kNaN);
+    return r;
+}
+
+Scene scene_from(const nb::dict &d) {
+    Scene sc;
+    sc.duration_s = get(d, "duration_s", sc.duration_s);
+    sc.fs = get(d, "fs", sc.fs);
+    sc.n_ant = get(d, "n_ant", sc.n_ant);
+    sc.has_target = d.contains("target") && !d["target"].is_none();
+    if (sc.has_target) {
+        nb::dict t = nb::cast<nb::dict>(d["target"]);
+        Station &st = sc.target;
+        st.text = get(t, "text", std::string());
+        st.random_trim = get(t, "random_trim", false);
+        st.fit = get(t, "fit", true);
+        st.lead_s = get(t, "lead_s", st.lead_s);
+        st.pitch_hz = get(t, "pitch_hz", st.pitch_hz);
+        st.snr_db = get(t, "snr_db", st.snr_db);
+        st.style = style_from(nb::cast<nb::dict>(t["style"]));
+        st.channel = channel_from(nb::cast<nb::dict>(t["channel"]));
+        nb::dict tx = nb::cast<nb::dict>(t["tx"]);
+        st.tx.chirp_hz = get(tx, "chirp_hz", 0.0);
+        st.tx.chirp_tau_ms = get(tx, "chirp_tau_ms", 20.0);
+        st.tx.drift_hz_s = get(tx, "drift_hz_s", 0.0);
+        st.tx.hum_depth = get(tx, "hum_depth", 0.0);
+        st.tx.phase_noise_hz = get(tx, "phase_noise_hz", 0.0);
+    }
+    sc.receiver = receiver_from(nb::cast<nb::dict>(d["receiver"]));
+    return sc;
+}
+
+template <typename T>
+nb::ndarray<nb::numpy, T> to_numpy(std::vector<T> &&v, std::initializer_list<size_t> shape) {
+    auto *heap = new std::vector<T>(std::move(v));
+    nb::capsule owner(heap, [](void *p) noexcept { delete static_cast<std::vector<T> *>(p); });
+    return nb::ndarray<nb::numpy, T>(heap->data(), shape, owner);
+}
+
+using F32 = nb::ndarray<float, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+} // namespace
+
+NB_MODULE(_csim, m) {
+    m.doc() = "subnoise's HF CW simulator in C++ (see csim/src/sim.h)";
+
+    m.def("render", [](nb::dict spec, uint64_t seed, bool keep_audio) {
+        const Scene sc = scene_from(spec);
+        const FeatureCfg f;
+        Rendered r;
+        {
+            nb::gil_scoped_release rel;
+            r = render_scene(sc, seed, f, keep_audio);
+        }
+        const size_t na = static_cast<size_t>(sc.n_ant), n = r.audio.size() / std::max<size_t>(na, 1);
+        auto feats = to_numpy(std::move(r.feats), {na, static_cast<size_t>(r.frames), static_cast<size_t>(r.bins)});
+        auto audio = to_numpy(std::move(r.audio), {keep_audio ? na : 0, keep_audio ? n : 0});
+        return nb::make_tuple(feats, r.label, audio);
+    }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false,
+       "spec (dict) -> (features [n_ant, frames, 3], label, audio [n_ant, n] or empty)");
+
+    m.def("features", [](F32 audio) {
+        const FeatureCfg f;
+        const size_t n = audio.shape(0);
+        const int frames = num_frames(n, f), nb_ = f.bin_hi - f.bin_lo;
+        std::vector<float> out(static_cast<size_t>(frames) * nb_);
+        {
+            nb::gil_scoped_release rel;
+            features(audio.data(), n, f, out.data());
+        }
+        return to_numpy(std::move(out), {static_cast<size_t>(frames), static_cast<size_t>(nb_)});
+    }, "audio [n] (3200 Hz) -> noise_q90_log1p features [frames, 3]");
+
+    m.def("receive", [](F32 audio, nb::dict rx, double fs) {
+        std::vector<float> x(audio.data(), audio.data() + audio.shape(0));
+        const Receiver r = receiver_from(rx);
+        {
+            nb::gil_scoped_release rel;
+            receive(x, fs, r);
+        }
+        return to_numpy(std::move(x), {audio.shape(0)});
+    });
+
+    m.def("key_text", [](const std::string &text, nb::dict style, int fs, uint64_t seed, double lead_s, double total_s) {
+        const Style s = style_from(style);
+        Rng rng(seed);
+        Keying k = key_text(text, s, fs, rng, lead_s, total_s);
+        const size_t n = k.envelope.size();
+        std::vector<float> gate(k.gate.begin(), k.gate.end());
+        return nb::make_tuple(to_numpy(std::move(k.envelope), {n}), to_numpy(std::move(gate), {n}));
+    });
+
+    m.def("doppler", [](size_t n, double fs, double spread_hz, uint64_t seed) {
+        Rng rng(seed);
+        std::vector<cf> z = gaussian_doppler_process(n, fs, spread_hz, rng);
+        std::vector<float> ri(2 * n);
+        for (size_t i = 0; i < n; i++) { ri[2 * i] = z[i].real(); ri[2 * i + 1] = z[i].imag(); }
+        return to_numpy(std::move(ri), {n, size_t(2)});
+    }, "unit-power Gaussian-Doppler process -> [n, 2] (re, im)");
+
+    m.def("estimate_duration", [](const std::string &text, nb::dict style) {
+        return estimate_duration(text, style_from(style));
+    });
+}

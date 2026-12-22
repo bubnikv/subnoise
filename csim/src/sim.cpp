@@ -1,0 +1,602 @@
+// sim.cpp — see sim.h. Part of subnoise.
+#include "sim.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <sstream>
+
+namespace csim {
+
+// ============================================================================ keying
+
+const char *morse_code(char c) {
+    switch (c) {
+    case 'A': return ".-";    case 'B': return "-...";  case 'C': return "-.-.";  case 'D': return "-..";
+    case 'E': return ".";     case 'F': return "..-.";  case 'G': return "--.";   case 'H': return "....";
+    case 'I': return "..";    case 'J': return ".---";  case 'K': return "-.-";   case 'L': return ".-..";
+    case 'M': return "--";    case 'N': return "-.";    case 'O': return "---";   case 'P': return ".--.";
+    case 'Q': return "--.-";  case 'R': return ".-.";   case 'S': return "...";   case 'T': return "-";
+    case 'U': return "..-";   case 'V': return "...-";  case 'W': return ".--";   case 'X': return "-..-";
+    case 'Y': return "-.--";  case 'Z': return "--..";  case '0': return "-----"; case '1': return ".----";
+    case '2': return "..---"; case '3': return "...--"; case '4': return "....-"; case '5': return ".....";
+    case '6': return "-...."; case '7': return "--..."; case '8': return "---.."; case '9': return "----.";
+    case ',': return "--..--"; case '.': return ".-.-.-"; case '/': return "-..-."; case '?': return "..--..";
+    default: return nullptr;
+    }
+}
+
+namespace {
+
+std::vector<std::string> split_words(const std::string &text) {     // str.split()
+    std::vector<std::string> w;
+    std::istringstream is(text);
+    for (std::string t; is >> t;) w.push_back(t);
+    return w;
+}
+
+std::string join_words(const std::vector<std::string> &w, size_t from = 0) {
+    std::string s;
+    for (size_t i = from; i < w.size(); i++) {
+        if (i > from) s += ' ';
+        s += w[i];
+    }
+    return s;
+}
+
+struct Interval { bool mark; double dur; int ci; };
+
+// _intervals(): (mark, duration s, index of the character in text or -1)
+std::vector<Interval> intervals(const std::string &text, const Style &s, Rng &rng) {
+    const double dit = s.dit_s();
+    double fw_char = 0.0, fw_word = 0.0;
+    if (s.farnsworth_wpm > 0 && s.farnsworth_wpm < s.wpm) {
+        const double c = s.wpm, sp = s.farnsworth_wpm;
+        const double ta = (60.0 * c - 37.2 * sp) / (sp * c);
+        fw_char = 3.0 * ta / 19.0 / dit;
+        fw_word = 7.0 * ta / 19.0 / dit;
+    }
+    size_t n_el = 1;
+    for (char ch : text) {
+        const char *code = morse_code(ch);
+        n_el += (code ? std::char_traits<char>::length(code) : 0) + 1;
+    }
+    // slow random walk of the speed
+    std::vector<double> speed(n_el);
+    double acc = 0.0;
+    const double norm = std::sqrt(static_cast<double>(std::max<size_t>(n_el, 1)));
+    for (size_t i = 0; i < n_el; i++) {
+        acc += rng.normal();
+        speed[i] = std::exp(s.speed_drift * (acc / norm) * 2.0);
+    }
+    auto sp = [&](size_t k) { return speed[std::min(k, n_el - 1)]; };
+    const double imb = s.on_off_imbalance * dit;
+    auto jit = [&](bool manual) {
+        if (!manual || s.jitter <= 0) return 1.0;
+        return std::clamp(std::exp(rng.normal() * s.jitter), 0.35, 2.5);
+    };
+    const bool auto_dit = s.keyer == kPaddle || s.keyer == kBug;
+    const bool auto_dah = s.keyer == kPaddle;
+    std::vector<Interval> out;
+    size_t k = 0;
+    // words as text.split(" "): positions index into text
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find(' ', pos);
+        if (end == std::string::npos) end = text.size();
+        for (size_t ci = pos; ci < end; ci++) {
+            const char *code = morse_code(text[ci]);
+            if (!code) continue;
+            const size_t len = std::char_traits<char>::length(code);
+            for (size_t ei = 0; ei < len; ei++) {
+                const double d = dit * sp(k);
+                k++;
+                if (code[ei] == '.')
+                    out.push_back({true, d * s.dit_ratio * jit(!auto_dit) + imb, static_cast<int>(ci)});
+                else
+                    out.push_back({true, d * (s.weight + (s.dit_ratio - 1.0)) * jit(!auto_dah) + imb, static_cast<int>(ci)});
+                if (ei + 1 < len) {
+                    const double gap = d * (s.element_gap - (s.dit_ratio - 1.0) * 0.5);
+                    out.push_back({false, std::max(gap * jit(!auto_dit) - imb, 0.25 * d), -1});
+                }
+            }
+            if (ci + 1 < end) {
+                const double g = fw_char > 0 ? fw_char : s.char_gap;
+                out.push_back({false, std::max(dit * sp(k) * g * jit(true) - imb, 0.5 * dit), -1});
+            }
+        }
+        if (end < text.size()) {
+            const double g = fw_word > 0 ? fw_word : s.word_gap;
+            out.push_back({false, std::max(dit * sp(k) * g * jit(true) - imb, 1.5 * dit), -1});
+        }
+        pos = end + 1;
+    }
+    return out;
+}
+
+// ramp_kernel()
+std::vector<float> ramp_kernel(double rise_s, int fs, int kind) {
+    const int n = std::max(static_cast<int>(std::lround(rise_s * fs)), 1);
+    if (n <= 1 || kind == kHard) return {1.0f};
+    std::vector<double> k(n);
+    if (kind == kBlackmanHarris) {
+        for (int i = 0; i < n; i++) {
+            const double x = static_cast<double>(i) / n;
+            k[i] = 0.35875 - 0.48829 * std::cos(2 * M_PI * x) + 0.14128 * std::cos(4 * M_PI * x) -
+                   0.01168 * std::cos(6 * M_PI * x);
+        }
+    } else {   // np.hanning(n + 2)[1:-1]
+        for (int i = 0; i < n; i++) k[i] = 0.5 - 0.5 * std::cos(2 * M_PI * (i + 1) / (n + 1));
+    }
+    const double sum = std::accumulate(k.begin(), k.end(), 0.0);
+    std::vector<float> o(n);
+    for (int i = 0; i < n; i++) o[i] = static_cast<float>(k[i] / sum);
+    return o;
+}
+
+} // namespace
+
+double estimate_duration(const std::string &text, const Style &s) {
+    double units = 0.0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find(' ', pos);
+        if (end == std::string::npos) end = text.size();
+        for (size_t i = pos; i < end; i++) {
+            const char *code = morse_code(text[i]);
+            const size_t len = code ? std::char_traits<char>::length(code) : 0;
+            for (size_t e = 0; e < len; e++) units += code[e] == '-' ? s.weight : 1.0;
+            units += s.element_gap * static_cast<double>(len > 0 ? len - 1 : 0) + s.char_gap;
+        }
+        units += s.word_gap - s.char_gap;
+        pos = end + 1;
+    }
+    const double eff = s.farnsworth_wpm > 0 ? s.farnsworth_wpm : s.wpm;
+    return units * s.dit_s() * std::pow(s.wpm / eff, 0.7);
+}
+
+std::string fit_text(const std::string &text, const Style &s, double max_s, Rng *rng, int min_words) {
+    std::vector<std::string> words = split_words(text);
+    size_t from = 0;
+    if (rng && words.size() > 3 && rng->uniform() < 0.5)
+        from = static_cast<size_t>(rng->integers(static_cast<int64_t>(words.size() / 2)));
+    words.erase(words.begin(), words.begin() + static_cast<long>(from));
+    while (static_cast<int>(words.size()) > min_words && estimate_duration(join_words(words), s) > max_s)
+        words.pop_back();
+    std::string out = join_words(words);
+    while (out.size() > 1 && estimate_duration(out, s) > max_s) {
+        out.pop_back();
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+    }
+    return out;
+}
+
+Keying key_text(const std::string &text, const Style &s, int fs, Rng &rng, double lead_s, double total_s) {
+    const std::vector<Interval> ivs = intervals(text, s, rng);
+    struct B { bool mark; int64_t a, b; int ci; };
+    std::vector<B> bounds;
+    int64_t t = std::lround(lead_s * fs);
+    for (const auto &iv : ivs) {
+        const int64_t n = std::max<int64_t>(std::lround(iv.dur * fs), 1);
+        bounds.push_back({iv.mark, t, t + n, iv.ci});
+        t += n;
+    }
+    const int64_t n_total = total_s > 0 ? std::lround(total_s * fs) : t + static_cast<int64_t>(0.3 * fs);
+    Keying k;
+    k.gate.assign(static_cast<size_t>(n_total), 0);
+    std::vector<int64_t> first(text.size(), -1), last_end(text.size(), -1);
+    for (const auto &b : bounds) {
+        if (b.a >= n_total) break;
+        if (!b.mark) continue;
+        std::fill(k.gate.begin() + b.a, k.gate.begin() + std::min(b.b, n_total), 1);
+        if (first[b.ci] < 0) first[b.ci] = b.a;
+        last_end[b.ci] = b.b;
+    }
+    for (size_t ci = 0; ci < text.size(); ci++)
+        if (first[ci] >= 0) k.spans.push_back({text[ci], first[ci], last_end[ci]});
+    // np.convolve(gate, kernel, mode="same"), clipped to 0..1
+    const std::vector<float> ker = ramp_kernel(s.rise_ms * 1e-3, fs, s.ramp);
+    const int64_t L = static_cast<int64_t>(ker.size()), off = (L - 1) / 2;
+    k.envelope.assign(static_cast<size_t>(n_total), 0.0f);
+    if (L == 1) {
+        for (int64_t i = 0; i < n_total; i++) k.envelope[i] = k.gate[i];
+    } else {
+        // only near edges does the convolution differ from the gate
+        for (int64_t i = 0; i < n_total; i++) {
+            const int64_t m = i + off;
+            double acc = 0.0;
+            for (int64_t j = 0; j < L; j++) {
+                const int64_t g = m - j;
+                if (g >= 0 && g < n_total && k.gate[g]) acc += ker[j];
+            }
+            k.envelope[i] = static_cast<float>(std::clamp(acc, 0.0, 1.0));
+        }
+    }
+    k.keydown_age.resize(static_cast<size_t>(n_total));
+    int64_t last = -1000000000;
+    for (int64_t i = 0; i < n_total; i++) {
+        if (k.gate[i] && (i == 0 || !k.gate[i - 1])) last = i;
+        k.keydown_age[i] = static_cast<float>(static_cast<double>(i - last) / fs);
+    }
+    return k;
+}
+
+// ============================================================================ channel
+
+std::vector<cf> gaussian_doppler_process(size_t n, double fs, double spread_hz, Rng &rng) {
+    const double sigma = std::max(spread_hz, 1e-3) / 2.0;
+    const double fs_low = std::min(fs, std::max(20.0, 16.0 * sigma));
+    const size_t n_low = static_cast<size_t>(std::ceil(static_cast<double>(n) * fs_low / fs)) + 4;
+    size_t m = next_pow2(std::max<size_t>(n_low + static_cast<size_t>(4 * fs_low / sigma), 64));
+    m = std::min<size_t>(m, size_t(1) << 20);
+    thread_local FftwBuf<cf> buf;
+    buf.resize(m);
+    cf *w = buf.data();
+    for (size_t i = 0; i < m; i++) w[i] = cf(static_cast<float>(rng.normal()), static_cast<float>(rng.normal()));
+    fft_c2c(w, m, true);
+    double h2 = 0.0;
+    for (size_t i = 0; i < m; i++) {
+        const double f = (i < (m + 1) / 2 ? static_cast<double>(i) : static_cast<double>(i) - m) * fs_low / m;
+        const double h = std::exp(-0.25 * (f / sigma) * (f / sigma));
+        h2 += h * h;
+        w[i] *= static_cast<float>(h);
+    }
+    fft_c2c(w, m, false);
+    // ifft's 1/m, then the analytic normalisation E|z|^2 = 1
+    const float scale = static_cast<float>(1.0 / m / std::sqrt(2.0 * h2 / m));
+    std::vector<cf> out(n);
+    if (fs_low == fs) {
+        for (size_t i = 0; i < n; i++) out[i] = w[i] * scale;
+        return out;
+    }
+    const double r = fs_low / fs;
+    for (size_t i = 0; i < n; i++) {
+        const double x = static_cast<double>(i) * r;
+        size_t j = static_cast<size_t>(x);
+        if (j >= n_low - 1) j = n_low - 2;
+        const float f = static_cast<float>(x - j);
+        out[i] = (w[j] * (1.0f - f) + w[j + 1] * f) * scale;
+    }
+    return out;
+}
+
+namespace {
+
+std::vector<float> slow_lognormal(size_t n, double fs, double depth_db, double period_s, Rng &rng) {
+    std::vector<float> o(n, 1.0f);
+    if (depth_db <= 0) return o;
+    const std::vector<cf> z = gaussian_doppler_process(n, fs, 1.0 / std::max(period_s, 0.5), rng);
+    for (size_t i = 0; i < n; i++)
+        o[i] = static_cast<float>(std::pow(10.0, depth_db * (z[i].real() * std::sqrt(2.0)) / 20.0));
+    return o;
+}
+
+std::vector<cf> delayed(const std::vector<cf> &x, double d) {
+    if (d <= 0) return x;
+    const size_t n = x.size(), i = static_cast<size_t>(std::floor(d));
+    const float frac = static_cast<float>(d - i);
+    std::vector<cf> y(n, cf(0, 0));
+    for (size_t k = i; k < n; k++) {
+        cf v = x[k - i] * (1.0f - frac);
+        if (frac > 0 && k >= i + 1) v += x[k - i - 1] * frac;
+        y[k] = v;
+    }
+    return y;
+}
+
+} // namespace
+
+std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, const Channel &ch, int n_ant, Rng &rng) {
+    const size_t n = x.size();
+    std::vector<std::vector<cf>> out(static_cast<size_t>(n_ant), std::vector<cf>(n, cf(0, 0)));
+    if (ch.paths.empty()) {
+        for (int a = 0; a < n_ant; a++) {
+            const cf g = std::polar(1.0f, static_cast<float>(rng.uniform(0, 2 * M_PI)));
+            for (size_t i = 0; i < n; i++) out[a][i] = g * x[i];
+        }
+    } else {
+        std::vector<double> p_lin;
+        for (const auto &p : ch.paths) p_lin.push_back(std::pow(10.0, p.gain_db / 10));
+        const double tot = std::accumulate(p_lin.begin(), p_lin.end(), 0.0);
+        const double rho = std::clamp(ch.antenna_correlation, 0.0, 1.0);
+        for (size_t pi = 0; pi < ch.paths.size(); pi++) {
+            const Path &p = ch.paths[pi];
+            const float amp = static_cast<float>(std::sqrt(p_lin[pi] / tot));
+            std::vector<cf> xd = delayed(x, p.delay_ms * 1e-3 * fs);
+            const std::vector<cf> common = gaussian_doppler_process(n, fs, p.doppler_spread_hz, rng);
+            if (p.doppler_shift_hz != 0.0)
+                for (size_t i = 0; i < n; i++)
+                    xd[i] *= std::polar(1.0f, static_cast<float>(std::fmod(2 * M_PI * p.doppler_shift_hz * i / fs, 2 * M_PI)));
+            for (int a = 0; a < n_ant; a++) {
+                const std::vector<cf> own = gaussian_doppler_process(n, fs, p.doppler_spread_hz, rng);
+                const float sr = static_cast<float>(std::sqrt(rho)), so = static_cast<float>(std::sqrt(1 - rho));
+                float kl = 0.0f, kd = 1.0f;
+                cf los(0, 0);
+                if (!std::isnan(p.rician_k_db)) {
+                    const double kk = std::pow(10.0, p.rician_k_db / 10);
+                    los = std::polar(1.0f, static_cast<float>(rng.uniform(0, 2 * M_PI)));
+                    kl = static_cast<float>(std::sqrt(kk / (kk + 1)));
+                    kd = static_cast<float>(std::sqrt(1 / (kk + 1)));
+                }
+                for (size_t i = 0; i < n; i++) {
+                    const cf z = kl * los + kd * (sr * common[i] + so * own[i]);
+                    out[a][i] += amp * z * xd[i];
+                }
+            }
+        }
+    }
+    if (ch.qsb_depth_db > 0) {
+        const std::vector<float> common = slow_lognormal(n, fs, ch.qsb_depth_db, ch.qsb_period_s, rng);
+        for (int a = 0; a < n_ant; a++) {
+            const std::vector<float> own = slow_lognormal(n, fs, ch.qsb_depth_db, ch.qsb_period_s, rng);
+            for (size_t i = 0; i < n; i++) out[a][i] *= std::sqrt(common[i] * own[i]);
+        }
+    }
+    return out;
+}
+
+// ============================================================================ receiver
+
+namespace {
+
+void noise_blanker(std::vector<float> &x, double k, double fs) {
+    const size_t n = x.size();
+    const size_t ref = std::max<size_t>(static_cast<size_t>(5.0e-3 * fs), 1);
+    const size_t gate = std::max<size_t>(static_cast<size_t>(1.0e-3 * fs), 1);
+    std::vector<double> c(n + 1, 0.0);
+    for (size_t i = 0; i < n; i++) c[i + 1] = c[i] + static_cast<double>(x[i]) * x[i];
+    const double rms0 = std::sqrt(c[std::min(ref, n)] / std::max<size_t>(std::min(ref, n), 1)) + 1e-12;
+    std::vector<int> hit(n + 1, 0);    // prefix counts of hits
+    for (size_t i = 0; i < n; i++) {
+        double rms = rms0;
+        if (i >= ref) rms = std::sqrt((c[i] - c[i - ref]) / ref) + 1e-12;
+        hit[i + 1] = hit[i] + (std::fabs(x[i]) > k * rms ? 1 : 0);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const size_t hi = std::min(i + gate, n), lo = i >= gate / 2 ? i - gate / 2 : 0;
+        if (hit[hi] - hit[lo] > 0) x[i] = 0.0f;
+    }
+}
+
+void bandpass(std::vector<float> &x, double fs, double lo, double hi, double edge) {
+    const size_t n = x.size(), m = next_pow2(n);
+    thread_local FftwBuf<float> r;
+    thread_local FftwBuf<cf> spec;
+    r.resize(m);
+    spec.resize(m / 2 + 1);
+    std::copy(x.begin(), x.end(), r.data());
+    std::fill(r.data() + n, r.data() + m, 0.0f);
+    fft_r2c(r.data(), spec.data(), m);
+    for (size_t i = 0; i <= m / 2; i++) {
+        const double f = static_cast<double>(i) * fs / m;
+        const double up = std::clamp((f - (lo - edge / 2)) / edge, 0.0, 1.0);
+        const double dn = std::clamp(((hi + edge / 2) - f) / edge, 0.0, 1.0);
+        const double mask = (0.5 - 0.5 * std::cos(M_PI * up)) * (0.5 - 0.5 * std::cos(M_PI * dn));
+        spec[i] *= static_cast<float>(mask / m);
+    }
+    fft_c2r(spec.data(), r.data(), m);
+    std::copy(r.data(), r.data() + n, x.begin());
+}
+
+void agc(std::vector<float> &x, double fs, const Receiver &cfg, int block = 8) {
+    const size_t n = x.size(), nb = n / block;
+    if (nb == 0) return;
+    const double a_att = std::exp(-block / (fs * cfg.agc_attack_ms * 1e-3));
+    const double a_dec = std::exp(-block / (fs * cfg.agc_decay_ms * 1e-3));
+    const int hang = static_cast<int>(cfg.agc_hang_ms * 1e-3 * fs / block);
+    std::vector<double> env(nb);
+    auto peak = [&](size_t b) {
+        float p = 0.0f;
+        for (int j = 0; j < block; j++) p = std::max(p, std::fabs(x[b * block + j]));
+        return static_cast<double>(p);
+    };
+    double e = peak(0);
+    int h = 0;
+    for (size_t b = 0; b < nb; b++) {
+        const double v = peak(b);
+        if (v > e) {
+            e = a_att * e + (1 - a_att) * v;
+            h = hang;
+        } else if (h > 0) {
+            h--;
+        } else {
+            e = a_dec * e + (1 - a_dec) * v;
+        }
+        env[b] = e;
+    }
+    const double max_gain = std::pow(10.0, cfg.agc_max_gain_db / 20);
+    std::vector<double> gain(nb);
+    for (size_t b = 0; b < nb; b++) gain[b] = std::min(cfg.agc_target / std::max(env[b], 1e-12), max_gain);
+    // np.interp over the block centres, flat beyond them
+    for (size_t i = 0; i < n; i++) {
+        const double t = (static_cast<double>(i) - 0.5 * block) / block;
+        double g;
+        if (t <= 0) g = gain[0];
+        else if (t >= static_cast<double>(nb - 1)) g = gain[nb - 1];
+        else {
+            const size_t j = static_cast<size_t>(t);
+            const double f = t - j;
+            g = gain[j] * (1 - f) + gain[j + 1] * f;
+        }
+        x[i] = static_cast<float>(x[i] * g);
+    }
+}
+
+} // namespace
+
+void receive(std::vector<float> &x, double fs, const Receiver &r) {
+    if (!std::isnan(r.blanker_threshold) && r.blanker_threshold > 0) noise_blanker(x, r.blanker_threshold, fs);
+    bandpass(x, fs, r.filter_low_hz, r.filter_high_hz, r.filter_edge_hz);
+    if (r.agc) {
+        agc(x, fs, r);
+    } else {
+        double s = 0, s2 = 0;
+        for (float v : x) { s += v; s2 += static_cast<double>(v) * v; }
+        const double mean = s / x.size(), sd = std::sqrt(std::max(s2 / x.size() - mean * mean, 0.0));
+        const float g = static_cast<float>(r.agc_target / (sd * 3 + 1e-9));
+        for (float &v : x) v *= g;
+    }
+    const float clip = std::isnan(r.clip_level) ? 1.0f : static_cast<float>(std::min(r.clip_level, 1.0));
+    const double q = r.adc_bits > 0 ? std::pow(2.0, r.adc_bits - 1) : 0.0;
+    for (float &v : x) {
+        v = std::clamp(v, -clip, clip);
+        if (q > 0) v = static_cast<float>(std::nearbyint(v * q) / q);
+    }
+}
+
+// ============================================================================ features
+
+int num_frames(size_t n_samples, const FeatureCfg &f) {
+    const size_t pad = f.fft_length / 2;
+    return static_cast<int>(1 + (n_samples + 2 * pad - f.fft_length) / f.hop_length);
+}
+
+void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
+    const int N = f.fft_length, pad = N / 2, nb = f.bin_hi - f.bin_lo;
+    const int frames = num_frames(n, f);
+    // reflect padding as np.pad(mode="reflect")
+    auto at = [&](int64_t i) -> float {
+        const int64_t L = static_cast<int64_t>(n);
+        if (i < 0) i = -i;
+        if (i >= L) i = 2 * (L - 1) - i;
+        return audio[i];
+    };
+    thread_local std::vector<float> wre, wim;     // window x basis, per bin
+    thread_local int cached_N = 0, cached_lo = -1, cached_hi = -1;
+    if (cached_N != N || cached_lo != f.bin_lo || cached_hi != f.bin_hi) {
+        wre.assign(static_cast<size_t>(N) * nb, 0.0f);
+        wim.assign(static_cast<size_t>(N) * nb, 0.0f);
+        for (int i = 0; i < N; i++) {
+            const double w = 0.5 - 0.5 * std::cos(2 * M_PI * i / N);     // np.hanning(N + 1)[:-1]
+            for (int b = 0; b < nb; b++) {
+                const double ang = -2 * M_PI * static_cast<double>(i) * (f.bin_lo + b) / N;
+                wre[static_cast<size_t>(i) * nb + b] = static_cast<float>(w * std::cos(ang));
+                wim[static_cast<size_t>(i) * nb + b] = static_cast<float>(w * std::sin(ang));
+            }
+        }
+        cached_N = N, cached_lo = f.bin_lo, cached_hi = f.bin_hi;
+    }
+    std::vector<float> frame(N);
+    for (int t = 0; t < frames; t++) {
+        const int64_t s0 = static_cast<int64_t>(t) * f.hop_length - pad;
+        if (s0 >= 0 && s0 + N <= static_cast<int64_t>(n))
+            std::copy(audio + s0, audio + s0 + N, frame.begin());
+        else
+            for (int i = 0; i < N; i++) frame[i] = at(s0 + i);
+        for (int b = 0; b < nb; b++) {
+            float re = 0, im = 0;
+            for (int i = 0; i < N; i++) {
+                re += frame[i] * wre[static_cast<size_t>(i) * nb + b];
+                im += frame[i] * wim[static_cast<size_t>(i) * nb + b];
+            }
+            out[static_cast<size_t>(t) * nb + b] = std::sqrt(re * re + im * im);
+        }
+    }
+    // noise_q90_log1p over the window
+    const size_t cnt = static_cast<size_t>(frames) * nb;
+    std::vector<float> sorted(out, out + cnt);
+    const size_t qi = static_cast<size_t>(std::floor(f.quantile * (cnt - 1)));
+    std::nth_element(sorted.begin(), sorted.begin() + qi, sorted.end());
+    const float qv = sorted[qi];
+    const float peak = *std::max_element(out, out + cnt);
+    const double rayleigh = std::sqrt(-2.0 * std::log(1.0 - f.quantile));
+    const float noise = static_cast<float>(std::max({qv / rayleigh, peak * 1e-3, 1e-5}));
+    for (size_t i = 0; i < cnt; i++) out[i] = std::log1p(out[i] / noise);
+}
+
+// ============================================================================ scene
+
+double snr_to_amplitude(double snr500_db, double fs) {
+    const double n0 = 2.0 / fs;
+    return std::sqrt(2.0 * std::pow(10.0, snr500_db / 10) * n0 * 500.0);
+}
+
+std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out) {
+    const int fs = sc.fs;
+    const int64_t n = std::lround(sc.duration_s * fs);
+    std::string text = st.text;
+    if (st.fit) text = fit_text(text, st.style, std::max(sc.duration_s - st.lead_s - 0.4, 0.5), st.random_trim ? &rng : nullptr);
+    const int64_t pre = std::lround(std::max(-st.lead_s, 0.0) * fs);
+    const double lead = std::max(st.lead_s, 0.0);
+    Keying k = key_text(text, st.style, fs, rng, lead, sc.duration_s + static_cast<double>(pre) / fs);
+    if (st.fit) {   // the estimate can be off for ragged keying: drop characters that run past the end
+        const int64_t end_limit = n - static_cast<int64_t>(0.15 * fs);
+        while (!k.spans.empty() && k.spans.back().b > end_limit) {
+            text.pop_back();
+            while (!text.empty() && text.back() == ' ') text.pop_back();
+            k = key_text(text, st.style, fs, rng, lead, sc.duration_s);
+        }
+    }
+    // the label: characters wholly inside the window, with the text's word spacing
+    std::vector<size_t> char_pos;
+    for (size_t i = 0; i < text.size(); i++) if (text[i] != ' ') char_pos.push_back(i);
+    int first = -1, last = -1;
+    for (size_t j = 0; j < k.spans.size(); j++) {
+        if (k.spans[j].a >= pre && k.spans[j].b <= pre + n) {
+            if (first < 0) first = static_cast<int>(j);
+            last = static_cast<int>(j);
+        }
+    }
+    std::string label;
+    if (first >= 0) {
+        // spans are in character order and one per coded character, as char_pos for coded text
+        std::vector<size_t> coded;
+        for (size_t i = 0; i < text.size(); i++) if (text[i] != ' ' && morse_code(text[i])) coded.push_back(i);
+        const size_t i0 = coded[first], i1 = coded[last];
+        bool sp = false;
+        for (size_t i = i0; i <= i1; i++) {
+            if (text[i] == ' ') { sp = true; continue; }
+            if (sp && !label.empty()) label += ' ';
+            sp = false;
+            label += text[i];
+        }
+    }
+    // the carrier: pitch, drift, chirp, phase noise; hum on the envelope
+    std::vector<cf> x(static_cast<size_t>(n));
+    double phase = rng.uniform(0, 2 * M_PI);
+    const double hum_ph = st.tx.hum_depth != 0.0 ? rng.uniform(0, 6.3) : 0.0;
+    double pn = 0.0;
+    const double pn_sd = st.tx.phase_noise_hz / std::sqrt(static_cast<double>(fs));
+    for (int64_t i = 0; i < n; i++) {
+        const double t = static_cast<double>(i) / fs;
+        double f = st.pitch_hz + st.tx.drift_hz_s * (t - 0.5 * sc.duration_s);
+        const size_t ki = static_cast<size_t>(i + pre);
+        if (st.tx.chirp_hz != 0.0) f += st.tx.chirp_hz * std::exp(-k.keydown_age[ki] / (st.tx.chirp_tau_ms * 1e-3));
+        if (st.tx.phase_noise_hz != 0.0) {
+            pn += rng.normal() * pn_sd;
+            f += pn;
+        }
+        phase += 2 * M_PI * f / fs;           // np.cumsum: the first sample already advanced
+        double env = k.envelope[ki];
+        if (st.tx.hum_depth != 0.0) env *= 1 + st.tx.hum_depth * std::sin(2 * M_PI * 100 * t + hum_ph);
+        x[static_cast<size_t>(i)] = std::polar(static_cast<float>(env), static_cast<float>(std::fmod(phase, 2 * M_PI)));
+    }
+    const auto y = apply_channel(x, fs, st.channel, sc.n_ant, rng);
+    const float amp = static_cast<float>(snr_to_amplitude(st.snr_db, fs));
+    for (int a = 0; a < sc.n_ant; a++)
+        for (int64_t i = 0; i < n; i++) out[a][static_cast<size_t>(i)] += amp * y[a][static_cast<size_t>(i)].real();
+    return label;
+}
+
+Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool keep_audio) {
+    Rng rng(seed);
+    const size_t n = static_cast<size_t>(std::lround(sc.duration_s * sc.fs));
+    std::vector<std::vector<float>> audio(static_cast<size_t>(sc.n_ant), std::vector<float>(n));
+    for (auto &ch : audio)
+        for (float &v : ch) v = static_cast<float>(rng.normal());
+    Rendered r;
+    if (sc.has_target) r.label = render_station(sc.target, sc, rng, audio);
+    for (auto &ch : audio) receive(ch, sc.fs, sc.receiver);
+    r.frames = num_frames(n, f);
+    r.bins = f.bin_hi - f.bin_lo;
+    r.feats.resize(static_cast<size_t>(sc.n_ant) * r.frames * r.bins);
+    for (int a = 0; a < sc.n_ant; a++)
+        features(audio[a].data(), n, f, r.feats.data() + static_cast<size_t>(a) * r.frames * r.bins);
+    if (keep_audio) {
+        r.audio.reserve(sc.n_ant * n);
+        for (auto &ch : audio) r.audio.insert(r.audio.end(), ch.begin(), ch.end());
+    }
+    return r;
+}
+
+} // namespace csim

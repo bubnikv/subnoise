@@ -1,0 +1,136 @@
+// sim.h — the HF CW scene simulator in C++: the same models as subnoise/sim (Python), which stays the
+// reference. Each function names the Python function it follows. Part of subnoise.
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "fft.h"
+#include "rng.h"
+
+namespace csim {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// ---- keying (subnoise/sim/morse.py) ------------------------------------------------------------
+
+enum Keyer { kPaddle = 0, kBug = 1, kStraight = 2, kCootie = 3 };
+enum Ramp { kCosine = 0, kBlackmanHarris = 1, kHard = 2 };
+
+struct Style {                 // KeyerStyle
+    double wpm = 20.0;
+    double farnsworth_wpm = 0.0;   // 0: none
+    int keyer = kPaddle;
+    double weight = 3.0;
+    double dit_ratio = 1.0;
+    double element_gap = 1.0;
+    double char_gap = 3.0;
+    double word_gap = 7.0;
+    double jitter = 0.02;
+    double speed_drift = 0.0;
+    double rise_ms = 5.0;
+    int ramp = kCosine;
+    double on_off_imbalance = 0.0;
+    double dit_s() const { return 1.2 / wpm; }
+};
+
+struct Span { char c; int64_t a, b; };     // a character's first key-down to its last key-up, samples
+
+struct Keying {
+    std::vector<float> envelope;           // shaped, 0..1
+    std::vector<uint8_t> gate;             // key down
+    std::vector<Span> spans;
+    std::vector<float> keydown_age;        // seconds since the last key-down edge
+};
+
+const char *morse_code(char c);            // nullptr when the character has no code
+double estimate_duration(const std::string &text, const Style &s);
+std::string fit_text(const std::string &text, const Style &s, double max_s, Rng *rng, int min_words = 1);
+Keying key_text(const std::string &text, const Style &s, int fs, Rng &rng, double lead_s, double total_s);
+
+// ---- channel (subnoise/sim/channel.py) -----------------------------------------------------------
+
+struct Path {
+    double delay_ms = 0.0;
+    double doppler_spread_hz = 0.1;
+    double doppler_shift_hz = 0.0;
+    double gain_db = 0.0;
+    double rician_k_db = kNaN;             // NaN: Rayleigh
+};
+
+struct Channel {                           // ChannelModel; no paths: static
+    std::vector<Path> paths;
+    double qsb_depth_db = 0.0;
+    double qsb_period_s = 20.0;
+    double antenna_correlation = 0.3;
+};
+
+std::vector<cf> gaussian_doppler_process(size_t n, double fs, double spread_hz, Rng &rng);
+// x [n] -> out [n_ant][n]
+std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, const Channel &ch, int n_ant, Rng &rng);
+
+// ---- receiver (subnoise/sim/receiver.py) ---------------------------------------------------------
+
+struct Receiver {                          // ReceiverConfig
+    double filter_low_hz = 300.0, filter_high_hz = 1500.0, filter_edge_hz = 50.0;
+    bool agc = true;
+    double agc_attack_ms = 2.0, agc_decay_ms = 300.0, agc_hang_ms = 0.0, agc_target = 0.3, agc_max_gain_db = 60.0;
+    double clip_level = 1.0;               // NaN: none
+    int adc_bits = 16;                     // 0: none
+    double blanker_threshold = kNaN;       // NaN: none
+};
+
+void receive(std::vector<float> &x, double fs, const Receiver &r);   // one antenna, in place
+
+// ---- features (subnoise/features.py) ----------------------------------------------------------------
+
+struct FeatureCfg {
+    int fft_length = 256, hop_length = 48, bin_lo = 63, bin_hi = 66;   // bins [lo, hi): 787.5-812.5 Hz at 3200 Hz
+    double quantile = 0.9;
+};
+
+int num_frames(size_t n_samples, const FeatureCfg &f);
+// audio [n] -> [frames][bins] magnitudes, then noise_q90_log1p over the whole window
+void features(const float *audio, size_t n, const FeatureCfg &f, float *out);
+
+// ---- scene (subnoise/sim/scene.py) -------------------------------------------------------------------
+
+struct Tx {                                // TxImpairments
+    double chirp_hz = 0.0, chirp_tau_ms = 20.0, drift_hz_s = 0.0, hum_depth = 0.0, phase_noise_hz = 0.0;
+};
+
+struct Station {
+    std::string text;
+    bool random_trim = false;              // fit_text may drop words from the start (a random message)
+    bool fit = true;
+    double lead_s = 0.5, pitch_hz = 800.0, snr_db = 20.0;
+    Style style;
+    Channel channel;
+    Tx tx;
+};
+
+struct Scene {
+    double duration_s = 12.0;
+    int fs = 3200;
+    int n_ant = 1;
+    bool has_target = true;
+    Station target;
+    Receiver receiver;
+};
+
+double snr_to_amplitude(double snr500_db, double fs);
+// the station's real audio [n_ant][n] added into out; returns its label (characters wholly inside)
+std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out);
+
+struct Rendered {
+    std::vector<float> audio;              // [n_ant][n]
+    std::vector<float> feats;              // [n_ant][frames][bins]
+    int frames = 0, bins = 0;
+    std::string label;
+};
+
+Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool keep_audio);
+
+} // namespace csim

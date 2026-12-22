@@ -1,0 +1,93 @@
+"""The C++ simulator against the Python reference (skipped when subnoise._csim is not built)."""
+import math
+from dataclasses import asdict
+
+import numpy as np
+import pytest
+
+from subnoise import sim_cpp
+from subnoise.config import FeatureConfig
+from subnoise.features import audio_to_features
+from subnoise.sim.morse import KeyerStyle, key_text
+from subnoise.sim.receiver import ReceiverConfig, receive
+
+pytestmark = pytest.mark.skipif(not sim_cpp.available(), reason="subnoise._csim not built (csim/build.sh)")
+C = sim_cpp._csim
+
+
+def _audio(seed=0, n=3200 * 12):
+    rng = np.random.default_rng(seed)
+    t = np.arange(n) / 3200
+    key = (np.floor(t / 0.25) % 2 == 0)
+    return (rng.standard_normal(n) + 2.0 * key * np.sin(2 * np.pi * 801 * t)).astype(np.float32)
+
+
+def test_features_match_python():
+    a = _audio()
+    np.testing.assert_allclose(C.features(a), audio_to_features(a, FeatureConfig())[0], atol=2e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("cfg", [
+    ReceiverConfig(),
+    ReceiverConfig(agc=False, clip_level=None, adc_bits=None),
+    ReceiverConfig(filter_low_hz=700, filter_high_hz=900, agc_decay_ms=80, agc_hang_ms=200, clip_level=0.6, adc_bits=8),
+    ReceiverConfig(blanker_threshold=4.0, adc_bits=24),
+])
+def test_receiver_matches_python(cfg):
+    a = _audio(1) * 0.1
+    a[::997] += 30.0   # impulses for the blanker
+    rx = {k: (v if v is not None else math.nan) for k, v in asdict(cfg).items()}
+    rx["adc_bits"] = cfg.adc_bits or 0
+    got = C.receive(a, rx, 3200.0)
+    want = receive(a[None].copy(), 3200, cfg, np.random.default_rng(0))[0]
+    lsb = 2.0 ** -(cfg.adc_bits - 1) if cfg.adc_bits else 0.0
+    assert np.mean(np.abs(got - want) <= 1e-4 + lsb * 1.01) > 0.999
+
+
+def test_keying_matches_python_without_randomness():
+    for wpm, rise, ramp in ((12, 5.0, "cosine"), (30, 2.0, "blackman_harris"), (45, 0.3, "hard")):
+        s = KeyerStyle(wpm=wpm, keyer="paddle", jitter=0.0, speed_drift=0.0, rise_ms=rise, ramp=ramp)
+        k = key_text("CQ DE OK1IAK 5NN", s, 3200, np.random.default_rng(0), lead_s=0.3, total_s=10.0)
+        env, gate = C.key_text("CQ DE OK1IAK 5NN", sim_cpp.style_dict(s), 3200, 0, 0.3, 10.0)
+        np.testing.assert_array_equal(gate.astype(bool), k.gate)
+        np.testing.assert_allclose(env, k.envelope, atol=1e-6)
+
+
+def test_estimate_duration_matches_python():
+    from subnoise.sim.morse import estimate_duration
+    s = KeyerStyle(wpm=23, weight=3.3, char_gap=3.6, word_gap=7.9, farnsworth_wpm=15)
+    assert abs(C.estimate_duration("TEST DE W1AW 73", sim_cpp.style_dict(s)) - estimate_duration("TEST DE W1AW 73", s)) < 1e-9
+
+
+@pytest.mark.parametrize("spread", [0.1, 1.0, 10.0])
+def test_doppler_power_and_correlation(spread):
+    fs = 50.0 if spread < 5 else 400.0
+    n = int(fs * (2000 / spread if spread < 5 else 300))
+    zs = [C.doppler(n, fs, spread, s) for s in range(4)]
+    z = np.concatenate([x[:, 0] + 1j * x[:, 1] for x in zs])
+    assert abs(np.mean(np.abs(z) ** 2) - 1.0) < 0.1
+    sig = spread / 2
+    for lag_s in (0.1 / spread, 0.3 / spread):
+        k = int(round(lag_s * fs))
+        rho = np.mean([abs(np.mean((x[k:, 0] + 1j * x[k:, 1]) * np.conj(x[:-k, 0] + 1j * x[:-k, 1])))
+                       for x in zs])
+        assert abs(rho - math.exp(-2 * math.pi ** 2 * sig ** 2 * (k / fs) ** 2)) < 0.06
+
+
+def test_render_snr_and_label():
+    from subnoise.sim.channel import ChannelModel
+    from subnoise.sim.scene import SceneConfig, Station
+    cfg = SceneConfig(target=Station(text="CQ CQ DE OK1IAK OK1IAK K", style=KeyerStyle(wpm=25, jitter=0.0),
+                                     snr_db=10.0, channel=ChannelModel("static"), lead_s=0.5),
+                      receiver=ReceiverConfig(filter_low_hz=50, filter_high_hz=1550, agc=False, clip_level=None,
+                                              adc_bits=None))
+    feats, label, audio = sim_cpp.render(cfg, 3, keep_audio=True)
+    from subnoise.sim.scene import render_scene
+    assert label == render_scene(cfg, np.random.default_rng(0)).target_text   # the same fit, no jitter
+    assert feats.shape == (1, 801, 3)
+    # the tone stands 10 dB over the noise in 500 Hz: compare the 800 Hz bin's power key-down/key-up
+    spec = np.abs(np.fft.rfft(audio[0])) ** 2
+    f = np.fft.rfftfreq(audio.shape[1], 1 / 3200)
+    tone = spec[(f > 790) & (f < 810)].sum()
+    noise = np.median(spec[(f > 1000) & (f < 1500)]) * np.sum((f > 790) & (f < 810))
+    assert tone > 10 * noise
