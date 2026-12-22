@@ -7,7 +7,7 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from .config import CHAR_TO_INDEX, FeatureConfig
 from .features import audio_to_features
-from .sim.scene import random_scene_config, render_scene
+from .sim.scene import SNR500_RANGE, random_scene_config, render_scene
 
 
 def encode_text(text: str) -> list[int]:
@@ -16,7 +16,7 @@ def encode_text(text: str) -> list[int]:
 
 class SyntheticCW(IterableDataset):
     def __init__(self, seed: int = 0, duration_s: float = 12.0, n_ant: int = 1, difficulty: float = 1.0,
-                 snr_range=(-12.0, 25.0), feature: FeatureConfig | None = None):
+                 snr_range=SNR500_RANGE, feature: FeatureConfig | None = None):
         self.seed, self.duration_s, self.n_ant = seed, duration_s, n_ant
         self.snr_range = snr_range
         self.feature = feature or FeatureConfig()

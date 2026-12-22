@@ -20,6 +20,7 @@ from subnoise.data import SyntheticCW, collate, make_fixed_set  # noqa: E402
 from subnoise.decode import cer, greedy_decode  # noqa: E402
 from subnoise.model import NarrowConformer  # noqa: E402
 from subnoise.config import CHARS  # noqa: E402
+from subnoise.eval.quick import QuickBench  # noqa: E402
 
 
 def evaluate(model, val, device, bs=64):
@@ -37,7 +38,7 @@ def evaluate(model, val, device, bs=64):
                 c = cer(hyp, ref) if ref else float(len(hyp) > 0)
                 tot_e += c * max(len(ref), 1)
                 tot_n += max(len(ref), 1)
-                key = int(math.floor(snr / 5) * 5) if not math.isnan(snr) else 999
+                key = int(math.floor(snr / 10) * 10) if not math.isnan(snr) else 999
                 by_snr.setdefault(key, []).append(c)
     model.train()
     return tot_e / max(tot_n, 1), {k: float(np.mean(v)) for k, v in sorted(by_snr.items())}
@@ -54,6 +55,7 @@ def main():
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--curriculum-steps", type=int, default=20_000, help="ramp difficulty 0.2 -> 1")
     ap.add_argument("--val-size", type=int, default=512)
+    ap.add_argument("--quick-overs", type=int, default=8, help="overs a point of the in-loop quick bench")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--out", default="checkpoints/narrow")
     ap.add_argument("--resume", default=None)
@@ -96,8 +98,11 @@ def main():
         p = (s - args.warmup) / max(args.steps - args.warmup, 1)
         return args.lr * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(p, 1.0))))
 
-    print("building validation set ...")
+    print("building validation sets ...")
+    # the training distribution at full difficulty (how well it fits), and the quick bench (cw_bench
+    # conditions, payload CER: what is selected on)
     val = make_fixed_set(args.val_size, seed=12345, duration_s=args.duration, n_ant=args.n_ant, difficulty=1.0)
+    quick = QuickBench(overs=args.quick_overs)
 
     ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2)
     loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch, num_workers=args.workers, collate_fn=collate,
@@ -136,12 +141,17 @@ def main():
             print(f"step {step} loss {loss_ema:.3f} diff {ds.difficulty:.2f} lr {lr_at(step):.2e} {seen / dt:.0f} samples/s", flush=True)
         if step % args.eval_every == 0 or step == args.steps:
             c, by = evaluate(model, val, device)
-            print(f"[eval] step {step} CER {c * 100:.2f}%  by SNR(dB,2500Hz): " +
+            print(f"[eval] step {step} train-dist CER {c * 100:.2f}%  by SNR500 (10 dB bins): " +
                   " ".join(f"{k}:{v * 100:.1f}" for k, v in by.items()), flush=True)
-            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "cfg": vars(cfg)}
+            q = quick(model, device)
+            model.train()
+            print(f"[quick] step {step} mean CER {q['mean'] * 100:.2f}%  " +
+                  "  ".join(f"{k}:{v * 100:.1f}" for k, v in q.items() if k != "mean"), flush=True)
+            ck = {"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "cfg": vars(cfg),
+                  "quick": q}
             torch.save(ck, out / "last.pt")
-            if c < best:
-                best = c
+            if q["mean"] < best:
+                best = q["mean"]
                 torch.save(ck, out / "best.pt")
 
 

@@ -1,7 +1,8 @@
 """Compose a band scene: target CW station + QRM stations + noise, through channel and receiver.
 
-SNR convention: average target power (key down) relative to AWGN in a 2500 Hz bandwidth.
-(SNR in the 50 Hz CW bandwidth is +17 dB higher.)
+SNR convention: SNR500, the target's key-down power (mean over the fading) over the AWGN in 500 Hz,
+as SDRIAK's cw_bench, ionospotter and the eval bench (subnoise/eval) use it. SNR in 2500 Hz, e04's
+convention, is 7 dB lower.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from .text import random_message
 class TxImpairments:
     chirp_hz: float = 0.0  # frequency offset at key-down, decays with tau
     chirp_tau_ms: float = 20.0
-    drift_hz: float = 0.0  # total linear drift over the window
+    drift_hz_s: float = 0.0  # linear frequency drift, Hz/s
     hum_depth: float = 0.0  # AM at 2x mains
     phase_noise_hz: float = 0.0
 
@@ -72,10 +73,13 @@ class Scene:
     config: SceneConfig
 
 
+REF_BW_HZ = 500.0
+
+
 def snr_to_amplitude(snr_db: float, fs: float) -> float:
-    """Tone amplitude giving `snr_db` against unit-variance white noise, 2500 Hz reference BW."""
+    """Tone amplitude giving `snr_db` (SNR500) against unit-variance white noise."""
     n0 = 2.0 / fs  # noise power per Hz for unit variance real noise over [0, fs/2]
-    return float(np.sqrt(2.0 * 10 ** (snr_db / 10) * n0 * 2500.0))
+    return float(np.sqrt(2.0 * 10 ** (snr_db / 10) * n0 * REF_BW_HZ))
 
 
 def render_station(st: Station, cfg: SceneConfig, rng: np.random.Generator) -> tuple[np.ndarray, str, list]:
@@ -102,7 +106,7 @@ def render_station(st: Station, cfg: SceneConfig, rng: np.random.Generator) -> t
     else:
         label, spans = "", []
     t = np.arange(n) / fs
-    f = st.pitch_hz + st.tx.drift_hz * (t / cfg.duration_s - 0.5)
+    f = st.pitch_hz + st.tx.drift_hz_s * (t - 0.5 * cfg.duration_s)
     if st.tx.chirp_hz:
         f = f + st.tx.chirp_hz * np.exp(-age / (st.tx.chirp_tau_ms * 1e-3))
     if st.tx.phase_noise_hz:
@@ -134,7 +138,7 @@ def render_scene(cfg: SceneConfig, rng: np.random.Generator) -> Scene:
     for fhz, lvl in nc.carriers:
         x += snr_to_amplitude(lvl, fs) * nz.carrier(n, fs, fhz, rng)[None] * rng.uniform(0.3, 1.0, (na, 1))
     for fc, lvl in nc.ssb:
-        g = 10 ** (lvl / 20) * np.sqrt(2500 * 2 / fs)
+        g = 10 ** (lvl / 20) * np.sqrt(REF_BW_HZ * 2 / fs)
         x += g * nz.ssb_splatter(n, fs, rng, fc)[None] * rng.uniform(0.3, 1.0, (na, 1))
     for fc, lvl, kind in nc.fsk:
         sig = nz.fsk(n, fs, rng, fc, 170.0, 45.45, 2) if kind == "rtty" else nz.fsk(n, fs, rng, fc, 6.25, 6.25, 8)
@@ -146,80 +150,148 @@ def render_scene(cfg: SceneConfig, rng: np.random.Generator) -> Scene:
 
 
 # --------------------------------------------------------------------------------------------
-# Random scene sampling (curriculum knob: difficulty in [0, 1])
+# Random scene sampling: a clean baseline plus a few impairments (curriculum knob: difficulty)
 # --------------------------------------------------------------------------------------------
+#
+# Every scene starts as one station on a static channel through a benign receiver. Then K impairments
+# are drawn without replacement from IMPAIRMENTS by weight, K ~ Poisson(MEAN_IMPAIRMENTS * difficulty)
+# capped at MAX_IMPAIRMENTS, so most scenes carry one or two effects and their causes stay separable.
+# Ranges cover the eval bench's grid (subnoise/eval) and the narrow model's known failures
+# (docs/REVIEW.md §9): 45-50 WPM, 10-30 Hz flutter, 2 Hz/s drift, slow digits.
 
-def random_tx(rng: np.random.Generator) -> TxImpairments:
+WPM_RANGE = (8.0, 50.0)
+SNR500_RANGE = (-12.0, 30.0)
+SNR500_EASY_FLOOR = 10.0          # the SNR floor at difficulty 0 (it falls to SNR500_RANGE[0] at 1)
+MEAN_IMPAIRMENTS = 1.6
+MAX_IMPAIRMENTS = 4
+P_EMPTY = 0.04                    # no target: the label is empty
+
+IMPAIRMENTS: dict[str, float] = {
+    "fading": 3.0,       # a Watterson preset (ITU/CCIR, mid/low/high latitude, flutter, NVIS)
+    "drift": 1.0,        # the target drifts up to +-2.5 Hz/s
+    "chirp": 0.5,        # each key-down starts off frequency and settles
+    "tx_misc": 0.3,      # hum AM, phase noise
+    "cut": 1.0,          # the window opens and closes mid-transmission
+    "qrm_near": 1.0,     # 1-2 stations 25-150 Hz away
+    "qrm_far": 0.8,      # 1-4 stations 150-700 Hz away
+    "cochannel": 0.5,    # a weaker station within +-40 Hz of the target
+    "impulses": 1.0,     # QRN crashes and/or crackle
+    "interferers": 0.6,  # carriers, SSB splatter, RTTY/FT8, radar
+    "powerline": 0.3,    # mains-harmonic buzz
+    "receiver": 0.6,     # a harsh receiver: narrow filter, fast AGC, clipping, few ADC bits, blanker
+}
+
+
+def random_tx(rng: np.random.Generator, kinds: set[str]) -> TxImpairments:
     tx = TxImpairments()
-    if rng.random() < 0.15:
-        tx.chirp_hz = float(rng.normal(0, 15))
+    if "drift" in kinds:
+        tx.drift_hz_s = float(rng.choice([-1, 1]) * np.exp(rng.uniform(np.log(0.05), np.log(2.5))))
+    if "chirp" in kinds:
+        tx.chirp_hz = float(np.clip(rng.normal(0, 15), -40, 40))
         tx.chirp_tau_ms = float(rng.uniform(5, 80))
-    if rng.random() < 0.3:
-        tx.drift_hz = float(rng.normal(0, 6))
-    if rng.random() < 0.08:
-        tx.hum_depth = float(rng.uniform(0.05, 0.4))
-    if rng.random() < 0.1:
-        tx.phase_noise_hz = float(rng.uniform(0.5, 5))
+    if "tx_misc" in kinds:
+        if rng.random() < 0.5:
+            tx.hum_depth = float(rng.uniform(0.05, 0.4))
+        else:
+            tx.phase_noise_hz = float(rng.uniform(0.5, 5))
     return tx
 
 
+def benign_receiver(rng: np.random.Generator, pitch_hz: float) -> ReceiverConfig:
+    bw = float(np.exp(rng.uniform(np.log(250), np.log(2700))))
+    lo = max(50.0, pitch_hz - bw * rng.uniform(0.3, 0.7))
+    r = ReceiverConfig(filter_low_hz=lo, filter_high_hz=max(lo + bw, pitch_hz + 100), filter_edge_hz=float(rng.uniform(20, 150)))
+    r.agc = rng.random() < 0.7
+    r.agc_attack_ms = float(rng.uniform(1, 10))
+    r.agc_decay_ms = float(np.exp(rng.uniform(np.log(150), np.log(2000))))
+    r.agc_hang_ms = float(rng.choice([0.0, rng.uniform(50, 500)]))
+    r.agc_max_gain_db = float(rng.uniform(40, 90))
+    r.clip_level = None
+    r.adc_bits = int(rng.choice([16, 16, 24]))
+    r.blanker_threshold = None
+    return r
+
+
+def harsh_receiver(rng: np.random.Generator, pitch_hz: float, fs: float) -> ReceiverConfig:
+    r = random_receiver(rng, pitch_hz, fs)
+    if rng.random() < 0.4:  # a narrow CW filter
+        bw = float(rng.uniform(100, 300))
+        r.filter_low_hz = pitch_hz - bw * rng.uniform(0.35, 0.65)
+        r.filter_high_hz = r.filter_low_hz + bw
+    return r
+
+
+def _impairment_count(rng: np.random.Generator, d: float) -> int:
+    return int(min(rng.poisson(MEAN_IMPAIRMENTS * d), MAX_IMPAIRMENTS))
+
+
 def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, duration_s: float = 12.0,
-                        n_ant: int = 1, center_hz: float = 800.0, snr_range=(-12.0, 25.0),
-                        p_empty: float = 0.04) -> SceneConfig:
+                        n_ant: int = 1, center_hz: float = 800.0, snr_range=SNR500_RANGE,
+                        p_empty: float = P_EMPTY, force: set[str] | None = None) -> SceneConfig:
+    """force: impairments to apply regardless of the draw (tests and diagnostics)."""
     d = float(np.clip(difficulty, 0.0, 1.0))
     cfg = SceneConfig(duration_s=duration_s, n_ant=n_ant)
+    names = list(IMPAIRMENTS)
+    w = np.array([IMPAIRMENTS[k] for k in names])
+    k = _impairment_count(rng, d)
+    kinds = set(rng.choice(names, size=k, replace=False, p=w / w.sum())) if k else set()
+    kinds |= force or set()
+
     lo, hi = snr_range
-    lo = hi - (hi - lo) * (0.3 + 0.7 * d)
-    style = random_style(rng)
+    lo = SNR500_EASY_FLOOR + (lo - SNR500_EASY_FLOOR) * d
     target = Station(
-        style=style,
-        # Skimmer use: target is snapped to the nearest 12.5 Hz bin -> residual offset up to +-6.25 Hz.
-        pitch_hz=center_hz + float(rng.uniform(-6.25, 6.25) * d + rng.normal(0, 1.0)),
+        style=random_style(rng, WPM_RANGE),
+        # a skimmer centres the 3-bin tile on the nearest 12.5 Hz bin: the residual offset is up to +-6.25 Hz
+        pitch_hz=center_hz + float(rng.uniform(-6.25, 6.25)),
         snr_db=float(rng.uniform(lo, hi)),
-        channel=random_channel(rng, n_ant) if rng.random() < 0.3 + 0.7 * d else ChannelModel("static"),
-        tx=random_tx(rng) if rng.random() < d else TxImpairments(),
+        channel=random_channel(rng, n_ant) if "fading" in kinds else ChannelModel("static"),
+        tx=random_tx(rng, kinds),
         lead_s=float(rng.uniform(0.05, 2.0)),
     )
-    if rng.random() < 0.4 * d:  # mid-transmission: chars cut at both edges are not labelled
+    if "cut" in kinds:  # characters cut at either edge are not labelled
         target.fit = False
         target.lead_s = float(rng.uniform(-3.0, 1.0))
     cfg.target = None if rng.random() < p_empty else target
 
-    # QRM: other CW stations, some close to the target pitch (the hard case for a 25 Hz-wide model)
-    n_qrm = rng.poisson(3.0 * d)
-    for _ in range(n_qrm):
-        near = rng.random() < 0.35
-        off = float(rng.choice([-1, 1]) * (rng.uniform(25, 150) if near else rng.uniform(150, 700)))
-        if rng.random() < 0.05 * d:
-            off = float(rng.normal(0, 8))  # zero-beat pile-up
-        cfg.qrm.append(Station(
-            style=random_style(rng, (8, 45)),
-            pitch_hz=float(np.clip(center_hz + off, 150, cfg.fs / 2 - 100)),
-            snr_db=target.snr_db + float(rng.normal(0, 10)) + (5.0 if not near else 0.0),
-            channel=random_channel(rng, n_ant),
-            tx=random_tx(rng),
-            lead_s=float(rng.uniform(-6, duration_s - 1)) if rng.random() < 0.7 else float(rng.uniform(0, 3)),
-            fit=False,
-        ))
+    def other(off_hz: float, snr_db: float) -> Station:
+        return Station(style=random_style(rng, (8, 45)),
+                       pitch_hz=float(np.clip(center_hz + off_hz, 150, cfg.fs / 2 - 100)),
+                       snr_db=snr_db, channel=random_channel(rng, n_ant), tx=random_tx(rng, set()),
+                       lead_s=float(rng.uniform(-6, duration_s - 1)) if rng.random() < 0.7 else float(rng.uniform(0, 3)),
+                       fit=False)
+
+    if "qrm_near" in kinds:
+        for _ in range(1 + rng.integers(2)):
+            cfg.qrm.append(other(rng.choice([-1, 1]) * rng.uniform(25, 150), target.snr_db + rng.normal(0, 8)))
+    if "qrm_far" in kinds:
+        for _ in range(1 + rng.integers(4)):
+            cfg.qrm.append(other(rng.choice([-1, 1]) * rng.uniform(150, 700), target.snr_db + rng.normal(5, 10)))
+    if "cochannel" in kinds:
+        cfg.qrm.append(other(rng.choice([-1, 1]) * rng.uniform(8, 40), target.snr_db - rng.uniform(6, 20)))
 
     nc = cfg.noise
-    if rng.random() < 0.4 * d:
-        nc.qrn_rate_hz = float(np.exp(rng.uniform(np.log(0.1), np.log(8))))
-        nc.qrn_level_db = float(rng.uniform(5, 35))
-    if rng.random() < 0.25 * d:
-        nc.crackle_prob = float(np.exp(rng.uniform(np.log(1e-4), np.log(1e-2))))
-        nc.crackle_level_db = float(rng.uniform(5, 25))
-    if rng.random() < 0.15 * d:
+    if "impulses" in kinds:
+        if rng.random() < 0.7:
+            nc.qrn_rate_hz = float(np.exp(rng.uniform(np.log(0.1), np.log(8))))
+            nc.qrn_level_db = float(rng.uniform(5, 35))
+        if nc.qrn_rate_hz == 0 or rng.random() < 0.3:
+            nc.crackle_prob = float(np.exp(rng.uniform(np.log(1e-4), np.log(1e-2))))
+            nc.crackle_level_db = float(rng.uniform(5, 25))
+    if "interferers" in kinds:
+        for _ in range(1 + rng.integers(2)):
+            kind = rng.choice(["carrier", "ssb", "fsk", "radar"], p=[0.4, 0.25, 0.25, 0.1])
+            if kind == "carrier":
+                f = center_hz + rng.choice([-1, 1]) * rng.uniform(40, 700)
+                nc.carriers.append((float(f), float(rng.uniform(0, 35))))
+            elif kind == "ssb":
+                nc.ssb.append((float(rng.uniform(300, 1500)), float(rng.uniform(-5, 20))))
+            elif kind == "fsk":
+                nc.fsk.append((float(rng.uniform(300, 1400)), float(rng.uniform(0, 25)), str(rng.choice(["rtty", "ft8"]))))
+            else:
+                nc.radar_db = float(rng.uniform(0, 20))
+    if "powerline" in kinds:
         nc.powerline_db = float(rng.uniform(0, 20))
         nc.line_hz = float(rng.choice([50.0, 60.0]))
-    for _ in range(rng.poisson(0.5 * d)):
-        nc.carriers.append((float(rng.uniform(200, 1500)), float(rng.uniform(-5, 30))))
-    if rng.random() < 0.15 * d:
-        nc.ssb.append((float(rng.uniform(300, 1500)), float(rng.uniform(-10, 15))))
-    if rng.random() < 0.1 * d:
-        nc.fsk.append((float(rng.uniform(300, 1400)), float(rng.uniform(-5, 20)), str(rng.choice(["rtty", "ft8"]))))
-    if rng.random() < 0.05 * d:
-        nc.radar_db = float(rng.uniform(0, 20))
 
-    cfg.receiver = random_receiver(rng, center_hz, cfg.fs)
+    cfg.receiver = harsh_receiver(rng, center_hz, cfg.fs) if "receiver" in kinds else benign_receiver(rng, center_hz)
     return cfg
