@@ -65,8 +65,9 @@ def main():
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "none"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--no-compile", action="store_true", help="eager mode (torch.compile is the default)")
-    ap.add_argument("--sim", default="py", choices=["py", "cpp"],
-                    help="py: the Python simulator in DataLoader processes; cpp: the C++ one on threads (csim/)")
+    ap.add_argument("--sim", default="cpp", choices=["cpp", "py"],
+                    help="cpp: the C++ simulator on threads (csim/, build with csim/build.sh); py: the Python "
+                         "reference simulator in DataLoader processes")
     ap.add_argument("--depth", type=int, default=16, help="--sim cpp: batches rendered ahead")
     args = ap.parse_args()
 

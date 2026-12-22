@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "fft.h"
+#include "noise.h"
 #include "rng.h"
 
 namespace csim {
@@ -118,6 +119,7 @@ struct Scene {
     bool has_target = true;
     Station target;
     std::vector<Station> qrm;              // other CW stations (fit = false)
+    Noise noise;                           // QRN, crackle, power line, carriers, SSB, FSK, radar
     Receiver receiver;
 };
 

@@ -119,16 +119,9 @@ def render_station(st: Station, cfg: SceneConfig, rng: np.random.Generator) -> t
     return snr_to_amplitude(st.snr_db, fs) * y.real.astype(np.float32), label, spans
 
 
-def render_scene(cfg: SceneConfig, rng: np.random.Generator) -> Scene:
-    fs, n, na = cfg.fs, int(round(cfg.duration_s * cfg.fs)), cfg.n_ant
-    x = nz.awgn(na, n, rng)
-    text, spans = "", []
-    if cfg.target is not None:
-        sig, text, spans = render_station(cfg.target, cfg, rng)
-        x += sig
-    for st in cfg.qrm:
-        x += render_station(st, cfg, rng)[0]
-    nc = cfg.noise
+def add_noise(x: np.ndarray, nc: NoiseConfig, fs: int, rng: np.random.Generator) -> None:
+    """Every noise and interference source of `nc` added into x [n_ant, n], in place."""
+    na, n = x.shape
     if nc.qrn_rate_hz > 0:
         x += nz.qrn_crashes(na, n, fs, rng, nc.qrn_rate_hz, nc.qrn_level_db)
     if nc.crackle_prob > 0:
@@ -145,6 +138,18 @@ def render_scene(cfg: SceneConfig, rng: np.random.Generator) -> Scene:
         x += snr_to_amplitude(lvl, fs) * sig[None] * rng.uniform(0.3, 1.0, (na, 1))
     if nc.radar_db is not None:
         x += nz.radar_pulses(na, n, fs, rng, nc.radar_db)
+
+
+def render_scene(cfg: SceneConfig, rng: np.random.Generator) -> Scene:
+    fs, n, na = cfg.fs, int(round(cfg.duration_s * cfg.fs)), cfg.n_ant
+    x = nz.awgn(na, n, rng)
+    text, spans = "", []
+    if cfg.target is not None:
+        sig, text, spans = render_station(cfg.target, cfg, rng)
+        x += sig
+    for st in cfg.qrm:
+        x += render_station(st, cfg, rng)[0]
+    add_noise(x, cfg.noise, fs, rng)
     audio = receive(x, fs, cfg.receiver, rng)
     return Scene(audio=audio, target_text=text, target_spans=spans, config=cfg)
 

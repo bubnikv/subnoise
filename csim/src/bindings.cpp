@@ -79,30 +79,62 @@ Receiver receiver_from(const nb::dict &d) {
     return r;
 }
 
+Station station_from(const nb::dict &t) {
+    Station st;
+    st.text = get(t, "text", std::string());
+    st.random_trim = get(t, "random_trim", false);
+    st.fit = get(t, "fit", true);
+    st.lead_s = get(t, "lead_s", st.lead_s);
+    st.pitch_hz = get(t, "pitch_hz", st.pitch_hz);
+    st.snr_db = get(t, "snr_db", st.snr_db);
+    st.style = style_from(nb::cast<nb::dict>(t["style"]));
+    st.channel = channel_from(nb::cast<nb::dict>(t["channel"]));
+    nb::dict tx = nb::cast<nb::dict>(t["tx"]);
+    st.tx.chirp_hz = get(tx, "chirp_hz", 0.0);
+    st.tx.chirp_tau_ms = get(tx, "chirp_tau_ms", 20.0);
+    st.tx.drift_hz_s = get(tx, "drift_hz_s", 0.0);
+    st.tx.hum_depth = get(tx, "hum_depth", 0.0);
+    st.tx.phase_noise_hz = get(tx, "phase_noise_hz", 0.0);
+    return st;
+}
+
+Noise noise_from(const nb::dict &d) {
+    Noise nc;
+    nc.qrn_rate_hz = get(d, "qrn_rate_hz", 0.0);
+    nc.qrn_level_db = get(d, "qrn_level_db", 20.0);
+    nc.crackle_prob = get(d, "crackle_prob", 0.0);
+    nc.crackle_level_db = get(d, "crackle_level_db", 15.0);
+    nc.powerline_db = get(d, "powerline_db", kNaN);
+    nc.line_hz = get(d, "line_hz", 50.0);
+    nc.radar_db = get(d, "radar_db", kNaN);
+    if (d.contains("carriers"))
+        for (nb::handle h : nb::cast<nb::list>(d["carriers"])) {
+            auto t = nb::cast<nb::tuple>(h);
+            nc.carriers.emplace_back(nb::cast<double>(t[0]), nb::cast<double>(t[1]));
+        }
+    if (d.contains("ssb"))
+        for (nb::handle h : nb::cast<nb::list>(d["ssb"])) {
+            auto t = nb::cast<nb::tuple>(h);
+            nc.ssb.emplace_back(nb::cast<double>(t[0]), nb::cast<double>(t[1]));
+        }
+    if (d.contains("fsk"))
+        for (nb::handle h : nb::cast<nb::list>(d["fsk"])) {
+            auto t = nb::cast<nb::tuple>(h);
+            nc.fsk.push_back({nb::cast<double>(t[0]), nb::cast<double>(t[1]), nb::cast<std::string>(t[2]) == "ft8"});
+        }
+    return nc;
+}
+
 Scene scene_from(const nb::dict &d) {
     Scene sc;
     sc.duration_s = get(d, "duration_s", sc.duration_s);
     sc.fs = get(d, "fs", sc.fs);
     sc.n_ant = get(d, "n_ant", sc.n_ant);
     sc.has_target = d.contains("target") && !d["target"].is_none();
-    if (sc.has_target) {
-        nb::dict t = nb::cast<nb::dict>(d["target"]);
-        Station &st = sc.target;
-        st.text = get(t, "text", std::string());
-        st.random_trim = get(t, "random_trim", false);
-        st.fit = get(t, "fit", true);
-        st.lead_s = get(t, "lead_s", st.lead_s);
-        st.pitch_hz = get(t, "pitch_hz", st.pitch_hz);
-        st.snr_db = get(t, "snr_db", st.snr_db);
-        st.style = style_from(nb::cast<nb::dict>(t["style"]));
-        st.channel = channel_from(nb::cast<nb::dict>(t["channel"]));
-        nb::dict tx = nb::cast<nb::dict>(t["tx"]);
-        st.tx.chirp_hz = get(tx, "chirp_hz", 0.0);
-        st.tx.chirp_tau_ms = get(tx, "chirp_tau_ms", 20.0);
-        st.tx.drift_hz_s = get(tx, "drift_hz_s", 0.0);
-        st.tx.hum_depth = get(tx, "hum_depth", 0.0);
-        st.tx.phase_noise_hz = get(tx, "phase_noise_hz", 0.0);
-    }
+    if (sc.has_target) sc.target = station_from(nb::cast<nb::dict>(d["target"]));
+    if (d.contains("qrm"))
+        for (nb::handle h : nb::cast<nb::list>(d["qrm"])) sc.qrm.push_back(station_from(nb::cast<nb::dict>(h)));
+    if (d.contains("noise")) sc.noise = noise_from(nb::cast<nb::dict>(d["noise"]));
     sc.receiver = receiver_from(nb::cast<nb::dict>(d["receiver"]));
     return sc;
 }
@@ -179,6 +211,19 @@ NB_MODULE(_csim, m) {
         return estimate_duration(text, style_from(style));
     });
 
+    m.def("noise_audio", [](nb::dict noise, size_t n, int n_ant, double fs, uint64_t seed) {
+        const Noise nc = noise_from(noise);
+        Rng rng(seed);
+        Audio a(static_cast<size_t>(n_ant), std::vector<float>(n, 0.0f));
+        {
+            nb::gil_scoped_release rel;
+            add_noise(a, fs, nc, rng);
+        }
+        std::vector<float> flat;
+        for (auto &ch : a) flat.insert(flat.end(), ch.begin(), ch.end());
+        return to_numpy(std::move(flat), {static_cast<size_t>(n_ant), n});
+    }, "the noise sources of a NoiseConfig alone (no AWGN, no receiver) -> [n_ant, n]");
+
     m.def("random_message", [](uint64_t seed) {
         Rng rng(seed);
         return random_message(rng);
@@ -206,6 +251,9 @@ NB_MODULE(_csim, m) {
         d["fit"] = sc.target.fit;
         d["agc"] = sc.receiver.agc;
         d["adc_bits"] = sc.receiver.adc_bits;
+        const Noise &nc = sc.noise;
+        d["noisy"] = nc.qrn_rate_hz > 0 || nc.crackle_prob > 0 || !std::isnan(nc.powerline_db) || !nc.carriers.empty() ||
+                     !nc.ssb.empty() || !nc.fsk.empty() || !std::isnan(nc.radar_db);
         return d;
     }, nb::arg("seed"), nb::arg("difficulty"), nb::arg("allowed") = kRenderedImpairments);
 

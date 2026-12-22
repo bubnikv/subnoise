@@ -15,9 +15,8 @@ enum Impairment : uint32_t {
     kReceiverHarsh, kNumImpairments
 };
 
-// The impairments the C++ renderer draws so far (the noise sources come with the next step).
-constexpr uint32_t kRenderedImpairments = ~((1u << kImpulses) | (1u << kInterferers) | (1u << kPowerline)) &
-                                          ((1u << kNumImpairments) - 1);
+// The impairments the C++ renderer draws: all of them.
+constexpr uint32_t kRenderedImpairments = (1u << kNumImpairments) - 1;
 
 struct SamplerCfg {
     double duration_s = 12.0;

@@ -93,10 +93,8 @@ def test_render_snr_and_label():
     assert tone > 10 * noise
 
 
-def _py_stats(n, d, monkeypatch):
+def _py_stats(n, d):
     import subnoise.sim.scene as sc
-    for k in ("impulses", "interferers", "powerline"):   # the menu the C++ renderer has so far
-        monkeypatch.setitem(sc.IMPAIRMENTS, k, 0.0)
     rng = np.random.default_rng(5)
     rows = []
     for _ in range(n):
@@ -105,7 +103,9 @@ def _py_stats(n, d, monkeypatch):
         rows.append(dict(has_target=t is not None, faded=bool(c.target.channel.paths) if t else None,
                          cut=(not t.fit) if t else None, n_qrm=len(c.qrm), agc=c.receiver.agc,
                          bits8=c.receiver.adc_bits == 8, snr=t.snr_db if t else None,
-                         wpm=t.style.wpm if t else None, straight=(t.style.keyer == "straight") if t else None))
+                         wpm=t.style.wpm if t else None, straight=(t.style.keyer == "straight") if t else None,
+                         noisy=c.noise.qrn_rate_hz > 0 or c.noise.crackle_prob > 0 or c.noise.powerline_db is not None
+                         or bool(c.noise.carriers or c.noise.ssb or c.noise.fsk) or c.noise.radar_db is not None))
     return rows
 
 
@@ -115,15 +115,15 @@ def _cpp_stats(n, d):
         s = C.sample_scene(1000 + i, d)
         rows.append(dict(has_target=s["has_target"], faded=s["n_paths"] > 0, cut=not s["fit"], n_qrm=s["n_qrm"],
                          agc=s["agc"], bits8=s["adc_bits"] == 8, snr=s["snr_db"], wpm=s["wpm"],
-                         straight=s["keyer"] == 2))
+                         straight=s["keyer"] == 2, noisy=s["noisy"]))
     return rows
 
 
 @pytest.mark.parametrize("d", [0.3, 1.0])
-def test_sampler_matches_python(d, monkeypatch):
+def test_sampler_matches_python(d):
     n = 4000
-    py, cp = _py_stats(n, d, monkeypatch), _cpp_stats(n, d)
-    for key in ("has_target", "faded", "cut", "agc", "bits8", "straight"):
+    py, cp = _py_stats(n, d), _cpp_stats(n, d)
+    for key in ("has_target", "faded", "cut", "agc", "bits8", "straight", "noisy"):
         a = np.mean([r[key] for r in py if r[key] is not None])
         b = np.mean([r[key] for r in cp if r[key] is not None])
         tol = 4 * np.sqrt(max(a * (1 - a), 1e-4) / n * 2) + 0.005
@@ -152,3 +152,47 @@ def test_stream_is_deterministic_and_well_formed():
         assert int(la.sum()) == ta.numel() and ta.min() >= 0 and ta.max() <= 40
         assert np.array_equal(fa.numpy(), fb.numpy()) and np.array_equal(ta.numpy(), tb.numpy())
         assert np.allclose(sa.numpy(), sb.numpy(), equal_nan=True)
+
+
+NOISES = {
+    "qrn": dict(qrn_rate_hz=2.0, qrn_level_db=25.0),
+    "crackle": dict(crackle_prob=3e-3, crackle_level_db=15.0),
+    "powerline": dict(powerline_db=12.0, line_hz=50.0),
+    "carrier": dict(carriers=[(950.0, 20.0)]),
+    "ssb": dict(ssb=[(1100.0, 10.0)]),
+    "rtty": dict(fsk=[(1000.0, 15.0, "rtty")]),
+    "ft8": dict(fsk=[(1000.0, 15.0, "ft8")]),
+    "radar": dict(radar_db=10.0),
+}
+
+
+@pytest.mark.parametrize("name", list(NOISES))
+def test_noise_sources_match_python(name):
+    from subnoise.sim.scene import NoiseConfig, add_noise
+    nc = NoiseConfig(**NOISES[name])
+    # QRN's crash energies are Pareto x Pareto: its per-window statistics need many windows to settle
+    n, seeds = 3200 * 12, 400 if name == "qrn" else 40
+    py, cp = [], []
+    for s in range(seeds):
+        x = np.zeros((2, n), np.float32)
+        add_noise(x, nc, 3200, np.random.default_rng(s))
+        py.append(x)
+        cp.append(C.noise_audio(sim_cpp.noise_dict(nc), n, 2, 3200.0, s))
+    py, cp = np.stack(py), np.stack(cp)
+    p_py, p_cp = np.median(np.mean(py ** 2, axis=(1, 2))), np.median(np.mean(cp ** 2, axis=(1, 2)))
+    assert 0.75 < p_cp / p_py < 1.33, (p_py, p_cp)
+    # the tail: per window, the share of samples beyond 3x that window's RMS; the median over windows
+    def tail(x):
+        rms = np.sqrt(np.mean(x ** 2, axis=(1, 2), keepdims=True)) + 1e-12
+        return np.median(np.mean(np.abs(x) > 3 * rms, axis=(1, 2)))
+    t_py, t_cp = tail(py), tail(cp)
+    assert abs(t_cp - t_py) < 0.2 * max(t_py, 1e-3) + 2e-4, (t_py, t_cp)
+
+
+def test_full_scene_renders_everything():
+    from subnoise.sim.scene import random_scene_config
+    rng = np.random.default_rng(9)
+    for i in range(30):
+        cfg = random_scene_config(rng, 1.0, force={"impulses", "interferers", "powerline", "qrm_near"})
+        feats, label, _ = sim_cpp.render(cfg, i, rng)
+        assert feats.shape == (1, 801, 3) and np.all(np.isfinite(feats))

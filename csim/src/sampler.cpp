@@ -265,6 +265,45 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         for (int64_t i = 0, n = 1 + rng.integers(4); i < n; i++) other(sign(rng) * rng.uniform(150, 700), t.snr_db + rng.normal(5, 10));
     if (has(kCochannel)) other(sign(rng) * rng.uniform(8, 40), t.snr_db - rng.uniform(6, 20));
 
+    Noise &nc = sc.noise;
+    if (has(kImpulses)) {
+        if (rng.uniform() < 0.7) {
+            nc.qrn_rate_hz = log_uniform(rng, 0.1, 8);
+            nc.qrn_level_db = rng.uniform(5, 35);
+        }
+        if (nc.qrn_rate_hz == 0 || rng.uniform() < 0.3) {
+            nc.crackle_prob = log_uniform(rng, 1e-4, 1e-2);
+            nc.crackle_level_db = rng.uniform(5, 25);
+        }
+    }
+    if (has(kInterferers)) {
+        static const double kp[] = {0.4, 0.25, 0.25, 0.1};   // carrier, SSB, RTTY/FT8, radar
+        for (int64_t i = 0, n = 1 + rng.integers(2); i < n; i++) {
+            switch (weighted(rng, kp, 4)) {
+            case 0: {
+                const double f = cfg.center_hz + sign(rng) * rng.uniform(40, 700);
+                nc.carriers.emplace_back(f, rng.uniform(0, 35));
+                break;
+            }
+            case 1: {
+                const double f = rng.uniform(300, 1500);
+                nc.ssb.emplace_back(f, rng.uniform(-5, 20));
+                break;
+            }
+            case 2: {
+                const double f = rng.uniform(300, 1400), l = rng.uniform(0, 25);
+                nc.fsk.push_back({f, l, rng.uniform() < 0.5});
+                break;
+            }
+            default: nc.radar_db = rng.uniform(0, 20);
+            }
+        }
+    }
+    if (has(kPowerline)) {
+        nc.powerline_db = rng.uniform(0, 20);
+        nc.line_hz = rng.uniform() < 0.5 ? 50.0 : 60.0;
+    }
+
     sc.receiver = has(kReceiverHarsh) ? harsh_receiver(rng, cfg.center_hz, sc.fs) : benign_receiver(rng, cfg.center_hz);
     return sc;
 }
