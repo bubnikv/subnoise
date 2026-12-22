@@ -1,6 +1,6 @@
 # Reference sources
 
-Git submodules under `ref/`, pinned to the commits that were reviewed. The in-depth
+Git submodules under `ref/` (14), pinned to the commits that were reviewed. The in-depth
 review is in [REVIEW.md](REVIEW.md).
 
 Fetch them with `git submodule update --init --depth 1`. Treat them as reference
@@ -21,6 +21,17 @@ because the licences differ (MIT, MPL-2.0, GPL-3.0).
 | `ref/escher-vocoder-demo` | https://github.com/ibelinp/escher-vocoder-demo | `a93b3c7` | 2026-12-20 | none | Demo page and audio only |
 | `ref/mondrian-vocoder` | https://github.com/ibelinp/mondrian-vocoder | `5111f42` | 2026-12-20 | MIT | HF neural vocoder; causal ConvNeXt C engine, HF chansim |
 | `ref/mondrian-vocoder-demo` | https://github.com/ibelinp/mondrian-vocoder-demo | `447692c` | 2026-12-20 | none | Demo page and audio only |
+| `ref/ionospotter` | https://github.com/ok1hra/ionospotter | `02a84f8` | 2026-12-22 | GPL-3.0 (weights MIT, e04) | Production skimmer running our exact narrow model in C (AVX2/SSE/generic); real-air comparison against CW Skimmer; pileup-sim on pathsim; two-antenna phasing; see REVIEW §9.1 |
 | `ref/libms110d` | https://github.com/ibelinp/libms110d | `bdc2be0` | 2026-12-19 | MIT | MIL-STD-188-110D modem (no DNN); clean Watterson reference, evidence-ladder methodology |
 
 Full commit hashes are recorded by git (`git submodule status`).
+
+## Sources that are not repositories
+
+| Source | Author | Date | Read | Role |
+|---|---|---|---|---|
+| [NeuroCW Part 1](https://www.hamskey.com/2026/10/neurocw-part-1-deep-learning-cw-decoder.html) | Ian Lee KD8CEC | 2026-10-31 | 2026-12-22 | 55 M conformer-CTC; intermediate CTC and key-state auxiliary loss; real noise beds; synthetic-only results (REVIEW §9.2) |
+| [NeuroCW Part 2](https://www.hamskey.com/2026/11/neurocw-part-2-call-for-real-on-air-cw.html) | Ian Lee KD8CEC | 2026-11-02 | 2026-12-22 | Call for real recordings with verified transcripts, for a planned open real-air benchmark |
+
+No code, weights or licence are published for NeuroCW. Only our notes are stored, not the
+posts' text.

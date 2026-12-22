@@ -50,3 +50,6 @@
 	path = ref/libms110d
 	url = https://github.com/ibelinp/libms110d
 	shallow = true
+[submodule "ref/ionospotter"]
+	path = ref/ionospotter
+	url = https://github.com/ok1hra/ionospotter

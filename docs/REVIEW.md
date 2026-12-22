@@ -1,7 +1,7 @@
 # Review of reference sources
 
-In-depth review of the 13 projects in `ref/`, pinned to the commits listed in
-[REFERENCES.md](REFERENCES.md). Written 2026-12-22 for the subnoise goals: DNN decoders
+In-depth review of the 14 projects in `ref/`, pinned to the commits listed in
+[REFERENCES.md](REFERENCES.md), plus the NeuroCW blog posts (§9). Written 2026-12-22 for the subnoise goals: DNN decoders
 for CW, then RTTY and denoising, with antenna diversity; trained on a realistic HF
 simulator; deployed as portable, vectorised C that batches many channels on CPU and GPU.
 
@@ -35,6 +35,16 @@ Claims are marked by how they were established:
    real-traffic character statistics (VE3NEA), Blackman-Harris keying edges and contest
    scenarios (MorseRunner), click-vs-crash static (AM simulator), and a theoretical CER
    lower bound (VE3NEA). The first three are already integrated.
+7. **The narrow model works on real air (§9.1).** ionospotter runs our exact model in C
+   around the clock. Against CW Skimmer Server in CQWW 2026 it reached 87 % recall with
+   0.2 % busts, against CW Skimmer Server's 81 % and 3.0 %. That is decoder plus extractor.
+   Its AVX2 kernel costs 1.94 ms per 6 s window, which is the CPU baseline for our engine.
+   It also documents the model's weak spots: ≥ 45 WPM, flutter, drift, channel edge, slow
+   digits and lost word gaps. We now target those in training. **[doc]**
+8. **NeuroCW (§9.2)** is a 55 M-parameter conformer with intermediate CTC and a key-state
+   auxiliary loss, trained on synthetic data plus real noise beds. Its gains over DeepCW are
+   only in-distribution synthetic results. The cheap ideas, the auxiliary heads and real
+   noise beds, are worth adopting; the size is not. **[doc]**
 
 ---
 
@@ -387,6 +397,7 @@ they are kept only for the audio examples.
 | deepcw-engine | 12 s windows every 1 s, log-prob stitching | ~10 × forward | ~2 s + window |
 | DeepRTTY | 6 s windows every 4 s, CTC-spike alignment | ~1.5 × forward | ~2–4 s |
 | web DeepCW | growing 30 s segments re-decoded each second | O(n²) | ~1.25 s |
+| ionospotter v4 | e04 stitcher at L1/G2/S3: 6 s windows every 3 s | ~2 × forward | ~3–5 s |
 | VE3NEA DeepCW | stateful LSTM | 1 × | 1 frame + lookahead |
 | Mondrian/Escher | causal ConvNeXt, frame by frame | 1 × | model delay (120 ms) |
 
@@ -443,3 +454,232 @@ differences lie in how well the synthesis is checked:
     comparison with fldigi, minimodem and MMTTY.
 12. Denoiser: a causal mask network on a 193-bin STFT at 10 ms (HamNoise interface),
     trained on our scenes with the clean faded signal as the target.
+
+---
+
+## 9. Sources added on 2026-12-22
+
+### 9.1 ok1hra/ionospotter — a production skimmer on the narrow model
+
+`ref/ionospotter` at `02a84f8` (GPL-3.0). It is a Linux, C/GLib, multi-band CW/RTTY/digital
+skimmer fed by a Red Pitaya (Dan OK1HRA's fork of Richard OK1BR's skimmer). Its default CW
+engine, "v4.1 DeepCW", runs **the same `model_narrow.onnx` as our replica** (sha256
+`fc80c4ba…46e5`, identical to `ref/deepcw-engine`) through a hand-written C forward pass. It is
+the only project in this set that runs a DeepCW model around the clock on real air and
+measures it against CW Skimmer Server. The engine documentation (`docs/DEEPCW.md`,
+`docs/DEEPCW-V4.md`, `docs/EXTRACTOR.md`, `docs/PHASING.md`) is a log of measured decisions,
+including rejected ones.
+
+**Inference engine** **[code] [doc]**
+- `src/engine/dcw4_kernel.c` and `conformer.inc` hold the narrow network in C. It is a port
+  of SDRIAK's C++ kernel (bubnikv/sdriak `850a08d`, your project). Weights are converted
+  from the ONNX file into an aligned blob by `tools/deepcw_narrow_extract.py`, with a NumPy
+  check against onnxruntime.
+- AVX2+FMA, SSE2 and generic encoders are picked at run time. All three are bit-identical to
+  SDRIAK's C++ (622,440 log-probs, none differ). They agree with onnxruntime to |Δp| ≤ 1e-4.
+- The frontend's uint8 QDQ is reproduced exactly. It is built with `-ffp-contract=off`,
+  because one rounding difference before the quantiser moves a feature by a whole 0.04 step.
+  This is the same effect that cost us up to 3.7 in log-prob before we emulated QDQ.
+- The im2col convolutions are padded to 16 lanes, and the 42 classes to 48.
+- **Cost on an i5-1135G7** (6 s window = 375 frames):
+
+  | Encoder | ms per window | Keyed channels per thread, one window every 3 s |
+  |---|---|---|
+  | AVX2 | 1.94 | ~1,550 |
+  | SSE | 5.19 | ~580 |
+  | generic | 15.5 | ~190 |
+
+  The AVX2 figure is 0.63 ms of CPU per keyed channel-second. The network is ~97 % of a
+  channel's cost. Idle channels run no inference: a keyed-line energy gate decides.
+- **This is the CPU baseline our C engine must beat.** It is per-window, fp32, without int8
+  dot products, and without batching across channels.
+- The old "DeepCW v1" path ran the wide model through onnxruntime, with an optional CUDA
+  execution provider. It batched up to 32 windows per run (80 m replay: 2.9× real time on
+  CUDA against 1.6× on CPU).
+
+**Streaming and stitching** **[code] [doc]**
+- `dcw4_stitch.c` ports e04's `PosteriorStitcher`, run at L 1 s / G 2 s / S 3 s: 6 s windows
+  every 3 s, about 2× re-computation. Our §7.3 figure of ~10× is for e04's default of 12 s
+  windows every 1 s. The overlap is a tunable, not a property of the model.
+- A practical fix: frames no window covered are stored as a gap, not as zero rows. Upstream's
+  zero row per frame grew to ~10–25 GB after hours of quiet channels.
+- **Words, confidences and calls.** Committed characters leave as whole words, with the mean
+  posterior as confidence. A call reader scores each word against MASTER.SCP calls within
+  two edits by the CTC forward sum. A dictionary call that wins by 2 nats replaces the
+  reading. It also re-joins calls torn before a digit.
+- The **evidence extractor** (`callev.c`) groups words into tracks and voices using each
+  word's own frequency offset (< 1 Hz) and level. It sums free-ends CTC keyword scores over
+  repeats and decides runner versus caller from CQ/TU/5NN evidence.
+
+**Measured behaviour of the narrow model** (SDRIAK's and ionospotter's benches) **[doc]**
+- Against their classical decoder (v3):
+  - AWGN 10–40 WPM: 2.5–5 dB more sensitive at 10 % CER;
+  - fading up to 1 Hz spread: 7–14 dB better;
+  - impulse noise: far ahead;
+  - no false text in 20 h of noise.
+- **Worse:**
+  - 45 WPM;
+  - 10–30 Hz flutter;
+  - 2 Hz/s drift;
+  - a tone at a channel's edge;
+  - spurious spaces before digits at ≤ 12 WPM, which tear calls ("OK2B TK").
+- **Word gaps are lost** after long pauses and at the start of an over. CQ runs glue together
+  ("CQCQCQDE", "DEOK1FHI").
+- **The last ~0.4 s of a window is unreliable.** Readings there are 11–44 % right, 71 % at
+  384–512 ms from the end, and 85–92 % further in. The bidirectional model needs about 0.5 s
+  of right context.
+- Two tones 100 Hz apart in one wide-model window produce plausible nonsense. The 3-bin
+  narrow input limits this, but our near-QRM scenes are where it would show.
+- The wide model's InstanceNorm epsilon silenced weak but clean real IQ until each window was
+  peak-normalised. Our narrow pipeline's q90 noise normalisation avoids it.
+
+**Real-air evaluation** **[doc]**
+- Method: `skimmer-compare` runs the live skimmer and CW Skimmer Server on the same antenna,
+  with RBN as the referee and per-episode analysis.
+- CQWW 2026, 159.6 band-hours, all bands:
+
+  | | Recall | Held | Bust |
+  |---|---|---|---|
+  | v4 + balanced extractor | 86.8–87.4 % | 1.2–1.6 % | 0.2–0.3 % |
+  | CW Skimmer Server | 80.5–81.1 % | 1.1 % | 3.0 % |
+
+- Off a contest: 79.4–79.9 % recall against CW Skimmer Server's 74.1–76.3 %.
+- These are system numbers: decoder plus extractor plus MASTER.SCP. They show the narrow model
+  holding up on real air. Much of the margin comes from the CTC posteriors being used
+  downstream, not from greedy text.
+- **A cautionary result** (`docs/WEAK-SIGNAL.md`): a classical weak-signal path that won
+  clearly on their synthetic sweep did worse live and was reverted. "The synthetic bench did
+  not predict live air."
+
+**Synthetic truth: `tools/pileup-sim/`** (credited as "Vojta OK1IAK's method") **[code]**
+- Chain: a MorseRunner-like scene generator → each station's keying at 8 kHz → **pathsim per
+  station**, with its own preset and seed → mix at RF with SNR in 500 Hz → v4 → extractor →
+  a verdict against the exact truth (ok / held / bust / recall, McNemar between variants).
+  Dev and test sets use disjoint seeds and halves of MASTER.SCP, and a spent test set is
+  never reused. It also has an RTTY mode.
+- **Realism check:** the share of clean words (an SCP call, CQ, TEST, 5NN, TU) by SNR is
+  compared between real CQWW dumps and the synthetic presets. Real 26/44/49/61 % at
+  0/10/20/30 dB lies between `ccir-good` and `ccir-moderate`. We can adopt this metric to
+  calibrate our simulator's preset mix against real decodes without transcripts.
+- **Problem found here:** `pathsim-seed.patch` adds only `--seed` and the missing includes. The
+  pinned pathsim `b5fa9ae` still has:
+  - PR 3: non-circular, Hoyt-like fading, about 2× the deep-fade probability;
+  - PR 5: `midlat-quiet` at 0.5 Hz instead of 0.1 Hz, `ccir-poor` at 0.5 Hz, and
+    `midlat-moderate` collapsed to one path.
+
+  Their realism table's `midlat-quiet` row is therefore really a 0.5 Hz channel. PR 6 (AWGN)
+  does not bite, because they add noise in the mixer. Merging PRs 3 and 5 into pathsim, or
+  having pileup-sim use our generator, would correct their benches.
+
+**Two antennas, phased** (`docs/PHASING.md`) **[doc]**
+- `combiner.c` applies per-channel weights (A, B, MRC, MVDR, a fixed weight, or Auto). Layer 2
+  steers each channel's weights from the CW decoder's mark probability (`mark_prob`). The gain
+  is measured on key-down and key-up samples. The weights compete, each judged on the samples
+  that follow it.
+- **Measured over the better antenna:**
+
+  | Data | Transmissions | Median gain |
+  |---|---|---|
+  | Recorded pairs | 648 | +0.67 dB |
+  | Live 10/15 m | 28,770 | +0.28 dB |
+
+  For comparison:
+  - a fixed MRC weight known in advance gives +0.72 dB;
+  - their bound for two antennas with independent noise is +3 dB;
+  - with a common interferer to null, single measurements reached tens of dB (+15.7 dB on
+    one band). PHASING.md "Combining and cancelling" explains these as cancellation, not
+    combining gain.
+- **For our diversity goal:**
+  - median combining gains on real antennas are small. A diversity DNN has to beat MRC/MVDR
+    driven by a decoder's marks, not just a single antenna.
+  - their recorded A/B IQ pairs, `*.cf32` in `[record]` (not in git), would be the real
+    two-antenna test data we lack.
+
+**Licence.** GPL-3.0-or-later. The kernel and stitcher derive from SDRIAK (yours, GPL) and
+e04 (MIT). We treat it as reference material, like the other GPL sources.
+
+### 9.2 NeuroCW (KD8CEC) — a large conformer trained on synthetic data
+
+Blog posts, not a repository: [Part 1](https://www.hamskey.com/2026/10/neurocw-part-1-deep-learning-cw-decoder.html)
+(2026-10-31) and [Part 2](https://www.hamskey.com/2026/11/neurocw-part-2-call-for-real-on-air-cw.html)
+(2026-11-02), by Ian Lee KD8CEC. Read 2026-12-22. Most figures are images, and their numbers
+were not readable. No code, no weights and no licence are published.
+
+**Model** **[doc]**
+- Audio in, text out: a Conformer with CTC for English, Korean (Hangul) and Japanese (Wabun),
+  with a 144-token vocabulary.
+- Input: a "5 ms STFT" over 156–1406 Hz (about 1.25 kHz wide, against our 37.5 Hz).
+- "Large": d = 384, 16 layers, 6 heads, **55.3 M parameters**, about 280× our 199 k.
+- Greedy CTC. RoFormer (RoPE) is cited.
+- **Two auxiliary losses:** intermediate CTC (Lee & Watanabe 2021) and a **key-up/key-down
+  detector** head.
+
+**Training** **[doc]**
+- On-the-fly synthetic data with nothing stored on disk. Text, keying and channel are
+  randomised, with three key types (jitter, weight, rise time). The HF channel simulator has
+  QSB and QRM; its parameters are not given.
+- **Noise beds from five real band recordings** (20 m, 40 m, the CW band), "cleaned of
+  embedded CW".
+- **SNR curriculum:** the lower limit slides from +5 dB to −20 dB over the first 25 % of
+  training. The SNR definition is not stated.
+- Hardware: about 128 GPU-hours over 10 chained runs on a DGX Spark.
+
+**Results** (all synthetic, from the same simulator family; the author says so) **[doc]**
+
+| Test | NeuroCW | DeepCW |
+|---|---|---|
+| Benchmark, 450 clips, AWGN, all SNRs | 5.07 % CER | 18.33 % |
+| Benchmark at −12 dB | 10.18 % | 52.24 % |
+| "Realistic channel", English | 8.42 % | 26.80 % |
+
+- The post does not say which DeepCW was the baseline (web app, wide or narrow).
+- Text claim: ≤ 0.35 % CER down to −8 dB.
+- **Heavy keying weight** (0.55) was missed until two real recordings exposed it. A targeted
+  fine-tune then cut its synthetic error from 13.4 % to 0.1 %.
+- Real-air CER: "not measured yet". Part 2 is a call for real recordings with 100 % verified
+  transcripts, to be released as an open benchmark. Format: native WAV/FLAC, the sender's
+  mistakes kept, prosigns as `<AR>`.
+
+**Assessment**
+- It confirms the recipe we use: synthetic on-the-fly data, a conformer, CTC and an SNR
+  curriculum.
+- It gives no evidence for its size. The comparison is synthetic, in-distribution, and
+  against an unidentified DeepCW. A 55 M model with a 1.25 kHz input is the opposite of our
+  "massively parallel CPU" goal: roughly 300× the narrow model's compute per channel.
+- Ideas worth taking:
+  1. **A key-state auxiliary head.** Our simulator already produces the gate signal
+     (`Keying.gate`). A 1×1 head on the encoder with BCE costs nothing at inference, and it
+     also gives phasing the `mark_prob` signal ionospotter uses.
+  2. **Intermediate CTC** on layer 2 of 3. It is a cheap regulariser.
+  3. **Real noise beds** mixed with synthetic noise. We could record band noise ourselves or
+     cut it from KiwiSDR captures between overs.
+  4. **A curriculum on the SNR floor**, rather than only on our general difficulty knob.
+  5. **Their future open real-air benchmark**, as rung 4 of our evidence ladder, once released.
+
+### 9.3 What changes for subnoise
+
+13. **Baseline numbers for the C engine.** Match or beat 1.94 ms per 6 s window per AVX2
+    thread (0.63 ms per keyed channel-second) for the narrow model. Batching across channels
+    and int8 dot products are where we can win. Use ionospotter's exactness approach:
+    a per-ISA bit-exactness gate, and `-ffp-contract=off` around the QDQ frontend.
+14. **Extend the simulator to the narrow model's measured weak spots**, and report each as its
+    own test-grid axis:
+    - up to 50 WPM (ours stops at 40);
+    - 10–30 Hz flutter (we have `ccir_flutter` at 10 Hz and `auroral_buzz`);
+    - drift up to 2 Hz/s (ours is about 0.5 Hz/s);
+    - mistune to the channel edge;
+    - ≤ 12 WPM digit spacing;
+    - heavy keying weight (we have ±0.35 imbalance);
+    - CQ runs with short word gaps, and long pauses between overs. Make sure our labels keep
+      those spaces.
+15. **Train the key-state auxiliary head and intermediate CTC** on the narrow architecture.
+    The ONNX export drops the extra heads, so the deployment model stays identical.
+16. **Streaming lookahead.** About 0.5 s of right context is what the bidirectional model's
+    tail tells us. A causal or chunked model (recommendation 8b) should get about 0.5 s of
+    lookahead, not zero.
+17. **Realism metric without transcripts.** Compare the clean-word share by SNR between our
+    scenes decoded by the reference model and ionospotter-style real decodes.
+18. **Diversity target.** Beat MRC/MVDR driven by decoder marks, which gives +0.3 to +0.7 dB
+    median on real antennas, not just a single antenna. Ask OK1HRA for recorded A/B pairs as
+    test data.
+19. **pathsim.** Merging PRs 3 and 5 fixes ionospotter's pileup-sim as well.
