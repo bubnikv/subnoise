@@ -1,0 +1,91 @@
+"""Model / feature configuration mirroring deepcw-engine `model_narrow.onnx.json`."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+CHARS: list[str] = list(",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ") + [" "]
+BLANK_INDEX = len(CHARS)  # 41
+NUM_CLASSES = len(CHARS) + 1  # 42
+SPACE_INDEX = CHARS.index(" ")
+CHAR_TO_INDEX = {c: i for i, c in enumerate(CHARS)}
+
+
+@dataclass
+class FeatureConfig:
+    sample_rate: int = 3200
+    fft_length: int = 256
+    win_length: int = 256
+    hop_length: int = 48
+    min_freq_hz: float = 787.5
+    max_freq_hz: float = 812.5
+    noise_level_quantile: float = 0.9
+
+    @property
+    def bin_hz(self) -> float:
+        return self.sample_rate / self.fft_length
+
+    @property
+    def bin_range(self) -> tuple[int, int]:
+        import math
+
+        start = int(math.ceil(self.min_freq_hz / self.bin_hz))
+        stop = int(math.floor(self.max_freq_hz / self.bin_hz)) + 1
+        return start, stop
+
+    @property
+    def n_bins(self) -> int:
+        a, b = self.bin_range
+        return b - a
+
+    @property
+    def center_hz(self) -> float:
+        return 0.5 * (self.min_freq_hz + self.max_freq_hz)
+
+
+@dataclass
+class ModelConfig:
+    in_channels: int = 1  # >1 for antenna diversity (stacked channels)
+    n_freq_bins: int = 3
+    frontend_channels: tuple[int, int] = (12, 24)
+    frontend_groups: tuple[int, int] = (6, 8)
+    d_model: int = 64
+    n_heads: int = 4
+    ff_dim: int = 128
+    n_layers: int = 3
+    conv_kernel: int = 15
+    num_classes: int = NUM_CLASSES
+    dropout: float = 0.1
+    output_time_stride: int = 2
+
+
+@dataclass
+class Metadata:
+    """Values written to the exported `.onnx.json`, compatible with the deepcw examples."""
+
+    feature: FeatureConfig = field(default_factory=FeatureConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+
+    def to_json(self) -> dict:
+        f = self.feature
+        return {
+            "chars": CHARS,
+            "blank_index": BLANK_INDEX,
+            "sample_rate": f.sample_rate,
+            "fft_length": f.fft_length,
+            "win_length": f.win_length,
+            "hop_length": f.hop_length,
+            "output_time_stride": self.model.output_time_stride,
+            "spectrogram_min_freq_hz": f.min_freq_hz,
+            "spectrogram_max_freq_hz": f.max_freq_hz,
+            "spectrogram_frequency_bins": f.n_bins,
+            "normalization": f"noise_q{int(round(f.noise_level_quantile * 100))}_log1p",
+            "noise_level_quantile": f.noise_level_quantile,
+            "onnx_input_name": "spectrogram",
+            "onnx_output_name": "log_probs",
+            "onnx_input_layout": ["batch", "channel", "time", "frequency"],
+            "onnx_output_layout": ["batch", "time", "class"],
+            "channel_count": self.model.in_channels,
+            "num_classes": NUM_CLASSES,
+            "onnx_input_dtype": "float32",
+            "onnx_output_dtype": "float32",
+        }

@@ -1,0 +1,52 @@
+[submodule "ref/deepcw-engine"]
+	path = ref/deepcw-engine
+	url = https://github.com/e04/deepcw-engine
+	shallow = true
+[submodule "ref/web-deep-cw-decoder"]
+	path = ref/web-deep-cw-decoder
+	url = https://github.com/e04/web-deep-cw-decoder
+	shallow = true
+[submodule "ref/DeepRTTY"]
+	path = ref/DeepRTTY
+	url = https://github.com/e04/DeepRTTY
+	shallow = true
+[submodule "ref/HamNoise"]
+	path = ref/HamNoise
+	url = https://github.com/e04/HamNoise
+	shallow = true
+[submodule "ref/web-am-radio-sound-simulator"]
+	path = ref/web-am-radio-sound-simulator
+	url = https://github.com/e04/web-am-radio-sound-simulator
+	shallow = true
+[submodule "ref/MorseRunner"]
+	path = ref/MorseRunner
+	url = https://github.com/VE3NEA/MorseRunner
+	shallow = true
+[submodule "ref/pathsim"]
+	path = ref/pathsim
+	url = https://github.com/bubnikv/pathsim
+	shallow = true
+[submodule "ref/VE3NEA-DeepCW"]
+	path = ref/VE3NEA-DeepCW
+	url = https://github.com/VE3NEA/DeepCW
+	shallow = true
+[submodule "ref/escher-vocoder"]
+	path = ref/escher-vocoder
+	url = https://github.com/ibelinp/escher-vocoder
+	shallow = true
+[submodule "ref/escher-vocoder-demo"]
+	path = ref/escher-vocoder-demo
+	url = https://github.com/ibelinp/escher-vocoder-demo
+	shallow = true
+[submodule "ref/mondrian-vocoder"]
+	path = ref/mondrian-vocoder
+	url = https://github.com/ibelinp/mondrian-vocoder
+	shallow = true
+[submodule "ref/mondrian-vocoder-demo"]
+	path = ref/mondrian-vocoder-demo
+	url = https://github.com/ibelinp/mondrian-vocoder-demo
+	shallow = true
+[submodule "ref/libms110d"]
+	path = ref/libms110d
+	url = https://github.com/ibelinp/libms110d
+	shallow = true

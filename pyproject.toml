@@ -1,0 +1,17 @@
+[project]
+name = "subnoise"
+version = "0.1.0"
+description = "DNN CW/Morse decoder with HF ionospheric channel simulator and antenna diversity"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "torch>=2.4"]
+
+[project.optional-dependencies]
+onnx = ["onnx>=1.16", "onnxruntime>=1.18"]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["subnoise*"]
