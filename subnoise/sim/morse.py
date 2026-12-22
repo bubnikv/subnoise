@@ -67,8 +67,11 @@ def random_style(rng: np.random.Generator, wpm_range=(10.0, 40.0)) -> KeyerStyle
         s.char_gap = rng.uniform(2.3, 5.5)
         s.word_gap = rng.uniform(5.0, 12.0)
         s.wpm = min(s.wpm, 28.0)
-    if rng.random() < 0.15 and s.wpm > 15:
-        s.farnsworth_wpm = s.wpm * rng.uniform(0.4, 0.8)
+    # A word gap must stay clearly longer than a character gap, or the label's spaces contradict the
+    # audio (straight keys drew char gaps up to 5.5 dits against word gaps from 5.0).
+    s.word_gap = max(s.word_gap, 1.6 * s.char_gap)
+    # No Farnsworth: its stretched character gaps (~9 dits at 18/10 WPM) read as word gaps, while the
+    # label has no space there. Code practice uses it; a skimmer's targets do not.
     s.speed_drift = rng.uniform(0.0, 0.08) if keyer != "paddle" else rng.uniform(0.0, 0.02)
     s.rise_ms = float(np.exp(rng.uniform(np.log(0.3), np.log(10.0))))
     s.ramp = str(rng.choice(["cosine", "blackman_harris", "hard"], p=[0.6, 0.3, 0.1]))

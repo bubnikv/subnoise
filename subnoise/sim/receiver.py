@@ -79,11 +79,29 @@ def agc(x: np.ndarray, fs: float, cfg: ReceiverConfig, block: int = 8) -> np.nda
     return (x * g).astype(np.float32)
 
 
-def noise_blanker(x: np.ndarray, k: float, fs: float) -> np.ndarray:
-    win = max(int(0.02 * fs), 1)
-    rms = np.sqrt(np.apply_along_axis(lambda r: np.convolve(r * r, np.ones(win) / win, mode="same"), -1, x)) + 1e-9
-    med = np.median(rms, axis=-1, keepdims=True)
-    return np.where(np.abs(x) > k * med * 3, 0.0, x).astype(np.float32)
+def noise_blanker(x: np.ndarray, k: float, fs: float, ref_ms: float = 5.0, gate_ms: float = 1.0) -> np.ndarray:
+    """Impulse blanker: blank a short gate wherever |x| exceeds k times the RMS of the preceding ref_ms.
+
+    The reference trails the sample, so a sustained carrier raises its own reference and is left alone
+    (a sine peaks at sqrt(2) RMS, below any k >= 3); only events much shorter than ref_ms trigger it.
+    A hard-keyed edge can still trigger it for about gate_ms, as a real blanker clips key clicks.
+    """
+    ref = max(int(ref_ms * 1e-3 * fs), 1)
+    gate = max(int(gate_ms * 1e-3 * fs), 1)
+    p = (x.astype(np.float64)) ** 2
+    c = np.cumsum(p, axis=-1)
+    c = np.concatenate([np.zeros((*x.shape[:-1], 1)), c], axis=-1)
+    n = x.shape[-1]
+    i = np.arange(n)
+    lo = np.maximum(i - ref, 0)
+    cnt = np.maximum(i - lo, 1)
+    rms_prev = np.sqrt((c[..., i] - c[..., lo]) / cnt) + 1e-12
+    rms_prev[..., :ref] = np.sqrt(np.mean(p[..., :ref], axis=-1, keepdims=True)) + 1e-12
+    hit = np.abs(x) > k * rms_prev
+    # widen each hit to the gate (the pulse's ring-down in the IF)
+    hc = np.concatenate([np.zeros((*x.shape[:-1], 1)), np.cumsum(hit, axis=-1)], axis=-1)
+    blank = (hc[..., np.minimum(i + gate, n)] - hc[..., np.maximum(i - gate // 2, 0)]) > 0
+    return np.where(blank, 0.0, x).astype(np.float32)
 
 
 def receive(x: np.ndarray, fs: float, cfg: ReceiverConfig, rng: np.random.Generator) -> np.ndarray:
