@@ -45,8 +45,9 @@ public:
     // What this build and CPU can run, the best first.
     static std::vector<Isa> available_isas();
 
-    // The blob at path (verify: against kSha256); nullptr + *error when it
-    // cannot be read, is not this model's, or isa is not available here.
+    // The blob at path (verify: against kSha256 and e04's source model; off for other weights, such
+    // as subnoise's export: subnoise/export_blob.py); nullptr + *error when it cannot be read, is not a
+    // narrow-model blob, or isa is not available here. A blob with fe*.wf runs an fp32 front end.
     static std::unique_ptr<DeepcwNarrowFused> load(const std::string &path, bool verify, std::string *error,
                                                    Isa isa = Isa::kAuto);
 
@@ -63,7 +64,7 @@ public:
 
 private:
     DeepcwNarrowFused() = default;
-    bool bind(const std::string &path, const std::vector<uint8_t> &blob, std::string *error);
+    bool bind(const std::string &path, const std::vector<uint8_t> &blob, std::string *error, bool verify);
     struct Scratch;
     void front_end(const float *tile, unsigned T, float *feat, Scratch &s, Isa isa) const;
     const float *position_code(unsigned T1, std::vector<float> &tmp) const;
@@ -84,4 +85,5 @@ private:
     const float       *m_freq = nullptr;             // [32]
     std::vector<float> m_pe;                         // [kPeRows][64]
     Isa                m_isa = Isa::kGeneric;
+    bool               m_fe_fp32 = false;            // fp32 front end (fe*.wf): no QDQ
 };

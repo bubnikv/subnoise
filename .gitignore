@@ -7,3 +7,4 @@ checkpoints/
 csim/build/
 subnoise/_csim*.so
 csim/build-prof/
+engine/kernel/build/

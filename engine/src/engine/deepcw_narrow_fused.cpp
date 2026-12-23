@@ -202,13 +202,14 @@ std::unique_ptr<DeepcwNarrowFused> DeepcwNarrowFused::load(const std::string &pa
                         std::string(kSha256).substr(0, 8) + "…): write it with tools/deepcw_narrow_extract.py");
     }
     std::unique_ptr<DeepcwNarrowFused> m(new DeepcwNarrowFused());
-    if (!m->bind(path, blob, error))
+    if (!m->bind(path, blob, error, verify))
         return nullptr;
     m->m_isa = isa == Isa::kAuto ? have.front() : isa;
     return m;
 }
 
-bool DeepcwNarrowFused::bind(const std::string &path, const std::vector<uint8_t> &blob, std::string *error) {
+bool DeepcwNarrowFused::bind(const std::string &path, const std::vector<uint8_t> &blob, std::string *error,
+                             bool verify) {
     auto fail = [&](const std::string &why) {
         if (error)
             *error = path + ": " + why;
@@ -219,7 +220,9 @@ bool DeepcwNarrowFused::bind(const std::string &path, const std::vector<uint8_t>
     if (le32(blob.data() + 8) != kVersion)
         return fail("fused-weights version " + std::to_string(le32(blob.data() + 8)) + ", expected 1");
     const uint32_t count = le32(blob.data() + 12);
-    if (std::string(reinterpret_cast<const char *>(blob.data()) + 16, 64) != kModelSha256)
+    // the source model's pin: e04's model_narrow.onnx when verifying; other weights (subnoise's
+    // export) record their own source and load with verify off
+    if (verify && std::string(reinterpret_cast<const char *>(blob.data()) + 16, 64) != kModelSha256)
         return fail("written from another model file than model_narrow.onnx fc80c4ba…");
     if (blob.size() < kHeaderBytes + static_cast<size_t>(count) * kEntryBytes)
         return fail("truncated");
@@ -287,19 +290,29 @@ bool DeepcwNarrowFused::bind(const std::string &path, const std::vector<uint8_t>
 
     // ---- front end: dequantise the int8 weights as DequantizeLinear does
     const unsigned co[2] = { kC0, kC1 }, ci[2] = { 1, kC0 }, groups[2] = { kG0, kG1 };
+    // an fp32 front end (fe*.wf, float conv weights, no QDQ: a model trained without quantisation) or
+    // e04's QDQ front end (fe*.w int8 + scales, the inputs quantised to uint8)
+    m_fe_fp32 = entries.count("fe0.wf") > 0;
     for (unsigned c = 0; c < 2; c++) {
         const std::string p = "fe" + std::to_string(c) + ".";
-        const float *sc = f32(p + "in_scale", { 1 });
-        const int8_t *w = i8(p + "w", { co[c], ci[c], 3, 3 });
-        const float *ws = f32(p + "w_scale", { co[c] });
-        const int8_t *wz = i8(p + "w_zp", { co[c] });
+        const float *sc = nullptr, *ws = nullptr, *wf = nullptr;
+        const int8_t *w = nullptr, *wz = nullptr;
+        if (m_fe_fp32) {
+            wf = f32(p + "wf", { co[c], ci[c], 3, 3 });
+        } else {
+            sc = f32(p + "in_scale", { 1 });
+            w = i8(p + "w", { co[c], ci[c], 3, 3 });
+            ws = f32(p + "w_scale", { co[c] });
+            wz = i8(p + "w_zp", { co[c] });
+        }
         m_gn_scale[c] = f32(p + "gn_scale", { groups[c] });
         m_gn_bias[c] = f32(p + "gn_bias", { groups[c] });
         m_gamma[c] = f32(p + "gamma", { co[c] });
         m_beta[c] = f32(p + "beta", { co[c] });
-        if (!sc || !w || !ws || !wz || !m_gn_scale[c] || !m_gn_bias[c] || !m_gamma[c] || !m_beta[c])
+        if ((m_fe_fp32 ? !wf : (!sc || !w || !ws || !wz)) || !m_gn_scale[c] || !m_gn_bias[c] || !m_gamma[c] ||
+            !m_beta[c])
             return fail(bad);
-        m_in_scale[c] = sc[0];
+        m_in_scale[c] = sc ? sc[0] : 0.0f;
         // im2col weights [in][kt][kf][out], the outputs padded to a whole
         // 16-lane block. conv 0: [9][16]. conv 1: [12][3][kf 1..2][32] — its
         // frequency tap 0 always reads the padding (its one output frequency
@@ -309,8 +322,9 @@ bool DeepcwNarrowFused::bind(const std::string &path, const std::vector<uint8_t>
         for (unsigned o = 0; o < co[c]; o++)
             for (unsigned i = 0; i < ci[c]; i++)
                 for (unsigned k = 0; k < 9; k++) {
-                    const int q = w[(static_cast<size_t>(o) * ci[c] + i) * 9 + k];
-                    const float v = static_cast<float>(q - static_cast<int>(wz[o])) * ws[o];
+                    const size_t at = (static_cast<size_t>(o) * ci[c] + i) * 9 + k;
+                    const float v = m_fe_fp32 ? wf[at]
+                                              : static_cast<float>(w[at] - static_cast<int>(wz[o])) * ws[o];
                     if (!c1)
                         dq[static_cast<size_t>(k) * kN0 + o] = v;
                     else if (k % 3 != 0)
@@ -427,7 +441,7 @@ void DeepcwNarrowFused::front_end(const float *tile, unsigned T, float *feat, Sc
     const size_t R0 = static_cast<size_t>(T1) * 2;          // conv 0's outputs: frames × 2 frequencies
     s.xq.resize(static_cast<size_t>(T) * kBins);
     for (size_t i = 0; i < s.xq.size(); i++)
-        s.xq[i] = qdq_u8(tile[i], m_in_scale[0]);
+        s.xq[i] = m_fe_fp32 ? tile[i] : qdq_u8(tile[i], m_in_scale[0]);
     // conv 0: col [T1 · 2][9] x w0 [9][16]
     s.col.assign(R0 * kK0, 0.0f);
     for (unsigned t = 0; t < T1; t++)
@@ -453,7 +467,7 @@ void DeepcwNarrowFused::front_end(const float *tile, unsigned T, float *feat, Sc
     s.c0.resize(R0 * kC0);
     for (size_t r = 0; r < R0; r++)
         for (unsigned c = 0; c < kC0; c++)
-            s.c0[r * kC0 + c] = qdq_u8(s.planar[c * R0 + r], m_in_scale[1]);
+            s.c0[r * kC0 + c] = m_fe_fp32 ? s.planar[c * R0 + r] : qdq_u8(s.planar[c * R0 + r], m_in_scale[1]);
     // conv 1: col [T1][12 · 3 · 2] (time taps outside the window are 0) x
     // w1 [72][32]
     s.col.assign(static_cast<size_t>(T1) * kK1, 0.0f);
