@@ -17,7 +17,7 @@ denoising and more — with antenna-diversity support, trained on a realistic HF
   e04's stitcher; `scripts/compare_runs.py` compares runs.
 - `engine/` — C++ from SDRIAK's CW engine: the narrow model's fused SIMD kernel (AVX2/SSE/NEON),
   channelizer, stitcher, classical decoders as baselines, cw_bench. `hints/sdriak/` — its design notes.
-- `docs/RESULTS.md` — training results against e04; `docs/REVIEW.md` — review of the reference
+- `docs/RESULTS.md` — training results against e04; `docs/HARDWARE.md` — hardware choice for training and skimming; `docs/REVIEW.md` — review of the reference
   projects; `docs/REFERENCES.md` — pinned sources (`ref/` submodules: `git submodule update --init --depth 1`).
 
 ```
