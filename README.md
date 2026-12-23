@@ -4,17 +4,25 @@ DNN decoders for HF signals under bad ionospheric conditions — CW first, later
 denoising and more — with antenna-diversity support, trained on a realistic HF simulator.
 
 - `subnoise/model.py` — narrow conformer CTC decoder, layer-exact replica of
-  e04/deepcw-engine `model_narrow.onnx` (verify: `scripts/parity_check.py`).
+  e04/deepcw-engine `model_narrow.onnx` (verify: `scripts/parity_check.py`); optional
+  training-only auxiliary heads (key state, instantaneous SNR).
 - `subnoise/features.py` — 3-bin STFT around 800 Hz + `noise_q90_log1p` (identical to deepcw).
-- `subnoise/sim/` — simulator: Morse keyer (paddle/bug/straight, jitter, drift, Farnsworth,
-  on/off imbalance, edge shapes), Watterson channel (CCIR/ITU presets, Rician, QSB, echoes,
-  correlated diversity antennas), QRN/crackle/power-line/radar noise, QRM (CW, carriers,
-  SSB, RTTY, FT8), TX chirp/drift/hum, receiver filter/AGC/blanker/clip/ADC.
-- `scripts/train.py` — on-the-fly CTC training with a difficulty curriculum.
-- `docs/REVIEW.md` — in-depth review of the reference projects; `docs/REFERENCES.md` — pinned source index (`ref/` submodules: `git submodule update --init --depth 1`).
+- `subnoise/sim/` — the reference simulator in Python: Morse keyer, Watterson channel (CCIR/ITU
+  presets, Rician, QSB, echoes, correlated diversity antennas), QRN/crackle/power-line/radar noise,
+  QRM (CW, carriers, SSB, RTTY, FT8), TX faults, receiver; scenes are a clean baseline plus a few
+  weighted impairments, SNR500.
+- `csim/` — the same simulator in C++ (nanobind module `subnoise._csim`, build with `csim/build.sh`),
+  with a threaded batch stream for training (`train.py --sim cpp`, the default).
+- `subnoise/eval/`, `scripts/eval_bench.py` — SDRIAK's cw_bench condition grid in Python, decoded with
+  e04's stitcher; `scripts/compare_runs.py` compares runs.
+- `engine/` — C++ from SDRIAK's CW engine: the narrow model's fused SIMD kernel (AVX2/SSE/NEON),
+  channelizer, stitcher, classical decoders as baselines, cw_bench. `hints/sdriak/` — its design notes.
+- `docs/RESULTS.md` — training results against e04; `docs/REVIEW.md` — review of the reference
+  projects; `docs/REFERENCES.md` — pinned sources (`ref/` submodules: `git submodule update --init --depth 1`).
 
 ```
-~/venv_pytorch/bin/python scripts/train.py --steps 200000 --workers 14
-~/venv_pytorch/bin/python scripts/sim_bench.py /tmp/wavs      # listen to scenes
+csim/build.sh                                                     # needs nanobind, libfftw3-dev
+~/venv_pytorch/bin/python scripts/train.py --agc-prob 0.7 --out checkpoints/runX
+~/venv_pytorch/bin/python -I scripts/eval_bench.py --ckpt checkpoints/runX/best.pt --name runX
 ~/venv_pytorch/bin/python -m pytest tests
 ```
