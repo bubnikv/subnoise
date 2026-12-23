@@ -1,6 +1,8 @@
 // sim.cpp — see sim.h. Part of subnoise.
 #include "sim.h"
 
+#include "fastmath.h"
+
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -107,7 +109,10 @@ std::vector<Interval> intervals(const std::string &text, const Style &s, Rng &rn
         }
         if (end < text.size()) {
             const double g = fw_word > 0 ? fw_word : s.word_gap;
-            out.push_back({false, std::max(dit * sp(k) * g * jit(true) - imb, 1.5 * dit), -1});
+            double gap = std::max(dit * sp(k) * g * jit(true) - imb, 1.5 * dit);
+            if (s.pause_prob > 0 && rng.uniform() < s.pause_prob)
+                gap += std::exp(rng.uniform(std::log(s.pause_min_s), std::log(s.pause_max_s)));
+            out.push_back({false, gap, -1});
         }
         pos = end + 1;
     }
@@ -152,7 +157,12 @@ double estimate_duration(const std::string &text, const Style &s) {
         pos = end + 1;
     }
     const double eff = s.farnsworth_wpm > 0 ? s.farnsworth_wpm : s.wpm;
-    return units * s.dit_s() * std::pow(s.wpm / eff, 0.7);
+    double t = units * s.dit_s() * std::pow(s.wpm / eff, 0.7);
+    if (s.pause_prob > 0) {   // the expected pause time over the word gaps
+        const double gaps = static_cast<double>(std::count(text.begin(), text.end(), ' '));
+        t += gaps * s.pause_prob * s.mean_pause_s();
+    }
+    return t;
 }
 
 std::string fit_text(const std::string &text, const Style &s, double max_s, Rng *rng, int min_words) {
@@ -201,9 +211,21 @@ Keying key_text(const std::string &text, const Style &s, int fs, Rng &rng, doubl
     if (L == 1) {
         for (int64_t i = 0; i < n_total; i++) k.envelope[i] = k.gate[i];
     } else {
-        // only near edges does the convolution differ from the gate
+        // only where the kernel spans an edge does the convolution differ from the gate: a window of
+        // all key-down sums the whole (normalised) kernel, one of all key-up nothing
+        std::vector<int32_t> ones(static_cast<size_t>(n_total) + 1, 0);
+        for (int64_t i = 0; i < n_total; i++) ones[i + 1] = ones[i] + k.gate[i];
+        double ksum = 0.0;
+        for (float v : ker) ksum += v;
         for (int64_t i = 0; i < n_total; i++) {
             const int64_t m = i + off;
+            const int64_t a = std::max<int64_t>(m - L + 1, 0), b = std::min<int64_t>(m + 1, n_total);
+            const int32_t cnt = b > a ? ones[b] - ones[a] : 0;
+            if (cnt == 0) continue;                                    // envelope already 0
+            if (cnt == L) {
+                k.envelope[i] = static_cast<float>(std::min(ksum, 1.0));
+                continue;
+            }
             double acc = 0.0;
             for (int64_t j = 0; j < L; j++) {
                 const int64_t g = m - j;
@@ -223,9 +245,13 @@ Keying key_text(const std::string &text, const Style &s, int fs, Rng &rng, doubl
 
 // ============================================================================ channel
 
-std::vector<cf> gaussian_doppler_process(size_t n, double fs, double spread_hz, Rng &rng) {
+namespace {
+
+// The process at its low rate fs_low (unit power, scaled), n_low samples covering n samples at fs.
+std::vector<cf> doppler_low(size_t n, double fs, double spread_hz, Rng &rng, double &fs_low_out) {
     const double sigma = std::max(spread_hz, 1e-3) / 2.0;
     const double fs_low = std::min(fs, std::max(20.0, 16.0 * sigma));
+    fs_low_out = fs_low;
     const size_t n_low = static_cast<size_t>(std::ceil(static_cast<double>(n) * fs_low / fs)) + 4;
     size_t m = next_pow2(std::max<size_t>(n_low + static_cast<size_t>(4 * fs_low / sigma), 64));
     m = std::min<size_t>(m, size_t(1) << 20);
@@ -244,31 +270,51 @@ std::vector<cf> gaussian_doppler_process(size_t n, double fs, double spread_hz, 
     fft_c2c(w, m, false);
     // ifft's 1/m, then the analytic normalisation E|z|^2 = 1
     const float scale = static_cast<float>(1.0 / m / std::sqrt(2.0 * h2 / m));
-    std::vector<cf> out(n);
+    std::vector<cf> low(n_low);
+    for (size_t i = 0; i < n_low; i++) low[i] = w[i] * scale;
+    return low;
+}
+
+// Linear interpolation of a low-rate series (rate fs_low) to n samples at fs: np.interp's grid.
+template <typename T>
+std::vector<T> interp_up(const std::vector<T> &low, size_t n, double fs, double fs_low) {
+    std::vector<T> out(n);
     if (fs_low == fs) {
-        for (size_t i = 0; i < n; i++) out[i] = w[i] * scale;
+        std::copy(low.begin(), low.begin() + static_cast<long>(n), out.begin());
         return out;
     }
+    const size_t n_low = low.size();
     const double r = fs_low / fs;
     for (size_t i = 0; i < n; i++) {
         const double x = static_cast<double>(i) * r;
         size_t j = static_cast<size_t>(x);
         if (j >= n_low - 1) j = n_low - 2;
         const float f = static_cast<float>(x - j);
-        out[i] = (w[j] * (1.0f - f) + w[j + 1] * f) * scale;
+        out[i] = low[j] * (1.0f - f) + low[j + 1] * f;
     }
     return out;
 }
 
+} // namespace
+
+std::vector<cf> gaussian_doppler_process(size_t n, double fs, double spread_hz, Rng &rng) {
+    double fs_low;
+    const std::vector<cf> low = doppler_low(n, fs, spread_hz, rng, fs_low);
+    return interp_up(low, n, fs, fs_low);
+}
+
 namespace {
 
+// Slow log-normal QSB: the gain 10^(depth z / 20) computed at the process's low rate (>= 20 Hz for
+// periods of 0.5 s and more) and interpolated, so pow runs ~160x less often than per sample.
 std::vector<float> slow_lognormal(size_t n, double fs, double depth_db, double period_s, Rng &rng) {
-    std::vector<float> o(n, 1.0f);
-    if (depth_db <= 0) return o;
-    const std::vector<cf> z = gaussian_doppler_process(n, fs, 1.0 / std::max(period_s, 0.5), rng);
-    for (size_t i = 0; i < n; i++)
-        o[i] = static_cast<float>(std::pow(10.0, depth_db * (z[i].real() * std::sqrt(2.0)) / 20.0));
-    return o;
+    if (depth_db <= 0) return std::vector<float>(n, 1.0f);
+    double fs_low;
+    const std::vector<cf> z = doppler_low(n, fs, 1.0 / std::max(period_s, 0.5), rng, fs_low);
+    std::vector<float> g(z.size());
+    for (size_t i = 0; i < z.size(); i++)
+        g[i] = static_cast<float>(std::pow(10.0, depth_db * (z[i].real() * std::sqrt(2.0)) / 20.0));
+    return interp_up(g, n, fs, fs_low);
 }
 
 std::vector<cf> delayed(const std::vector<cf> &x, double d) {
@@ -311,8 +357,12 @@ std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, 
             std::vector<cf> rot;
             if (p.doppler_shift_hz != 0.0) {
                 rot.resize(n);
+                std::vector<float> ph(n), re(n), im(n);
+                for (size_t i = 0; i < n; i++)
+                    ph[i] = static_cast<float>(wrap_pi(2 * M_PI * p.doppler_shift_hz * static_cast<double>(i) / fs));
+                polar_array(ph.data(), nullptr, re.data(), im.data(), n);
                 for (size_t i = 0; i < n; i++) {
-                    rot[i] = std::polar(1.0f, static_cast<float>(std::fmod(2 * M_PI * p.doppler_shift_hz * i / fs, 2 * M_PI)));
+                    rot[i] = cf(re[i], im[i]);
                     xd[i] *= rot[i];
                 }
             }
@@ -480,33 +530,37 @@ void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
         if (i >= L) i = 2 * (L - 1) - i;
         return audio[i];
     };
-    thread_local std::vector<float> wre, wim;     // window x basis, per bin
+    thread_local std::vector<float> wre, wim;     // window x basis: [bin][N], each bin contiguous
     thread_local int cached_N = 0, cached_lo = -1, cached_hi = -1;
     if (cached_N != N || cached_lo != f.bin_lo || cached_hi != f.bin_hi) {
         wre.assign(static_cast<size_t>(N) * nb, 0.0f);
         wim.assign(static_cast<size_t>(N) * nb, 0.0f);
-        for (int i = 0; i < N; i++) {
-            const double w = 0.5 - 0.5 * std::cos(2 * M_PI * i / N);     // np.hanning(N + 1)[:-1]
-            for (int b = 0; b < nb; b++) {
+        for (int b = 0; b < nb; b++)
+            for (int i = 0; i < N; i++) {
+                const double w = 0.5 - 0.5 * std::cos(2 * M_PI * i / N);     // np.hanning(N + 1)[:-1]
                 const double ang = -2 * M_PI * static_cast<double>(i) * (f.bin_lo + b) / N;
-                wre[static_cast<size_t>(i) * nb + b] = static_cast<float>(w * std::cos(ang));
-                wim[static_cast<size_t>(i) * nb + b] = static_cast<float>(w * std::sin(ang));
+                wre[static_cast<size_t>(b) * N + i] = static_cast<float>(w * std::cos(ang));
+                wim[static_cast<size_t>(b) * N + i] = static_cast<float>(w * std::sin(ang));
             }
-        }
         cached_N = N, cached_lo = f.bin_lo, cached_hi = f.bin_hi;
     }
     std::vector<float> frame(N);
     for (int t = 0; t < frames; t++) {
         const int64_t s0 = static_cast<int64_t>(t) * f.hop_length - pad;
-        if (s0 >= 0 && s0 + N <= static_cast<int64_t>(n))
-            std::copy(audio + s0, audio + s0 + N, frame.begin());
-        else
+        const float *fr;
+        if (s0 >= 0 && s0 + N <= static_cast<int64_t>(n)) {
+            fr = audio + s0;
+        } else {
             for (int i = 0; i < N; i++) frame[i] = at(s0 + i);
+            fr = frame.data();
+        }
         for (int b = 0; b < nb; b++) {
+            const float *cr = wre.data() + static_cast<size_t>(b) * N, *ci = wim.data() + static_cast<size_t>(b) * N;
             float re = 0, im = 0;
+#pragma omp simd reduction(+ : re, im)
             for (int i = 0; i < N; i++) {
-                re += frame[i] * wre[static_cast<size_t>(i) * nb + b];
-                im += frame[i] * wim[static_cast<size_t>(i) * nb + b];
+                re += fr[i] * cr[i];
+                im += fr[i] * ci[i];
             }
             out[static_cast<size_t>(t) * nb + b] = std::sqrt(re * re + im * im);
         }
@@ -577,6 +631,8 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
     const double hum_ph = st.tx.hum_depth != 0.0 ? rng.uniform(0, 6.3) : 0.0;
     double pn = 0.0;
     const double pn_sd = st.tx.phase_noise_hz / std::sqrt(static_cast<double>(fs));
+    std::vector<float> ph(static_cast<size_t>(n)), am(static_cast<size_t>(n)), re(static_cast<size_t>(n)),
+        im(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; i++) {
         const double t = static_cast<double>(i) / fs;
         double f = st.pitch_hz + st.tx.drift_hz_s * (t - 0.5 * sc.duration_s);
@@ -589,8 +645,11 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
         phase += 2 * M_PI * f / fs;           // np.cumsum: the first sample already advanced
         double env = k.envelope[ki];
         if (st.tx.hum_depth != 0.0) env *= 1 + st.tx.hum_depth * std::sin(2 * M_PI * 100 * t + hum_ph);
-        x[static_cast<size_t>(i)] = std::polar(static_cast<float>(env), static_cast<float>(std::fmod(phase, 2 * M_PI)));
+        ph[static_cast<size_t>(i)] = static_cast<float>(wrap_pi(phase));
+        am[static_cast<size_t>(i)] = static_cast<float>(env);
     }
+    polar_array(ph.data(), am.data(), re.data(), im.data(), static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; i++) x[static_cast<size_t>(i)] = cf(re[static_cast<size_t>(i)], im[static_cast<size_t>(i)]);
     const auto y = apply_channel(x, fs, st.channel, sc.n_ant, rng, truth ? &truth->gain_pow : nullptr);
     if (truth) truth->gate.assign(k.gate.begin() + pre, k.gate.begin() + pre + n);
     const float amp = static_cast<float>(snr_to_amplitude(st.snr_db, fs));

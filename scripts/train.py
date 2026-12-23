@@ -66,6 +66,12 @@ def main():
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "none"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--no-compile", action="store_true", help="eager mode (torch.compile is the default)")
+    ap.add_argument("--ln-fp32", action="store_true",
+                    help="LayerNorm in fp32 under autocast (default: bf16, +7 %% speed; eval/export stay fp32)")
+    ap.add_argument("--dropout", type=float, default=None, help="model dropout (default: ModelConfig's 0.1)")
+    ap.add_argument("--d-model", type=int, default=None, help="model width (default 64, DeepCW narrow)")
+    ap.add_argument("--ff-dim", type=int, default=None, help="feed-forward width (default 128)")
+    ap.add_argument("--heads", type=int, default=None, help="attention heads (default 4)")
     ap.add_argument("--sim", default="cpp", choices=["cpp", "py"],
                     help="cpp: the C++ simulator on threads (csim/, build with csim/build.sh); py: the Python "
                          "reference simulator in DataLoader processes")
@@ -77,6 +83,8 @@ def main():
                          "SNR500; frames without a target weigh 1); none: every frame weighs 1")
     ap.add_argument("--aux-snr-lo", type=float, default=-10.0)
     ap.add_argument("--aux-snr-hi", type=float, default=-4.0)
+    ap.add_argument("--pauses-prob", type=float, default=0.0,
+                    help="share of training scenes whose target pauses 1-6 s at 10-40 %% of its word gaps (one space)")
     ap.add_argument("--agc-prob", type=float, default=0.0,
                     help="share of training scenes whose receiver has an AGC (0: a steady IQ stream at constant gain)")
     args = ap.parse_args()
@@ -91,6 +99,9 @@ def main():
     if use_aux and args.sim != "cpp":
         sys.exit("--aux-key / --aux-snr need the per-frame truth of --sim cpp")
     cfg = ModelConfig(in_channels=args.n_ant, aux_heads=use_aux)
+    for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads)):
+        if v is not None:
+            setattr(cfg, k, v)
     if args.init_from_onnx:
         from subnoise.onnx_io import load_reference_onnx
         model = load_reference_onnx(args.init_from_onnx)
@@ -102,6 +113,9 @@ def main():
     else:
         model = NarrowConformer(cfg)
     model.to(device)
+    if device == "cuda" and not args.ln_fp32:
+        from subnoise.model import use_bf16_layernorm
+        use_bf16_layernorm(model)
     print(f"params {sum(p.numel() for p in model.parameters()):,}  device {device}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01, betas=(0.9, 0.98),
@@ -137,11 +151,12 @@ def main():
             sys.exit("--sim cpp: subnoise._csim is not built (csim/build.sh)")
         ds = loader = sim_cpp.CppStream(seed=args.seed + step, batch=args.batch, threads=args.workers,
                                         depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
-                                        difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob)
+                                        difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob,
+                                        p_pauses=args.pauses_prob)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,
-                         p_agc=args.agc_prob)
+                         p_agc=args.agc_prob, p_pauses=args.pauses_prob)
         loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,

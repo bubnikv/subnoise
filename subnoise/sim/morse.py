@@ -30,6 +30,16 @@ class KeyerStyle:
     rise_ms: float = 5.0  # edge time; <1 ms gives key clicks
     ramp: str = "cosine"  # cosine | blackman_harris (MorseRunner) | hard
     on_off_imbalance: float = 0.0  # marks longer (+) / shorter (-) by this fraction of a dit (DeepCW)
+    # long pauses: a word gap becomes a pause of log-uniform [pause_min_s, pause_max_s] with this probability
+    # (the label keeps one space); 0: none
+    pause_prob: float = 0.0
+    pause_min_s: float = 1.0
+    pause_max_s: float = 6.0
+
+    @property
+    def mean_pause_s(self) -> float:
+        lo, hi = self.pause_min_s, self.pause_max_s
+        return (hi - lo) / np.log(hi / lo) if hi > lo else lo
 
     @property
     def dit_s(self) -> float:
@@ -129,7 +139,10 @@ def _intervals(text: str, s: KeyerStyle, rng: np.random.Generator):
                 out.append((False, max(dit * speed[min(k, n_el - 1)] * g * jit(True) - imb, 0.5 * dit), None))
         if wi < len(words) - 1:
             g = fw_word if fw_word else s.word_gap
-            out.append((False, max(dit * speed[min(k, n_el - 1)] * g * jit(True) - imb, 1.5 * dit), None))
+            gap = max(dit * speed[min(k, n_el - 1)] * g * jit(True) - imb, 1.5 * dit)
+            if s.pause_prob > 0 and rng.random() < s.pause_prob:
+                gap += float(np.exp(rng.uniform(np.log(s.pause_min_s), np.log(s.pause_max_s))))
+            out.append((False, gap, None))
         pos += len(word) + 1
     return out
 
@@ -142,7 +155,10 @@ def estimate_duration(text: str, s: KeyerStyle) -> float:
             units += sum(s.weight if e == "-" else 1.0 for e in code) + s.element_gap * max(len(code) - 1, 0) + s.char_gap
         units += s.word_gap - s.char_gap
     eff = s.farnsworth_wpm or s.wpm
-    return units * s.dit_s * (s.wpm / eff) ** 0.7
+    t = units * s.dit_s * (s.wpm / eff) ** 0.7
+    if s.pause_prob > 0:  # the expected pause time over the word gaps
+        t += text.count(" ") * s.pause_prob * s.mean_pause_s
+    return t
 
 
 def ramp_kernel(rise_s: float, fs: int, kind: str = "cosine") -> np.ndarray:

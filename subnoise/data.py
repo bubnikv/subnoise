@@ -16,10 +16,12 @@ def encode_text(text: str) -> list[int]:
 
 class SyntheticCW(IterableDataset):
     def __init__(self, seed: int = 0, duration_s: float = 12.0, n_ant: int = 1, difficulty: float = 1.0,
-                 snr_range=SNR500_RANGE, feature: FeatureConfig | None = None, p_agc: float = 0.0):
+                 snr_range=SNR500_RANGE, feature: FeatureConfig | None = None, p_agc: float = 0.0,
+                 p_pauses: float = 0.0):
         self.seed, self.duration_s, self.n_ant = seed, duration_s, n_ant
         self.snr_range = snr_range
         self.p_agc = p_agc
+        self.p_pauses = p_pauses
         self.feature = feature or FeatureConfig()
         # Shared across DataLoader worker processes so the trainer can ramp a curriculum.
         import multiprocessing as mp
@@ -35,7 +37,7 @@ class SyntheticCW(IterableDataset):
 
     def sample(self, rng: np.random.Generator):
         cfg = random_scene_config(rng, self.difficulty, self.duration_s, self.n_ant,
-                                  self.feature.center_hz, self.snr_range, p_agc=self.p_agc)
+                                  self.feature.center_hz, self.snr_range, p_agc=self.p_agc, p_pauses=self.p_pauses)
         scene = render_scene(cfg, rng)
         feats = audio_to_features(scene.audio, self.feature)  # [n_ant, T, F]
         snr = cfg.target.snr_db if cfg.target is not None else float("nan")

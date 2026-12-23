@@ -243,6 +243,11 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
     t.lead_s = rng.uniform(0.05, 2.0);
     t.text = random_message(rng);
     t.random_trim = true;
+    if (cfg.p_pauses > 0 && rng.uniform() < cfg.p_pauses) {   // long pauses at some word gaps
+        t.style.pause_prob = rng.uniform(0.1, 0.4);
+        t.style.pause_min_s = 1.0;
+        t.style.pause_max_s = 6.0;
+    }
     if (has(kCut)) {   // characters cut at either edge are not labelled
         t.fit = false;
         t.lead_s = rng.uniform(-3.0, 1.0);

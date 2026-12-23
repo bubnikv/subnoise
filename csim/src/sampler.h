@@ -25,6 +25,7 @@ struct SamplerCfg {
     double snr_lo = -12.0, snr_hi = 30.0;   // SNR500
     double p_empty = 0.04;
     double p_agc = 0.0;                     // scenes whose receiver has an AGC (scene.py P_AGC)
+    double p_pauses = 0.0;                  // scenes whose target pauses 1-6 s at some word gaps (scene.py)
     uint32_t allowed = kRenderedImpairments;
 };
 

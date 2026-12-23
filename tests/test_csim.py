@@ -172,8 +172,9 @@ NOISES = {
 def test_noise_sources_match_python(name):
     from subnoise.sim.scene import NoiseConfig, add_noise
     nc = NoiseConfig(**NOISES[name])
-    # QRN's crash energies are Pareto x Pareto: its per-window statistics need many windows to settle
-    n, seeds = 3200 * 12, 400 if name == "qrn" else 40
+    # QRN's crash energies are Pareto x Pareto, the power line's level is log-normal with sigma 12 dB in
+    # power: their per-window statistics need many windows to settle
+    n, seeds = 3200 * 12, 400 if name in ("qrn", "powerline") else 40
     py, cp = [], []
     for s in range(seeds):
         x = np.zeros((2, n), np.float32)
@@ -229,3 +230,40 @@ def test_truth_targets():
     assert abs(10 * np.log10(np.mean(lin)) - 7.0) < 1.0
     _, _, _, key0, snr0 = sim_cpp.render(SceneConfig(target=None, receiver=rx), 2)
     assert key0.max() == 0.0 and np.all(np.isnan(snr0))
+
+
+def test_ziggurat_normals():
+    x = C.normals(2_000_000, 11).astype(np.float64)
+    assert abs(x.mean()) < 0.003 and abs(x.var() - 1) < 0.005
+    assert abs(np.mean(x ** 4) - 3.0) < 0.03                       # Gaussian kurtosis
+    for k, p in ((1, 0.31731), (2, 0.04550), (3, 0.0026998), (4, 6.334e-5)):   # two-sided tails
+        assert abs(np.mean(np.abs(x) > k) - p) < 4 * np.sqrt(p / x.size) + 1e-6, k
+
+
+def test_sincos_fast_accuracy():
+    x = np.linspace(-np.pi, np.pi, 200_001).astype(np.float32)
+    sc = C.sincos_fast(x)
+    assert np.max(np.abs(sc[:, 0] - np.sin(x.astype(np.float64)))) < 5e-7
+    assert np.max(np.abs(sc[:, 1] - np.cos(x.astype(np.float64)))) < 5e-7
+
+
+def test_pauses_option():
+    from subnoise.sim.morse import estimate_duration
+    s = KeyerStyle(wpm=20, jitter=0.0, speed_drift=0.0, pause_prob=0.3, pause_min_s=1.0, pause_max_s=6.0)
+    text = "CQ CQ DE OK1IAK OK1IAK K"
+    assert abs(C.estimate_duration(text, sim_cpp.style_dict(s)) - estimate_duration(text, s)) < 1e-9
+    s0 = KeyerStyle(wpm=20, jitter=0.0, speed_drift=0.0)
+    s1 = KeyerStyle(wpm=20, jitter=0.0, speed_drift=0.0, pause_prob=1.0, pause_min_s=2.0, pause_max_s=2.0)
+    g0 = C.key_text(text, sim_cpp.style_dict(s0), 3200, 1, 0.1, 40.0)[1]
+    g1 = C.key_text(text, sim_cpp.style_dict(s1), 3200, 1, 0.1, 40.0)[1]
+    last = lambda g: np.flatnonzero(g)[-1] / 3200
+    assert abs((last(g1) - last(g0)) - 2.0 * text.count(" ")) < 0.01      # every word gap + 2 s
+    assert g0.sum() == g1.sum()                                          # the same marks
+
+
+@pytest.mark.parametrize("p", [0.0, 0.5])
+def test_pauses_share_in_sampler(p):
+    from subnoise.sim.scene import random_scene_config
+    rng = np.random.default_rng(4)
+    py = np.mean([random_scene_config(rng, 1.0, p_pauses=p, p_empty=0.0).target.style.pause_prob > 0 for _ in range(2000)])
+    assert abs(py - p) < 0.04

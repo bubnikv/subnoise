@@ -40,6 +40,9 @@ Style style_from(const nb::dict &d) {
     s.rise_ms = get(d, "rise_ms", s.rise_ms);
     s.ramp = get(d, "ramp", s.ramp);
     s.on_off_imbalance = get(d, "on_off_imbalance", s.on_off_imbalance);
+    s.pause_prob = get(d, "pause_prob", 0.0);
+    s.pause_min_s = get(d, "pause_min_s", 1.0);
+    s.pause_max_s = get(d, "pause_max_s", 6.0);
     return s;
 }
 
@@ -225,6 +228,20 @@ NB_MODULE(_csim, m) {
         return to_numpy(std::move(flat), {static_cast<size_t>(n_ant), n});
     }, "the noise sources of a NoiseConfig alone (no AWGN, no receiver) -> [n_ant, n]");
 
+    m.def("normals", [](size_t n, uint64_t seed) {
+        Rng rng(seed);
+        std::vector<float> v(n);
+        for (auto &x : v) x = static_cast<float>(rng.normal());
+        return to_numpy(std::move(v), {n});
+    }, "n standard normal draws (the ziggurat), for tests");
+
+    m.def("sincos_fast", [](F32 x) {
+        const size_t n = x.shape(0);
+        std::vector<float> sc(2 * n);
+        for (size_t i = 0; i < n; i++) sincos_fast(x.data()[i], sc[2 * i], sc[2 * i + 1]);
+        return to_numpy(std::move(sc), {n, size_t(2)});
+    }, "x -> [n, 2] (sin, cos) by the simulator's fast polynomial, for tests");
+
     m.def("random_message", [](uint64_t seed) {
         Rng rng(seed);
         return random_message(rng);
@@ -262,7 +279,7 @@ NB_MODULE(_csim, m) {
     nb::class_<BatchStream>(m, "BatchStream")
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
-                            double p_agc) {
+                            double p_agc, double p_pauses) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -271,10 +288,12 @@ NB_MODULE(_csim, m) {
             cfg.p_empty = p_empty;
             cfg.allowed = allowed;
             cfg.p_agc = p_agc;
+            cfg.p_pauses = p_pauses;
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
-           nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0)
+           nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0,
+           nb::arg("p_pauses") = 0.0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

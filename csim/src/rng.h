@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "fastmath.h"
+
 namespace csim {
 
 class Rng {
@@ -34,27 +36,38 @@ public:
     double uniform(double a, double b) { return a + (b - a) * uniform(); }
     // 0 .. n-1
     int64_t integers(int64_t n) { return n <= 1 ? 0 : static_cast<int64_t>(uniform() * static_cast<double>(n)); }
-    // standard normal (Box-Muller, the second value cached)
+    // standard normal: the ziggurat (Marsaglia and Tsang 2000), the layer from the low 7 bits of one
+    // 64-bit draw and the value from its high 32 bits; a transcendental only in ~1 % of draws
     double normal() {
-        if (m_have) {
-            m_have = false;
-            return m_spare;
+        const ZigguratTables &t = ziggurat_tables();
+        for (;;) {
+            const uint64_t u = next();
+            const int iz = static_cast<int>(u & 127);
+            const int32_t hz = static_cast<int32_t>(u >> 32);
+            const uint32_t ahz = hz < 0 ? static_cast<uint32_t>(-static_cast<int64_t>(hz)) : static_cast<uint32_t>(hz);
+            const float x = static_cast<float>(hz) * t.wn[iz];
+            if (ahz < t.kn[iz]) return x;
+            if (iz == 0) {                      // the tail beyond r
+                const double r = 3.442619855899;
+                double xt, y;
+                do {
+                    double u1 = uniform(), u2 = uniform();
+                    while (u1 <= 0.0) u1 = uniform();
+                    while (u2 <= 0.0) u2 = uniform();
+                    xt = -std::log(u1) / r;
+                    y = -std::log(u2);
+                } while (y + y < xt * xt);
+                return hz > 0 ? r + xt : -r - xt;
+            }
+            if (t.fn[iz] + uniform() * (t.fn[iz - 1] - t.fn[iz]) < std::exp(-0.5 * static_cast<double>(x) * x))
+                return x;
         }
-        double u1 = uniform();
-        while (u1 <= 0.0) u1 = uniform();
-        const double u2 = uniform();
-        const double r = std::sqrt(-2.0 * std::log(u1));
-        m_spare = r * std::sin(2.0 * M_PI * u2);
-        m_have = true;
-        return r * std::cos(2.0 * M_PI * u2);
     }
     double normal(double mu, double sd) { return mu + sd * normal(); }
 
 private:
     static uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
     uint64_t m_s[4];
-    double m_spare = 0.0;
-    bool m_have = false;
 };
 
 } // namespace csim

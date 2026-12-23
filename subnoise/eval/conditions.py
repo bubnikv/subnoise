@@ -2,6 +2,9 @@
 groups this Python bench can render. Labels match the baseline CSV
 (engine/experiments/cw_bench/baselines/deepcw_vs_v3_points.csv) so results compare cell by cell.
 
+"pauses" (not in cw_bench): every third word gap followed by a pause of 1-8 s, the text keeping one space;
+it measures lost word spaces across pauses (and, at 12 WPM, the word-gap rule's spurious spaces).
+
 Not here yet: impulse, interference, impulse_repair and the false-text hours (they need the impulse
 and other-station generators), position / position_flat (they need the channelizer's passband).
 """
@@ -57,7 +60,11 @@ def conditions() -> list[Condition]:
         for w in (12, 35):
             c.append(Condition("text_speed", f"{tname}, {w} WPM", wpm=w, text=text, snrs=SNR_AWGN,
                                overs_scale=0.6))
+    for w in (12, 25):
+        for p in (0, 1, 2, 3, 5, 8):
+            c.append(Condition("pauses", f"{w} WPM, pause {p} s", wpm=w, pause_s=float(p), snrs=SNR_MID,
+                               overs_scale=0.6))
     return c
 
 
-GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed"]
+GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed", "pauses"]

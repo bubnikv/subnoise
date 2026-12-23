@@ -20,6 +20,30 @@ from torch import nn
 from .config import ModelConfig
 
 
+class AutocastLayerNorm(nn.LayerNorm):
+    """LayerNorm that computes in bf16 under CUDA autocast (autocast would run it in fp32 with a cast on each
+    side: ~19 % of a training step). Outside autocast (evaluation, export) it is plain fp32 nn.LayerNorm, and
+    its state dict is the same."""
+
+    def forward(self, x):
+        if x.is_cuda and torch.is_autocast_enabled("cuda"):
+            with torch.autocast("cuda", enabled=False):
+                return F.layer_norm(x.to(torch.bfloat16), self.normalized_shape, self.weight.to(torch.bfloat16),
+                                    self.bias.to(torch.bfloat16), self.eps)
+        return super().forward(x)
+
+
+def use_bf16_layernorm(model: nn.Module) -> nn.Module:
+    """Swap every nn.LayerNorm for AutocastLayerNorm, in place (same parameters)."""
+    for mod in list(model.modules()):
+        for name, ch in list(mod.named_children()):
+            if type(ch) is nn.LayerNorm:
+                new = AutocastLayerNorm(ch.normalized_shape, eps=ch.eps, elementwise_affine=ch.elementwise_affine)
+                new.load_state_dict(ch.state_dict())
+                setattr(mod, name, new.to(ch.weight.device))
+    return model
+
+
 class FeedForward(nn.Module):
     def __init__(self, d: int, ff: int, dropout: float):
         super().__init__()

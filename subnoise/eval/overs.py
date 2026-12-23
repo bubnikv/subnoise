@@ -108,9 +108,10 @@ def make_text(kind: str, rng: np.random.Generator) -> str:
 # ---- keying ------------------------------------------------------------------------------------------
 
 def envelope(text: str, wpm: float, jitter: float, lead_s: float, edge_ms: float, rng: np.random.Generator,
-             fs: int = FS) -> np.ndarray:
+             fs: int = FS, pause_s: float = 0.0, pause_every: int = 3) -> np.ndarray:
     """cw_bench's envelope(): every run x (1 + U(-jitter, jitter)), 2 s of silence after the text,
-    raised-cosine edges by a causal FIR of edge_ms."""
+    raised-cosine edges by a causal FIR of edge_ms. pause_s > 0: every pause_every-th word gap is that much
+    longer (the text keeps one space there: a decoder must emit exactly one space across the pause)."""
     dit = 1.2 / wpm * fs
     runs: list[tuple[int, float]] = []
 
@@ -118,9 +119,13 @@ def envelope(text: str, wpm: float, jitter: float, lead_s: float, edge_ms: float
         runs.append((int(round(n * (1.0 + rng.uniform(-jitter, jitter)))), v))
 
     run(lead_s * fs, 0.0)
+    gaps = 0
     for c in text:
         if c == " ":
             run(4 * dit, 0.0)  # + the 3-dit character space = 7
+            gaps += 1
+            if pause_s > 0 and gaps % pause_every == 0:
+                runs.append((int(round(pause_s * fs)), 0.0))
             continue
         code = MORSE.get(c)
         if not code:
@@ -154,6 +159,8 @@ class Condition:
     drift_hz_s: float = 0.0
     chirp: tuple[float, float] | None = None   # (Hz, ms): each key-down starts off and settles back
     wpm_step: float | None = None    # the text's second half at this speed, after the first's 2 s
+    pause_s: float = 0.0             # > 0: every pause_every-th word gap that much longer
+    pause_every: int = 3
     lead_s: float = 2.0              # compare.py: --lead 2 --tail 6
     tail_s: float = 6.0
     snrs: list[float] = field(default_factory=list)
@@ -196,11 +203,12 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
     if c.wpm_step:
         cut = ref.find(" ", len(ref) // 2)
         cut = len(ref) if cut < 0 else cut
-        env = envelope(ref[:cut], c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs)
+        env = envelope(ref[:cut], c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs, c.pause_s, c.pause_every)
         if cut < len(ref):
-            env = np.concatenate([env, envelope(ref[cut + 1:], c.wpm_step, c.jitter, 0.0, c.edge_ms, rng, fs)])
+            env = np.concatenate([env, envelope(ref[cut + 1:], c.wpm_step, c.jitter, 0.0, c.edge_ms, rng, fs,
+                                                c.pause_s, c.pause_every)])
     else:
-        env = envelope(ref, c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs)
+        env = envelope(ref, c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs, c.pause_s, c.pause_every)
     env = np.concatenate([env, np.zeros(int(c.tail_s * fs), np.float32)])
     n = env.size
     k = np.arange(n, dtype=np.float64)

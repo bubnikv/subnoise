@@ -34,7 +34,13 @@ struct Style {                 // KeyerStyle
     double rise_ms = 5.0;
     int ramp = kCosine;
     double on_off_imbalance = 0.0;
+    // long pauses: a word gap becomes a pause of log-uniform [pause_min_s, pause_max_s] with this probability
+    // (the label keeps one space); 0: none
+    double pause_prob = 0.0, pause_min_s = 1.0, pause_max_s = 6.0;
     double dit_s() const { return 1.2 / wpm; }
+    double mean_pause_s() const {
+        return pause_max_s > pause_min_s ? (pause_max_s - pause_min_s) / std::log(pause_max_s / pause_min_s) : pause_min_s;
+    }
 };
 
 struct Span { char c; int64_t a, b; };     // a character's first key-down to its last key-up, samples

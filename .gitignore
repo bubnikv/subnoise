@@ -6,3 +6,4 @@ checkpoints/
 *.wav
 csim/build/
 subnoise/_csim*.so
+csim/build-prof/
