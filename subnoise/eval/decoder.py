@@ -94,8 +94,9 @@ class Decoder:
         self.fps = (feature or FeatureConfig()).sample_rate / (feature or FeatureConfig()).hop_length
 
     @torch.no_grad()
-    def _run(self, tiles: list[np.ndarray]) -> list[np.ndarray]:
-        out: list[np.ndarray | None] = [None] * len(tiles)
+    def _run(self, tiles: list[np.ndarray], with_key: bool = False):
+        """-> log-probs per tile, or with_key (aux_heads models): (log-probs, key-down probability) per tile."""
+        out: list = [None] * len(tiles)
         by_len: dict[int, list[int]] = {}
         for i, t in enumerate(tiles):
             by_len.setdefault(t.shape[0], []).append(i)
@@ -103,9 +104,15 @@ class Decoder:
             for j in range(0, len(idx), self.batch):
                 sel = idx[j:j + self.batch]
                 x = torch.from_numpy(np.stack([tiles[i] for i in sel])[:, None]).to(self.device)
-                lp = self.model(x).float().cpu().numpy()
-                for i, l in zip(sel, lp):
-                    out[i] = l
+                if with_key:
+                    lp, kl, _ = self.model(x, return_aux=True)
+                    lp, kp = lp.float().cpu().numpy(), torch.sigmoid(kl.float()).cpu().numpy()
+                    for i, l, k in zip(sel, lp, kp):
+                        out[i] = (l, k)
+                else:
+                    lp = self.model(x).float().cpu().numpy()
+                    for i, l in zip(sel, lp):
+                        out[i] = l
         return out  # type: ignore[return-value]
 
     def decode_many(self, mags: list[np.ndarray]) -> list[str]:
@@ -137,6 +144,10 @@ class Decoder:
                 p = int(np.clip(np.argmax(w.sum(0)), 1, 9))
                 tiles.append(normalize(w[:, p - 1:p + 2]))
                 jobs.append((i, start, final))
-            for (i, start, final), lp in zip(jobs, self._run(tiles)):
-                states[i].feed(start, lp, final)
+            with_key = self.stitch.gap_rule == "silence"
+            for (i, start, final), r in zip(jobs, self._run(tiles, with_key)):
+                if with_key:
+                    states[i].feed(start, r[0], final, r[1])
+                else:
+                    states[i].feed(start, r, final)
         return [s.st.transcript for s in states]

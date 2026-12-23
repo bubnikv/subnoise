@@ -42,6 +42,11 @@ class StitchCfg:
     # It counts from one character's CTC spike, near its end, to the next one's, so a slow, long
     # character (a digit at 10-12 WPM: ~1.8 s) trips it: inf disables the rule.
     word_gap_s: float = 2.01
+    # "blank": upstream's rule (blank frames spike to spike). "silence": a blank run becomes a word gap when it
+    # holds >= silence_s of key-up by the model's key-state output (aux_heads models only), so a long slow
+    # character (key-down) never trips it and a pause does at any speed.
+    gap_rule: str = "blank"
+    silence_s: float = 1.2
 
 
 @dataclass
@@ -70,7 +75,19 @@ def dilated_log_probs(logits: np.ndarray) -> np.ndarray:
     return log_softmax(dil)
 
 
-def decode_ctc_greedy(scores, word_boundary_frames, previous_symbol, blank_frames):
+def _longest_true_run(mask, carry):
+    """Longest run of True in mask, the first run extended by `carry` frames if mask starts True."""
+    best = cur = 0
+    for i, v in enumerate(mask):
+        cur = cur + 1 if v else 0
+        best = max(best, cur + (carry if cur == i + 1 else 0))
+    return best
+
+
+def decode_ctc_greedy(scores, word_boundary_frames, previous_symbol, blank_frames, keyup=None, silence_frames=0,
+                      silence_needed=None):
+    """keyup (silence rule): per frame key-up (bool); a blank run between characters becomes a space when it
+    holds >= silence_needed consecutive key-up frames (silence_frames carried from the previous take)."""
     argmax = scores.argmax(axis=-1)
     idx = argmax.copy()
     n = len(idx)
@@ -85,8 +102,13 @@ def decode_ctc_greedy(scores, word_boundary_frames, previous_symbol, blank_frame
         while f < n and idx[f] == BLANK_INDEX:
             f += 1
         following = int(idx[f]) if f < n else -1
-        run_length = f - run_start + (blank_frames if run_start == 0 else 0)
-        if run_length >= word_boundary_frames and previous not in (-1, SPACE_INDEX) and following >= 0 \
+        if keyup is not None:
+            run_length = _longest_true_run(keyup[run_start:f], silence_frames if run_start == 0 else 0)
+            needed = silence_needed
+        else:
+            run_length = f - run_start + (blank_frames if run_start == 0 else 0)
+            needed = word_boundary_frames
+        if run_length >= needed and previous not in (-1, SPACE_INDEX) and following >= 0 \
                 and following != SPACE_INDEX:
             idx[run_start:f] = SPACE_INDEX
     spans, prev, active = [], -1, None
@@ -135,6 +157,10 @@ class PosteriorStitcher:
         self.row_base = 0
         self.sums = np.zeros((0, NUM_CLASSES), np.float32)
         self.weights = np.zeros(0, np.float32)
+        self.ksums = np.zeros(0, np.float32)        # weighted key-down probability (silence rule)
+        self.silence = cfg.gap_rule == "silence"
+        self.silence_needed = max(1, round(cfg.silence_s * FPS))
+        self.silence_frames = 0
         self.covered_end = self.frozen_end = self.committed_end = 0
         self.previous_symbol, self.blank_frames, self.has_committed_text = "none", 0, False
         self.transcript = ""
@@ -146,7 +172,7 @@ class PosteriorStitcher:
     def window_start_frame(self, end_sample: int) -> int:
         return max(self.context_start_frame, math.ceil((end_sample - self.max_segment_samples) / HOP_SAMPLES))
 
-    def add_window(self, start_frame: int, logits: np.ndarray, is_final: bool) -> None:
+    def add_window(self, start_frame: int, logits: np.ndarray, is_final: bool, key: np.ndarray | None = None) -> None:
         n = len(logits)
         if n <= 0:
             if is_final:
@@ -164,6 +190,8 @@ class PosteriorStitcher:
         rows = start_frame + frames - self.row_base
         self.sums[rows] += w[:, None] * lp[frames]
         self.weights[rows] += w
+        if key is not None:
+            self.ksums[rows] += w * key[frames]
         self.covered_end = max(self.covered_end, end_frame)
         self.frozen_end = self.covered_end if is_final else max(self.frozen_end, end_frame - self.freeze_guard_frames)
 
@@ -173,8 +201,10 @@ class PosteriorStitcher:
         if self.covered_end - start <= 0:
             return ""
         starts_word = not self.has_committed_text or self.previous_symbol == "space"
-        spans, argmax = decode_ctc_greedy(self._read_scores(start, self.covered_end), self.word_boundary_frames,
-                                          self.previous_symbol, self.blank_frames)
+        scores = self._read_scores(start, self.covered_end)
+        keyup = self._read_keyup(start, self.covered_end) if self.silence else None
+        spans, argmax = decode_ctc_greedy(scores, self.word_boundary_frames, self.previous_symbol, self.blank_frames,
+                                          keyup, self.silence_frames, self.silence_needed)
         for s in spans:
             s.start_frame += start
             s.end_frame += start
@@ -198,17 +228,23 @@ class PosteriorStitcher:
         nxt = next((s for s in remaining if not s.char.isspace()), None)
         release_end = min(self.covered_end if final else self.frozen_end,
                           nxt.start_frame if nxt else math.inf) - 1
-        prev_sym, blanks = self.previous_symbol, self.blank_frames
+        prev_sym, blanks, sil = self.previous_symbol, self.blank_frames, self.silence_frames
+        if count > 0:
+            sil = 0
         f = self.committed_end
         while f < release_end:
             if argmax[f - start] == SPACE_INDEX:
                 prev_sym, blanks = "space", 0
             else:
                 blanks += 1
+            if keyup is not None:
+                sil = sil + 1 if keyup[f - start] else 0
             f += 1
         if release_end > self.committed_end:
-            self.previous_symbol, self.blank_frames = prev_sym, blanks
+            self.previous_symbol, self.blank_frames, self.silence_frames = prev_sym, blanks, sil
             self.committed_end = int(release_end)
+        elif count > 0:
+            self.silence_frames = 0
         self._drop_rows_before(self.committed_end)
         return out
 
@@ -217,11 +253,12 @@ class PosteriorStitcher:
         if missing > 0:
             self.sums = np.concatenate([self.sums, np.zeros((missing, NUM_CLASSES), np.float32)])
             self.weights = np.concatenate([self.weights, np.zeros(missing, np.float32)])
+            self.ksums = np.concatenate([self.ksums, np.zeros(missing, np.float32)])
 
     def _drop_rows_before(self, frame):
         d = min(frame - self.row_base, len(self.weights))
         if d > 0:
-            self.sums, self.weights = self.sums[d:], self.weights[d:]
+            self.sums, self.weights, self.ksums = self.sums[d:], self.weights[d:], self.ksums[d:]
             self.row_base += d
 
     def _read_scores(self, start, end):
@@ -232,6 +269,15 @@ class PosteriorStitcher:
         cov = w > 0
         scores[cov] = self.sums[rows][cov] / w[cov, None]
         return scores
+
+    def _read_keyup(self, start, end):
+        """Per frame: the averaged key-down probability below 0.5 (uncovered frames: key-up)."""
+        rows = slice(start - self.row_base, end - self.row_base)
+        w = self.weights[rows]
+        k = np.zeros(end - start, np.float32)
+        cov = w > 0
+        k[cov] = self.ksums[rows][cov] / w[cov]
+        return k < 0.5
 
 
 class StreamState:
@@ -254,8 +300,8 @@ class StreamState:
         end = min(self.n, start * HOP_SAMPLES + self.st.max_segment_samples)
         return start, end, end >= self.n
 
-    def feed(self, start_frame: int, logits: np.ndarray, is_final: bool) -> None:
-        self.st.add_window(start_frame, logits, is_final)
+    def feed(self, start_frame: int, logits: np.ndarray, is_final: bool, key: np.ndarray | None = None) -> None:
+        self.st.add_window(start_frame, logits, is_final, key)
         self.st.take(is_final)
         if self.final_phase:
             self.done = is_final
