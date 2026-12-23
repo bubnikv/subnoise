@@ -70,7 +70,10 @@ struct Channel {                           // ChannelModel; no paths: static
 
 std::vector<cf> gaussian_doppler_process(size_t n, double fs, double spread_hz, Rng &rng);
 // x [n] -> out [n_ant][n]
-std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, const Channel &ch, int n_ant, Rng &rng);
+// gain_pow (optional): per sample, the channel's power gain on the station (paths with their Doppler
+// processes, shifts and QSB; delays ignored), averaged over the antennas
+std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, const Channel &ch, int n_ant, Rng &rng,
+                                           std::vector<float> *gain_pow = nullptr);
 
 // ---- receiver (subnoise/sim/receiver.py) ---------------------------------------------------------
 
@@ -125,13 +128,23 @@ struct Scene {
 
 double snr_to_amplitude(double snr500_db, double fs);
 // the station's real audio [n_ant][n] added into out; returns its label (characters wholly inside)
-std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out);
+// The truth behind a station's audio, per sample of the window (for auxiliary training targets).
+struct StationTruth {
+    std::vector<uint8_t> gate;             // key down
+    std::vector<float> gain_pow;           // the channel's power gain (1 on a static channel)
+};
+std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out,
+                           StationTruth *truth = nullptr);
 
 struct Rendered {
     std::vector<float> audio;              // [n_ant][n]
     std::vector<float> feats;              // [n_ant][frames][bins]
     int frames = 0, bins = 0;
     std::string label;
+    // per output frame of the model (input frames / 2: 30 ms), the target's truth:
+    int out_frames = 0;
+    std::vector<float> key;                // key-down share of the frame (0 without a target)
+    std::vector<float> snr;                // instantaneous SNR500, dB, ~100 ms smoothed (NaN without a target)
 };
 
 Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool keep_audio);

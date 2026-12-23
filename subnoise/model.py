@@ -125,13 +125,17 @@ class NarrowConformer(nn.Module):
         self.encoder = nn.ModuleList([ConformerBlock(cfg) for _ in range(cfg.n_layers)])
         self.output_norm = nn.LayerNorm(cfg.d_model)
         self.classifier = nn.Linear(cfg.d_model, cfg.num_classes)
+        if cfg.aux_heads:
+            self.aux_key = nn.Linear(cfg.d_model, 1)
+            self.aux_snr = nn.Linear(cfg.d_model, 1)
 
     @staticmethod
     def output_lengths(in_frames: torch.Tensor) -> torch.Tensor:
         return torch.div(in_frames - 1, 2, rounding_mode="floor") + 1
 
-    def forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None) -> torch.Tensor:
-        """spec [B, C, T, F] -> log_probs [B, T', classes]. `lengths` = valid input frames."""
+    def forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None, return_aux: bool = False):
+        """spec [B, C, T, F] -> log_probs [B, T', classes]. `lengths` = valid input frames.
+        return_aux (aux_heads only): (log_probs, key-down logit [B, T'], SNR500 / 10 [B, T'])."""
         x = self.input_norm(self.input_projection(self.frontend(spec)))
         x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype)[None]
         x = self.input_dropout(x)
@@ -141,4 +145,8 @@ class NarrowConformer(nn.Module):
             pad_mask = torch.arange(x.shape[1], device=x.device)[None] >= out_len[:, None]
         for block in self.encoder:
             x = block(x, pad_mask)
-        return F.log_softmax(self.classifier(self.output_norm(x)), dim=-1)
+        h = self.output_norm(x)
+        lp = F.log_softmax(self.classifier(h), dim=-1)
+        if return_aux:
+            return lp, self.aux_key(h).squeeze(-1), self.aux_snr(h).squeeze(-1)
+        return lp

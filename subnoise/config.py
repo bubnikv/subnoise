@@ -56,6 +56,9 @@ class ModelConfig:
     num_classes: int = NUM_CLASSES
     dropout: float = 0.1
     output_time_stride: int = 2
+    # training-only per-frame heads on the final features: key-down share (logit) and instantaneous SNR500
+    # (dB / 10). Not part of the deployed model (DeepCW's graph is the CTC output alone).
+    aux_heads: bool = False
 
 
 @dataclass

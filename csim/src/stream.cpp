@@ -51,8 +51,11 @@ Batch BatchStream::render_batch(uint64_t index, double difficulty) const {
         if (i == 0) {
             b.frames = r.frames;
             b.bins = r.bins;
+            b.out_frames = r.out_frames;
             b.feats.reserve(static_cast<size_t>(m_batch) * r.feats.size());
         }
+        b.key.insert(b.key.end(), r.key.begin(), r.key.end());
+        b.snr_inst.insert(b.snr_inst.end(), r.snr.begin(), r.snr.end());
         b.feats.insert(b.feats.end(), r.feats.begin(), r.feats.end());
         int64_t len = 0;
         for (char c : r.label) {

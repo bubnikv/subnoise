@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.data import DataLoader
 
@@ -69,6 +70,13 @@ def main():
                     help="cpp: the C++ simulator on threads (csim/, build with csim/build.sh); py: the Python "
                          "reference simulator in DataLoader processes")
     ap.add_argument("--depth", type=int, default=16, help="--sim cpp: batches rendered ahead")
+    ap.add_argument("--aux-key", type=float, default=0.0, help="weight of the key-down share head's BCE (0: off)")
+    ap.add_argument("--aux-snr", type=float, default=0.0, help="weight of the instantaneous-SNR head's loss (0: off)")
+    ap.add_argument("--aux-weighting", default="snr", choices=["snr", "none"],
+                    help="snr: the key loss per frame ramps from 0 at --aux-snr-lo to 1 at --aux-snr-hi (instantaneous "
+                         "SNR500; frames without a target weigh 1); none: every frame weighs 1")
+    ap.add_argument("--aux-snr-lo", type=float, default=-10.0)
+    ap.add_argument("--aux-snr-hi", type=float, default=-4.0)
     ap.add_argument("--agc-prob", type=float, default=0.0,
                     help="share of training scenes whose receiver has an AGC (0: a steady IQ stream at constant gain)")
     args = ap.parse_args()
@@ -79,7 +87,10 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    cfg = ModelConfig(in_channels=args.n_ant)
+    use_aux = args.aux_key > 0 or args.aux_snr > 0
+    if use_aux and args.sim != "cpp":
+        sys.exit("--aux-key / --aux-snr need the per-frame truth of --sim cpp")
+    cfg = ModelConfig(in_channels=args.n_ant, aux_heads=use_aux)
     if args.init_from_onnx:
         from subnoise.onnx_io import load_reference_onnx
         model = load_reference_onnx(args.init_from_onnx)
@@ -140,21 +151,43 @@ def main():
     scaler = torch.amp.GradScaler(enabled=args.amp == "fp16")
 
     model.train()
-    t0, seen, loss_ema = time.time(), 0, None
+    t0, seen, loss_ema, aux_ema = time.time(), 0, None, None
     best = float("inf")
-    for feats, targets, tlen, snr in loader:
+    for batch in loader:
         if step >= args.steps:
             break
+        feats, targets, tlen, snr = batch[:4]
         ds.difficulty = min(1.0, 0.2 + 0.8 * step / max(args.curriculum_steps, 1))
         feats = feats.to(device, non_blocking=True)
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None and device == "cuda"), \
                 sdpa_kernel(attn_backends):
-            lp = train_fwd(feats)
+            if use_aux:
+                lp, key_logit, snr_pred = train_fwd(feats, return_aux=True)
+            else:
+                lp = train_fwd(feats)
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
         loss = ctc(lp, targets, in_len, tlen)
+        loss_ctc = loss.detach()
+        if use_aux:
+            key_t = batch[4].to(device, non_blocking=True)
+            snr_t = batch[5].to(device, non_blocking=True)
+            has = torch.isfinite(snr_t)
+            if args.aux_weighting == "snr":
+                w = torch.where(has, ((snr_t - args.aux_snr_lo) / (args.aux_snr_hi - args.aux_snr_lo)).clamp(0, 1),
+                                torch.ones_like(snr_t))
+            else:
+                w = torch.ones_like(key_t)
+            if args.aux_key > 0:
+                bce = F.binary_cross_entropy_with_logits(key_logit.float(), key_t, reduction="none")
+                loss_key = (bce * w).sum() / w.sum().clamp(min=1.0)
+                loss = loss + args.aux_key * loss_key
+            if args.aux_snr > 0 and has.any():
+                tgt = (snr_t.clamp(-30, 50) / 10.0)[has]
+                loss_snr = F.smooth_l1_loss(snr_pred.float()[has], tgt)
+                loss = loss + args.aux_snr * loss_snr
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -164,9 +197,19 @@ def main():
         step += 1
         seen += feats.shape[0]
         loss_ema = loss.item() if loss_ema is None else 0.98 * loss_ema + 0.02 * loss.item()
+        if use_aux:
+            parts = {"ctc": loss_ctc.item()}
+            if args.aux_key > 0:
+                parts["key"] = loss_key.item()
+            if args.aux_snr > 0 and has.any():
+                parts["snr"] = loss_snr.item()
+            aux_ema = {k: v if aux_ema is None or k not in aux_ema else 0.98 * aux_ema[k] + 0.02 * v
+                       for k, v in parts.items()}
         if step % 100 == 0:
             dt = time.time() - t0
-            print(f"step {step} loss {loss_ema:.3f} diff {ds.difficulty:.2f} lr {lr_at(step):.2e} {seen / dt:.0f} samples/s", flush=True)
+            aux_s = ("  " + " ".join(f"{k} {v:.3f}" for k, v in aux_ema.items())) if use_aux and aux_ema else ""
+            print(f"step {step} loss {loss_ema:.3f}{aux_s} diff {ds.difficulty:.2f} lr {lr_at(step):.2e} "
+                  f"{seen / dt:.0f} samples/s", flush=True)
         if step % args.eval_every == 0 or step == args.steps:
             c, by = evaluate(model, val, device)
             print(f"[eval] step {step} train-dist CER {c * 100:.2f}%  by SNR500 (10 dB bins): " +

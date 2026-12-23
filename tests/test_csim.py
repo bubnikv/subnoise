@@ -81,7 +81,7 @@ def test_render_snr_and_label():
                                      snr_db=10.0, channel=ChannelModel("static"), lead_s=0.5),
                       receiver=ReceiverConfig(filter_low_hz=50, filter_high_hz=1550, agc=False, clip_level=None,
                                               adc_bits=None))
-    feats, label, audio = sim_cpp.render(cfg, 3, keep_audio=True)
+    feats, label, audio, key, snr = sim_cpp.render(cfg, 3, keep_audio=True)
     from subnoise.sim.scene import render_scene
     assert label == render_scene(cfg, np.random.default_rng(0)).target_text   # the same fit, no jitter
     assert feats.shape == (1, 801, 3)
@@ -146,12 +146,14 @@ def test_stream_is_deterministic_and_well_formed():
     b = sim_cpp.CppStream(seed=7, batch=8, threads=4, depth=6)
     ia, ib = iter(a), iter(b)
     for _ in range(3):
-        fa, ta, la, sa = next(ia)
-        fb, tb, lb, sb = next(ib)
+        fa, ta, la, sa, ka, xa = next(ia)
+        fb, tb, lb, sb, kb, xb = next(ib)
         assert fa.shape == (8, 1, 801, 3)
         assert int(la.sum()) == ta.numel() and ta.min() >= 0 and ta.max() <= 40
         assert np.array_equal(fa.numpy(), fb.numpy()) and np.array_equal(ta.numpy(), tb.numpy())
         assert np.allclose(sa.numpy(), sb.numpy(), equal_nan=True)
+        assert ka.shape == (8, 401) and np.array_equal(ka.numpy(), kb.numpy())
+        assert np.allclose(xa.numpy(), xb.numpy(), equal_nan=True)
 
 
 NOISES = {
@@ -194,7 +196,7 @@ def test_full_scene_renders_everything():
     rng = np.random.default_rng(9)
     for i in range(30):
         cfg = random_scene_config(rng, 1.0, force={"impulses", "interferers", "powerline", "qrm_near"})
-        feats, label, _ = sim_cpp.render(cfg, i, rng)
+        feats, label, _, key, snr = sim_cpp.render(cfg, i, rng)
         assert feats.shape == (1, 801, 3) and np.all(np.isfinite(feats))
 
 
@@ -205,3 +207,25 @@ def test_agc_share_is_configurable(p):
     py = np.mean([random_scene_config(rng, 1.0, p_agc=p).receiver.agc for _ in range(2000)])
     cp = np.mean([C.sample_scene(i, 1.0, p_agc=p)["agc"] for i in range(2000)])
     assert abs(py - p) < 0.04 and abs(cp - p) < 0.04, (py, cp)
+
+
+def test_truth_targets():
+    from subnoise.sim.channel import ChannelModel, PRESETS
+    from subnoise.sim.scene import SceneConfig, Station
+    rx = ReceiverConfig(agc=False, clip_level=None, adc_bits=None)
+    st = Station(text="CQ CQ DE OK1IAK K", style=KeyerStyle(wpm=20, jitter=0.0), snr_db=7.0,
+                 channel=ChannelModel("static"), lead_s=1.0)
+    feats, label, _, key, snr = sim_cpp.render(SceneConfig(target=st, receiver=rx), 1)
+    assert key.shape == (401,) and np.allclose(snr, 7.0, atol=1e-3)
+    assert key[:25].max() == 0.0 and 0.2 < key.mean() < 0.6          # silent lead-in, then keying
+    # where the key is down the 800 Hz bin stands out (the model's input, normalised)
+    on, off = key > 0.9, key < 0.1
+    assert feats[0, ::2][:401][on, 1].mean() > feats[0, ::2][:401][off, 1].mean() + 1.0
+    # fading: unit mean power gain, so the linear mean of the instantaneous SNR is the scene's
+    lin = []
+    for i in range(40):
+        st.channel = PRESETS["ccir_poor"]
+        lin.append(np.mean(10 ** (sim_cpp.render(SceneConfig(target=st, receiver=rx), 100 + i)[4] / 10)))
+    assert abs(10 * np.log10(np.mean(lin)) - 7.0) < 1.0
+    _, _, _, key0, snr0 = sim_cpp.render(SceneConfig(target=None, receiver=rx), 2)
+    assert key0.max() == 0.0 and np.all(np.isnan(snr0))

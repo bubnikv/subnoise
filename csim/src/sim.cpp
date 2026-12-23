@@ -286,13 +286,17 @@ std::vector<cf> delayed(const std::vector<cf> &x, double d) {
 
 } // namespace
 
-std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, const Channel &ch, int n_ant, Rng &rng) {
+std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, const Channel &ch, int n_ant, Rng &rng,
+                                           std::vector<float> *gain_pow) {
     const size_t n = x.size();
     std::vector<std::vector<cf>> out(static_cast<size_t>(n_ant), std::vector<cf>(n, cf(0, 0)));
+    // the complex gain per antenna, only when asked for
+    std::vector<std::vector<cf>> g(gain_pow ? static_cast<size_t>(n_ant) : 0, std::vector<cf>(gain_pow ? n : 0, cf(0, 0)));
     if (ch.paths.empty()) {
         for (int a = 0; a < n_ant; a++) {
-            const cf g = std::polar(1.0f, static_cast<float>(rng.uniform(0, 2 * M_PI)));
-            for (size_t i = 0; i < n; i++) out[a][i] = g * x[i];
+            const cf g0 = std::polar(1.0f, static_cast<float>(rng.uniform(0, 2 * M_PI)));
+            for (size_t i = 0; i < n; i++) out[a][i] = g0 * x[i];
+            if (gain_pow) std::fill(g[a].begin(), g[a].end(), g0);
         }
     } else {
         std::vector<double> p_lin;
@@ -304,9 +308,14 @@ std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, 
             const float amp = static_cast<float>(std::sqrt(p_lin[pi] / tot));
             std::vector<cf> xd = delayed(x, p.delay_ms * 1e-3 * fs);
             const std::vector<cf> common = gaussian_doppler_process(n, fs, p.doppler_spread_hz, rng);
-            if (p.doppler_shift_hz != 0.0)
-                for (size_t i = 0; i < n; i++)
-                    xd[i] *= std::polar(1.0f, static_cast<float>(std::fmod(2 * M_PI * p.doppler_shift_hz * i / fs, 2 * M_PI)));
+            std::vector<cf> rot;
+            if (p.doppler_shift_hz != 0.0) {
+                rot.resize(n);
+                for (size_t i = 0; i < n; i++) {
+                    rot[i] = std::polar(1.0f, static_cast<float>(std::fmod(2 * M_PI * p.doppler_shift_hz * i / fs, 2 * M_PI)));
+                    xd[i] *= rot[i];
+                }
+            }
             for (int a = 0; a < n_ant; a++) {
                 const std::vector<cf> own = gaussian_doppler_process(n, fs, p.doppler_spread_hz, rng);
                 const float sr = static_cast<float>(std::sqrt(rho)), so = static_cast<float>(std::sqrt(1 - rho));
@@ -321,6 +330,7 @@ std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, 
                 for (size_t i = 0; i < n; i++) {
                     const cf z = kl * los + kd * (sr * common[i] + so * own[i]);
                     out[a][i] += amp * z * xd[i];
+                    if (gain_pow) g[a][i] += amp * z * (rot.empty() ? cf(1, 0) : rot[i]);
                 }
             }
         }
@@ -329,8 +339,17 @@ std::vector<std::vector<cf>> apply_channel(const std::vector<cf> &x, double fs, 
         const std::vector<float> common = slow_lognormal(n, fs, ch.qsb_depth_db, ch.qsb_period_s, rng);
         for (int a = 0; a < n_ant; a++) {
             const std::vector<float> own = slow_lognormal(n, fs, ch.qsb_depth_db, ch.qsb_period_s, rng);
-            for (size_t i = 0; i < n; i++) out[a][i] *= std::sqrt(common[i] * own[i]);
+            for (size_t i = 0; i < n; i++) {
+                const float q = std::sqrt(common[i] * own[i]);
+                out[a][i] *= q;
+                if (gain_pow) g[a][i] *= q;
+            }
         }
+    }
+    if (gain_pow) {
+        gain_pow->assign(n, 0.0f);
+        for (int a = 0; a < n_ant; a++)
+            for (size_t i = 0; i < n; i++) (*gain_pow)[i] += std::norm(g[a][i]) / static_cast<float>(n_ant);
     }
     return out;
 }
@@ -511,7 +530,8 @@ double snr_to_amplitude(double snr500_db, double fs) {
     return std::sqrt(2.0 * std::pow(10.0, snr500_db / 10) * n0 * 500.0);
 }
 
-std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out) {
+std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out,
+                           StationTruth *truth) {
     const int fs = sc.fs;
     const int64_t n = std::lround(sc.duration_s * fs);
     std::string text = st.text;
@@ -571,7 +591,8 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
         if (st.tx.hum_depth != 0.0) env *= 1 + st.tx.hum_depth * std::sin(2 * M_PI * 100 * t + hum_ph);
         x[static_cast<size_t>(i)] = std::polar(static_cast<float>(env), static_cast<float>(std::fmod(phase, 2 * M_PI)));
     }
-    const auto y = apply_channel(x, fs, st.channel, sc.n_ant, rng);
+    const auto y = apply_channel(x, fs, st.channel, sc.n_ant, rng, truth ? &truth->gain_pow : nullptr);
+    if (truth) truth->gate.assign(k.gate.begin() + pre, k.gate.begin() + pre + n);
     const float amp = static_cast<float>(snr_to_amplitude(st.snr_db, fs));
     for (int a = 0; a < sc.n_ant; a++)
         for (int64_t i = 0; i < n; i++) out[a][static_cast<size_t>(i)] += amp * y[a][static_cast<size_t>(i)].real();
@@ -585,7 +606,8 @@ Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool 
     for (auto &ch : audio)
         for (float &v : ch) v = static_cast<float>(rng.normal());
     Rendered r;
-    if (sc.has_target) r.label = render_station(sc.target, sc, rng, audio);
+    StationTruth truth;
+    if (sc.has_target) r.label = render_station(sc.target, sc, rng, audio, &truth);
     for (const Station &st : sc.qrm) render_station(st, sc, rng, audio);
     add_noise(audio, sc.fs, sc.noise, rng);
     for (auto &ch : audio) receive(ch, sc.fs, sc.receiver);
@@ -594,6 +616,27 @@ Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool 
     r.feats.resize(static_cast<size_t>(sc.n_ant) * r.frames * r.bins);
     for (int a = 0; a < sc.n_ant; a++)
         features(audio[a].data(), n, f, r.feats.data() + static_cast<size_t>(a) * r.frames * r.bins);
+    // per output frame (stride 2): the key-down share of its 2 hops, the SNR over ~100 ms around it
+    r.out_frames = (r.frames - 1) / 2 + 1;
+    r.key.assign(static_cast<size_t>(r.out_frames), 0.0f);
+    r.snr.assign(static_cast<size_t>(r.out_frames), std::nanf(""));
+    if (sc.has_target) {
+        const int64_t hop = 2 * f.hop_length, half = hop / 2, smooth = static_cast<int64_t>(0.05 * sc.fs);
+        const int64_t N = static_cast<int64_t>(n);
+        std::vector<double> cg(n + 1, 0.0), cp(n + 1, 0.0);     // prefix sums: gate, gain
+        for (size_t i = 0; i < n; i++) {
+            cg[i + 1] = cg[i] + truth.gate[i];
+            cp[i + 1] = cp[i] + truth.gain_pow[i];
+        }
+        for (int t = 0; t < r.out_frames; t++) {
+            const int64_t c = static_cast<int64_t>(t) * hop;
+            int64_t a = std::max<int64_t>(c - half, 0), b = std::min<int64_t>(c + half, N);
+            if (b > a) r.key[t] = static_cast<float>((cg[b] - cg[a]) / static_cast<double>(b - a));
+            a = std::max<int64_t>(c - smooth, 0), b = std::min<int64_t>(c + smooth, N);
+            const double gp = b > a ? (cp[b] - cp[a]) / static_cast<double>(b - a) : 1.0;
+            r.snr[t] = static_cast<float>(sc.target.snr_db + 10.0 * std::log10(std::max(gp, 1e-6)));
+        }
+    }
     if (keep_audio) {
         r.audio.reserve(sc.n_ant * n);
         for (auto &ch : audio) r.audio.insert(r.audio.end(), ch.begin(), ch.end());

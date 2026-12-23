@@ -1,0 +1,265 @@
+"""e04's posterior stitcher (ref/deepcw-engine examples/python/decode_morse.py, PosteriorStitcher, MIT
+License, Copyright (c) 2026 e04), as SDRIAK and ionospotter run it: windows every `step_s`, from
+`left_context_s` before the frozen point to the live edge (at most `max_segment_s`); the log-probs of
+overlapping windows averaged with smoothstep ramps (`left_ramp_s` from a window's start, `right_ramp_s`
+to its end), characters dilated by +-1 frame, a blank run of >= 2.01 s read as a word gap, and only
+characters that end before the frozen point (`freeze_guard_s` behind the window's end) committed.
+
+The code follows upstream line for line; the constants are parameters (upstream: 12, 2, 1, 4, 2, 2, 1).
+All times are in output frames of the model (hop 48 x stride 2 at 3200 Hz: 30 ms).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..config import BLANK_INDEX, CHARS, NUM_CLASSES
+
+HOP_SAMPLES = 96                   # output frame = 48-sample hop x stride 2
+SAMPLE_RATE = 3200
+FPS = SAMPLE_RATE / HOP_SAMPLES    # 33.3 output frames a second
+WORD_BOUNDARY_BLANK_HOPS = 134     # 2.01 s in input hops
+DILATION_FRAMES = 1
+MIN_VIEW_WEIGHT = 1e-3
+UNCOVERED_LOG_PROB = -30.0
+SPACE_INDEX = CHARS.index(" ")
+
+
+@dataclass
+class StitchCfg:
+    """Defaults: the setting SDRIAK's baseline and ionospotter use (L 1, G 2, S 3, upstream ramps).
+    Upstream's own defaults are left_s 4, guard_s 2, step_s 1."""
+    left_s: float = 1.0
+    guard_s: float = 2.0
+    step_s: float = 3.0
+    left_ramp_s: float = 2.0
+    right_ramp_s: float = 1.0
+    max_segment_s: float = 12.0
+    min_pending_s: float = 2.0
+    # A blank run this long between two characters becomes a word gap (upstream: 134 hops = 2.01 s).
+    # It counts from one character's CTC spike, near its end, to the next one's, so a slow, long
+    # character (a digit at 10-12 WPM: ~1.8 s) trips it: inf disables the rule.
+    word_gap_s: float = 2.01
+
+
+@dataclass
+class Span:
+    char: str
+    start_frame: int
+    end_frame: int
+
+
+def smoothstep(v):
+    t = np.clip(v, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def log_softmax(x):
+    peak = x.max(axis=-1, keepdims=True)
+    return x - (peak + np.log(np.exp(x - peak).sum(axis=-1, keepdims=True)))
+
+
+def dilated_log_probs(logits: np.ndarray) -> np.ndarray:
+    lp = log_softmax(logits.astype(np.float32))
+    r = DILATION_FRAMES
+    padded = np.pad(lp, ((r, r), (0, 0)), constant_values=-np.inf)
+    dil = np.max([padded[o:o + len(lp)] for o in range(2 * r + 1)], axis=0)
+    dil[:, BLANK_INDEX] = lp[:, BLANK_INDEX]
+    return log_softmax(dil)
+
+
+def decode_ctc_greedy(scores, word_boundary_frames, previous_symbol, blank_frames):
+    argmax = scores.argmax(axis=-1)
+    idx = argmax.copy()
+    n = len(idx)
+    previous = -2 if previous_symbol == "char" else SPACE_INDEX if previous_symbol == "space" else -1
+    f = 0
+    while f < n:
+        if idx[f] != BLANK_INDEX:
+            previous = int(idx[f])
+            f += 1
+            continue
+        run_start = f
+        while f < n and idx[f] == BLANK_INDEX:
+            f += 1
+        following = int(idx[f]) if f < n else -1
+        run_length = f - run_start + (blank_frames if run_start == 0 else 0)
+        if run_length >= word_boundary_frames and previous not in (-1, SPACE_INDEX) and following >= 0 \
+                and following != SPACE_INDEX:
+            idx[run_start:f] = SPACE_INDEX
+    spans, prev, active = [], -1, None
+    for f, i in enumerate(idx):
+        i = int(i)
+        if i == BLANK_INDEX:
+            prev, active = -1, None
+            continue
+        if i == prev:
+            if active is not None:
+                active.end_frame = f
+            continue
+        prev = i
+        if i >= len(CHARS):
+            active = None
+            continue
+        active = Span(CHARS[i], f, f)
+        spans.append(active)
+    return spans, argmax
+
+
+def lane_text(spans, prepend_space):
+    out, lead, pending = [], prepend_space, False
+    for s in spans:
+        if s.char.isspace():
+            if not out:
+                lead = True
+            else:
+                pending = True
+            continue
+        if pending:
+            out.append(" ")
+            pending = False
+        out.append(s.char)
+    return "".join(out), lead
+
+
+class PosteriorStitcher:
+    def __init__(self, cfg: StitchCfg):
+        self.cfg = cfg
+        self.max_segment_samples = int(cfg.max_segment_s * SAMPLE_RATE)
+        self.left_context_frames = round(cfg.left_s * FPS)
+        self.freeze_guard_frames = round(cfg.guard_s * FPS)
+        self.word_boundary_frames = (math.ceil(cfg.word_gap_s * SAMPLE_RATE / HOP_SAMPLES - 1e-9)
+                                     if math.isfinite(cfg.word_gap_s) else 1 << 30)
+        self.row_base = 0
+        self.sums = np.zeros((0, NUM_CLASSES), np.float32)
+        self.weights = np.zeros(0, np.float32)
+        self.covered_end = self.frozen_end = self.committed_end = 0
+        self.previous_symbol, self.blank_frames, self.has_committed_text = "none", 0, False
+        self.transcript = ""
+
+    @property
+    def context_start_frame(self) -> int:
+        return max(0, self.frozen_end - self.left_context_frames)
+
+    def window_start_frame(self, end_sample: int) -> int:
+        return max(self.context_start_frame, math.ceil((end_sample - self.max_segment_samples) / HOP_SAMPLES))
+
+    def add_window(self, start_frame: int, logits: np.ndarray, is_final: bool) -> None:
+        n = len(logits)
+        if n <= 0:
+            if is_final:
+                self.frozen_end = self.covered_end
+            return
+        end_frame = start_frame + n
+        self._ensure_rows(end_frame)
+        lp = dilated_log_probs(logits)
+        frames = np.arange(max(0, self.frozen_end - start_frame), n)
+        left = np.inf if start_frame == 0 else frames / FPS
+        right = np.inf if is_final else (n - 1 - frames) / FPS
+        w = np.maximum(MIN_VIEW_WEIGHT, smoothstep(left / self.cfg.left_ramp_s) *
+                       smoothstep(right / self.cfg.right_ramp_s)).astype(np.float32)
+        w = np.broadcast_to(w, frames.shape)
+        rows = start_frame + frames - self.row_base
+        self.sums[rows] += w[:, None] * lp[frames]
+        self.weights[rows] += w
+        self.covered_end = max(self.covered_end, end_frame)
+        self.frozen_end = self.covered_end if is_final else max(self.frozen_end, end_frame - self.freeze_guard_frames)
+
+    def take(self, final: bool = False) -> str:
+        """Commit what is settled; returns the text to append to the transcript (with its leading space)."""
+        start = self.committed_end
+        if self.covered_end - start <= 0:
+            return ""
+        starts_word = not self.has_committed_text or self.previous_symbol == "space"
+        spans, argmax = decode_ctc_greedy(self._read_scores(start, self.covered_end), self.word_boundary_frames,
+                                          self.previous_symbol, self.blank_frames)
+        for s in spans:
+            s.start_frame += start
+            s.end_frame += start
+        limit = math.inf if final else self.frozen_end
+        count = 0
+        for i, s in enumerate(spans):
+            if s.end_frame + 1 >= limit:
+                break
+            if not s.char.isspace():
+                count = i + 1
+        out = ""
+        if count > 0:
+            text, lead = lane_text(spans[:count], starts_word)
+            if text:
+                out = (" " if lead and self.transcript else "") + text
+                self.transcript += out
+            self.has_committed_text = True
+            self.committed_end = spans[count - 1].end_frame + 1
+            self.previous_symbol, self.blank_frames = "char", 0
+        remaining = spans[count:]
+        nxt = next((s for s in remaining if not s.char.isspace()), None)
+        release_end = min(self.covered_end if final else self.frozen_end,
+                          nxt.start_frame if nxt else math.inf) - 1
+        prev_sym, blanks = self.previous_symbol, self.blank_frames
+        f = self.committed_end
+        while f < release_end:
+            if argmax[f - start] == SPACE_INDEX:
+                prev_sym, blanks = "space", 0
+            else:
+                blanks += 1
+            f += 1
+        if release_end > self.committed_end:
+            self.previous_symbol, self.blank_frames = prev_sym, blanks
+            self.committed_end = int(release_end)
+        self._drop_rows_before(self.committed_end)
+        return out
+
+    def _ensure_rows(self, end_frame):
+        missing = end_frame - self.row_base - len(self.weights)
+        if missing > 0:
+            self.sums = np.concatenate([self.sums, np.zeros((missing, NUM_CLASSES), np.float32)])
+            self.weights = np.concatenate([self.weights, np.zeros(missing, np.float32)])
+
+    def _drop_rows_before(self, frame):
+        d = min(frame - self.row_base, len(self.weights))
+        if d > 0:
+            self.sums, self.weights = self.sums[d:], self.weights[d:]
+            self.row_base += d
+
+    def _read_scores(self, start, end):
+        rows = slice(start - self.row_base, end - self.row_base)
+        w = self.weights[rows]
+        scores = np.full((end - start, NUM_CLASSES), UNCOVERED_LOG_PROB, np.float32)
+        scores[:, BLANK_INDEX] = 0.0
+        cov = w > 0
+        scores[cov] = self.sums[rows][cov] / w[cov, None]
+        return scores
+
+
+class StreamState:
+    """One over decoded as upstream's main loop does: a window every step from min_pending_s on, then
+    finalize() windows until the end is covered."""
+
+    def __init__(self, n_samples: int, cfg: StitchCfg):
+        self.n = n_samples
+        self.st = PosteriorStitcher(cfg)
+        self.step = int(cfg.step_s * SAMPLE_RATE)
+        self.end_sample = int(cfg.min_pending_s * SAMPLE_RATE)
+        self.final_phase = self.end_sample >= n_samples
+        self.done = False
+
+    def next_window(self) -> tuple[int, int, bool]:
+        """-> (start output frame, end sample, is_final)"""
+        if not self.final_phase:
+            return self.st.window_start_frame(self.end_sample), self.end_sample, False
+        start = self.st.context_start_frame
+        end = min(self.n, start * HOP_SAMPLES + self.st.max_segment_samples)
+        return start, end, end >= self.n
+
+    def feed(self, start_frame: int, logits: np.ndarray, is_final: bool) -> None:
+        self.st.add_window(start_frame, logits, is_final)
+        self.st.take(is_final)
+        if self.final_phase:
+            self.done = is_final
+        else:
+            self.end_sample += self.step
+            if self.end_sample >= self.n:
+                self.final_phase = True

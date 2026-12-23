@@ -23,6 +23,9 @@ struct Batch {
     std::vector<int64_t> targets;      // the labels' class indices, concatenated
     std::vector<int64_t> lengths;      // [batch]
     std::vector<float> snr;            // [batch] SNR500 of the target, NaN for an empty scene
+    int out_frames = 0;
+    std::vector<float> key;            // [batch][out_frames] key-down share per output frame
+    std::vector<float> snr_inst;       // [batch][out_frames] instantaneous SNR500 (dB), NaN without a target
 };
 
 // subnoise.config.CHARS: ",./0123456789?A..Z" + " "; -1 for a character without a class

@@ -164,7 +164,8 @@ NB_MODULE(_csim, m) {
         const size_t na = static_cast<size_t>(sc.n_ant), n = r.audio.size() / std::max<size_t>(na, 1);
         auto feats = to_numpy(std::move(r.feats), {na, static_cast<size_t>(r.frames), static_cast<size_t>(r.bins)});
         auto audio = to_numpy(std::move(r.audio), {keep_audio ? na : 0, keep_audio ? n : 0});
-        return nb::make_tuple(feats, r.label, audio);
+        const size_t To = static_cast<size_t>(r.out_frames);
+        return nb::make_tuple(feats, r.label, audio, to_numpy(std::move(r.key), {To}), to_numpy(std::move(r.snr), {To}));
     }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false,
        "spec (dict) -> (features [n_ant, frames, 3], label, audio [n_ant, n] or empty)");
 
@@ -283,8 +284,11 @@ NB_MODULE(_csim, m) {
             const size_t B = static_cast<size_t>(b.batch), ntg = b.targets.size();
             auto feats = to_numpy(std::move(b.feats), {B, static_cast<size_t>(b.n_ant), static_cast<size_t>(b.frames),
                                                        static_cast<size_t>(b.bins)});
+            const size_t To = static_cast<size_t>(b.out_frames);
             return nb::make_tuple(feats, to_numpy(std::move(b.targets), {ntg}), to_numpy(std::move(b.lengths), {B}),
-                                  to_numpy(std::move(b.snr), {B}));
-        }, "-> (features [B, n_ant, frames, 3], targets (concatenated), target lengths [B], SNR500 [B])")
+                                  to_numpy(std::move(b.snr), {B}), to_numpy(std::move(b.key), {B, To}),
+                                  to_numpy(std::move(b.snr_inst), {B, To}));
+        }, "-> (features [B, n_ant, frames, 3], targets (concatenated), target lengths [B], SNR500 [B], "
+           "key-down share [B, out_frames], instantaneous SNR500 [B, out_frames])")
         .def_prop_rw("difficulty", &BatchStream::difficulty, &BatchStream::set_difficulty);
 }

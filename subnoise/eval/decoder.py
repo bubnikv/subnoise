@@ -5,11 +5,13 @@
 - per window, the bins' magnitudes summed over time give the profile; the line bin p is its maximum,
   clamped to 1..9; the tile is bins p-1..p+1 (so a tone off the centre is re-centred, as in the skimmer);
 - each tile is normalised by itself (noise_q90_log1p);
-- windows are L s of left context + G s of freeze guard + S s of step; window k commits its output
-  frames [L, L + S) (the first from 0, the last to the end), spliced into one stream, then greedy CTC.
+- windows are joined by e04's posterior stitcher (subnoise/eval/stitch.py, StitchCfg: windows every
+  step from left context before the frozen point, log-probs averaged with ramps, the default setting
+  SDRIAK's baseline uses), or, with a Stitch config, spliced: window k commits its output frames
+  [L, L + S) with no averaging (too little left context for slow keying at L = 1 s).
 
-Not modelled: the gate (no output on an empty channel), the stitcher's posterior averaging over the
-seams, the 16 ms hop of the channelizer path (here the model's own 15 ms).
+Not modelled: the gate (no output on an empty channel), the 16 ms hop of the channelizer path (here the
+model's own 15 ms).
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import torch
 from ..config import FeatureConfig
 from ..decode import greedy_decode
 from ..features import normalize
+from .stitch import StitchCfg, StreamState
 
 WIDE = FeatureConfig(min_freq_hz=737.5, max_freq_hz=862.5)   # 11 bins, centre bin 5 = 800 Hz
 assert WIDE.n_bins == 11
@@ -28,6 +31,7 @@ assert WIDE.n_bins == 11
 
 @dataclass
 class Stitch:
+    """The plain splice (no averaging): window k commits its frames [L, L + S)."""
     left_s: float = 1.0
     guard_s: float = 2.0
     step_s: float = 3.0
@@ -82,11 +86,11 @@ class Decoder:
     """Runs a narrow model on batches of tiles. model: [B, 1, T, 3] -> log-probs [B, T', 42]."""
 
     def __init__(self, model: torch.nn.Module, device: str | None = None, batch: int = 256,
-                 stitch: Stitch | None = None, feature: FeatureConfig | None = None):
+                 stitch: StitchCfg | Stitch | None = None, feature: FeatureConfig | None = None):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = model.to(self.device).eval()
         self.batch = batch
-        self.stitch = stitch or Stitch()
+        self.stitch = stitch if stitch is not None else StitchCfg()
         self.fps = (feature or FeatureConfig()).sample_rate / (feature or FeatureConfig()).hop_length
 
     @torch.no_grad()
@@ -106,6 +110,8 @@ class Decoder:
 
     def decode_many(self, mags: list[np.ndarray]) -> list[str]:
         """[T, 11] magnitude spectrograms of whole overs -> decoded texts."""
+        if isinstance(self.stitch, StitchCfg):
+            return self._decode_stream(mags)
         all_tiles, spans, plans = [], [], []
         for m in mags:
             t, plan = tiles_for_over(m, self.stitch, self.fps)
@@ -114,3 +120,23 @@ class Decoder:
             plans.append(plan)
         lps = self._run(all_tiles)
         return [greedy_decode(splice(lps[a:b], plan)) for (a, b), plan in zip(spans, plans)]
+
+    def _decode_stream(self, mags: list[np.ndarray]) -> list[str]:
+        """All overs stepped together through e04's streaming loop, each step's windows run as batches."""
+        states = [StreamState((m.shape[0] - 1) * 48, self.stitch) for m in mags]
+        while True:
+            active = [i for i, s in enumerate(states) if not s.done]
+            if not active:
+                break
+            jobs, tiles = [], []
+            for i in active:
+                start, end, final = states[i].next_window()
+                a = 2 * start                                   # input frames: hop 48, stride 2
+                b = min(mags[i].shape[0], a + 1 + (end - start * 96) // 48)
+                w = mags[i][a:b]
+                p = int(np.clip(np.argmax(w.sum(0)), 1, 9))
+                tiles.append(normalize(w[:, p - 1:p + 2]))
+                jobs.append((i, start, final))
+            for (i, start, final), lp in zip(jobs, self._run(tiles)):
+                states[i].feed(start, lp, final)
+        return [s.st.transcript for s in states]

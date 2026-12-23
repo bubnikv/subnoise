@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from subnoise.eval.conditions import GROUPS, conditions  # noqa: E402
 from subnoise.eval.decoder import WIDE, Decoder, Stitch  # noqa: E402
+from subnoise.eval.stitch import StitchCfg  # noqa: E402
 from subnoise.eval.overs import render_over, snr500_amplitude  # noqa: E402
 from subnoise.eval.score import crossing, payload_errors  # noqa: E402
 from subnoise.features import stft_complex  # noqa: E402
@@ -71,13 +72,15 @@ def main():
     ap.add_argument("--groups", nargs="+", default=GROUPS, choices=GROUPS)
     ap.add_argument("--overs", type=int, default=30, help="overs a point (scaled per group as compare.py)")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
-    ap.add_argument("--stitch", type=float, nargs=3, default=(1.0, 2.0, 3.0), metavar=("L", "G", "S"))
+    ap.add_argument("--stitch", type=float, nargs=3, default=(1.0, 2.0, 3.0), metavar=("L", "G", "S"),
+                    help="left context, freeze guard, step (s); e04's stitcher unless --splice")
+    ap.add_argument("--splice", action="store_true", help="the plain splice instead of e04's stitcher")
     a = ap.parse_args()
 
     sel = [i for i, c in enumerate(CONDS) if c.group in a.groups]
     jobs = [(i, s) for i in sel for s in range(max(1, round(a.overs * CONDS[i].overs_scale)))]
     pool = mp.get_context("fork").Pool(a.workers)      # before torch touches CUDA
-    dec = Decoder(load_model(a), stitch=Stitch(*a.stitch))
+    dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else StitchCfg(*a.stitch))
     tot = collections.defaultdict(lambda: [0, 0])      # (ci, snr) -> [chars, errors]
     t0 = time.time()
     pending = collections.defaultdict(list)
@@ -111,7 +114,8 @@ def main():
 
     base = baseline_points()
     print(f"\nSNR500 (dB) at payload CER 10 % and 3 %; floor = CER at the top SNR. "
-          f"{a.name}: {a.overs} overs a point; baseline: 300 (SDRIAK pipeline, L/G/S 1/2/3)")
+          f"{a.name}: {a.overs} overs a point, {'splice' if a.splice else 'e04 stitcher'} L/G/S {a.stitch}; "
+          f"baseline: 300 (SDRIAK pipeline, e04 stitcher L/G/S 1/2/3)")
     print(f"  {'condition':34s} {a.name + ' 10%':>9s} {'dcw2n':>6s} {'Δ':>5s} {'v3':>6s} | "
           f"{a.name + ' 3%':>8s} {'dcw2n':>6s} {'Δ':>5s} | {'floor':>6s} {'dcw2n':>6s}")
     group = None
