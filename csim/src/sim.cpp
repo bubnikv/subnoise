@@ -520,7 +520,7 @@ int num_frames(size_t n_samples, const FeatureCfg &f) {
     return static_cast<int>(1 + (n_samples + 2 * pad - f.fft_length) / f.hop_length);
 }
 
-void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
+void magnitudes(const float *audio, size_t n, const FeatureCfg &f, float *out) {
     const int N = f.fft_length, pad = N / 2, nb = f.bin_hi - f.bin_lo;
     const int frames = num_frames(n, f);
     // reflect padding as np.pad(mode="reflect")
@@ -565,6 +565,55 @@ void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
             out[static_cast<size_t>(t) * nb + b] = std::sqrt(re * re + im * im);
         }
     }
+}
+
+void normalize_running(const float *mag, int frames, int nb, const FeatureCfg &f, float *out) {
+    const double fps = static_cast<double>(f.fs) / f.hop_length;
+    const int W = std::max(1, static_cast<int>(std::lround(f.running_s * fps)));
+    const int warm = std::max(1, static_cast<int>(std::lround(f.warm_s * fps)));
+    const double r_hi = std::sqrt(-2.0 * std::log(1.0 - f.quantile)), r_lo = std::sqrt(-2.0 * std::log(1.0 - f.floor_q));
+    std::vector<float> buf(static_cast<size_t>(W) * nb);
+    float *gain = out + static_cast<size_t>(frames) * nb;
+    float noise = 1.0f, g = 0.0f;
+    for (int t = 0; t < frames; t++) {
+        if (t % std::max(1, f.update_frames) != 0) {
+            for (int b = 0; b < nb; b++) {
+                const size_t i = static_cast<size_t>(t) * nb + b;
+                out[i] = std::log1p(mag[i] / noise);
+                gain[i] = g;
+            }
+            continue;
+        }
+        const int hi = std::min(frames, std::max(t + 1, warm)), lo = std::max(0, hi - W);
+        const size_t cnt = static_cast<size_t>(hi - lo) * nb;
+        buf.assign(mag + static_cast<size_t>(lo) * nb, mag + static_cast<size_t>(hi) * nb);
+        const float peak = *std::max_element(buf.begin(), buf.end());
+        const size_t qh = static_cast<size_t>(std::floor(f.quantile * (cnt - 1)));
+        const size_t ql = static_cast<size_t>(std::floor(f.floor_q * (cnt - 1)));
+        std::nth_element(buf.begin(), buf.begin() + qh, buf.end());
+        const float vh = buf[qh];
+        std::nth_element(buf.begin(), buf.begin() + ql, buf.begin() + qh);
+        const float vl = buf[ql];
+        noise = static_cast<float>(std::max({vh / r_hi, peak * 1e-3, 1e-5}));
+        const float floor_ = static_cast<float>(std::max(vl / r_lo, 1e-5));
+        g = std::log(noise / floor_);
+        for (int b = 0; b < nb; b++) {
+            const size_t i = static_cast<size_t>(t) * nb + b;
+            out[i] = std::log1p(mag[i] / noise);
+            gain[i] = g;
+        }
+    }
+}
+
+void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
+    const int nb = f.bin_hi - f.bin_lo, frames = num_frames(n, f);
+    if (f.norm == 1) {
+        std::vector<float> mag(static_cast<size_t>(frames) * nb);
+        magnitudes(audio, n, f, mag.data());
+        normalize_running(mag.data(), frames, nb, f, out);
+        return;
+    }
+    magnitudes(audio, n, f, out);
     // noise_q90_log1p over the window
     const size_t cnt = static_cast<size_t>(frames) * nb;
     std::vector<float> sorted(out, out + cnt);
@@ -672,9 +721,10 @@ Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool 
     for (auto &ch : audio) receive(ch, sc.fs, sc.receiver);
     r.frames = num_frames(n, f);
     r.bins = f.bin_hi - f.bin_lo;
-    r.feats.resize(static_cast<size_t>(sc.n_ant) * r.frames * r.bins);
+    r.channels = sc.n_ant * f.channels();
+    r.feats.resize(static_cast<size_t>(r.channels) * r.frames * r.bins);
     for (int a = 0; a < sc.n_ant; a++)
-        features(audio[a].data(), n, f, r.feats.data() + static_cast<size_t>(a) * r.frames * r.bins);
+        features(audio[a].data(), n, f, r.feats.data() + static_cast<size_t>(a) * f.channels() * r.frames * r.bins);
     // per output frame (stride 2): the key-down share of its 2 hops, the SNR over ~100 ms around it
     r.out_frames = (r.frames - 1) / 2 + 1;
     r.key.assign(static_cast<size_t>(r.out_frames), 0.0f);

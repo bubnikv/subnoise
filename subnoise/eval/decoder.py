@@ -4,7 +4,9 @@
 - the STFT keeps 11 bins of 12.5 Hz around the channel centre (737.5-862.5 Hz here);
 - per window, the bins' magnitudes summed over time give the profile; the line bin p is its maximum,
   clamped to 1..9; the tile is bins p-1..p+1 (so a tone off the centre is re-centred, as in the skimmer);
-- each tile is normalised by itself (noise_q90_log1p);
+- each tile is normalised by itself (noise_q90_log1p), or, for a model trained on the running
+  normalisation (ModelConfig.input_norm "running", track B), cut from the over normalised as a stream
+  (causal 3 s level + the gain channel; the over's 3-bin slice p normalised once and cached);
 - windows are joined by e04's posterior stitcher (subnoise/eval/stitch.py, StitchCfg: windows every
   step from left context before the frozen point, log-probs averaged with ramps, the default setting
   SDRIAK's baseline uses), or, with a Stitch config, spliced: window k commits its output frames
@@ -22,7 +24,7 @@ import torch
 
 from ..config import FeatureConfig
 from ..decode import greedy_decode
-from ..features import normalize
+from ..features import normalize, running_normalize
 from .stitch import StitchCfg, StreamState
 
 WIDE = FeatureConfig(min_freq_hz=737.5, max_freq_hz=862.5)   # 11 bins, centre bin 5 = 800 Hz
@@ -62,15 +64,32 @@ def plan_windows(n_frames: int, st: Stitch, fps: float) -> list[tuple[int, int, 
     return out
 
 
-def tiles_for_over(mag11: np.ndarray, st: Stitch, fps: float):
-    """mag11 [T, 11] -> (tiles [n_win, W, 3] normalised, plan)."""
-    plan = plan_windows(mag11.shape[0], st, fps)
-    tiles = []
-    for a, b, _, _ in plan:
-        w = mag11[a:b]
+class TileMaker:
+    """Tiles of one over: bins p-1..p+1 of frames [a, b), the line bin p picked per window."""
+
+    def __init__(self, mag11: np.ndarray, norm: str = "window"):
+        self.mag, self.norm, self.cache = mag11, norm, {}
+
+    def __call__(self, a: int, b: int) -> np.ndarray:
+        w = self.mag[a:b]
         p = int(np.clip(np.argmax(w.sum(0)), 1, 9))
-        tiles.append(normalize(w[:, p - 1:p + 2]))
-    return tiles, plan
+        if self.norm == "window":
+            return normalize(w[:, p - 1:p + 2])                # [W, 3]
+        if p not in self.cache:                                # the whole over's slice p, as a stream
+            sl = np.ascontiguousarray(self.mag[:, p - 1:p + 2], np.float32)
+            try:
+                from .. import _csim
+                self.cache[p] = _csim.normalize_running(sl)
+            except ImportError:
+                self.cache[p] = running_normalize(sl, FeatureConfig(normalization="running"))
+        return self.cache[p][:, a:b]                           # [2, W, 3]
+
+
+def tiles_for_over(mag11: np.ndarray, st: Stitch, fps: float, norm: str = "window"):
+    """mag11 [T, 11] -> (tiles [n_win, (2,) W, 3] normalised, plan)."""
+    plan = plan_windows(mag11.shape[0], st, fps)
+    tm = TileMaker(mag11, norm)
+    return [tm(a, b) for a, b, _, _ in plan], plan
 
 
 def splice(logps: list[np.ndarray], plan) -> np.ndarray:
@@ -92,6 +111,7 @@ class Decoder:
         self.batch = batch
         self.stitch = stitch if stitch is not None else StitchCfg()
         self.fps = (feature or FeatureConfig()).sample_rate / (feature or FeatureConfig()).hop_length
+        self.norm = getattr(getattr(model, "cfg", None), "input_norm", "window")
 
     @torch.no_grad()
     def _run(self, tiles: list[np.ndarray], with_key: bool = False):
@@ -99,11 +119,12 @@ class Decoder:
         out: list = [None] * len(tiles)
         by_len: dict[int, list[int]] = {}
         for i, t in enumerate(tiles):
-            by_len.setdefault(t.shape[0], []).append(i)
+            by_len.setdefault(t.shape[-2], []).append(i)       # frames ([W, 3] or [2, W, 3])
         for idx in by_len.values():
             for j in range(0, len(idx), self.batch):
                 sel = idx[j:j + self.batch]
-                x = torch.from_numpy(np.stack([tiles[i] for i in sel])[:, None]).to(self.device)
+                x = np.stack([tiles[i] for i in sel])
+                x = torch.from_numpy(x[:, None] if x.ndim == 3 else x).to(self.device)
                 if with_key:
                     lp, kl, _ = self.model(x, return_aux=True)
                     lp, kp = lp.float().cpu().numpy(), torch.sigmoid(kl.float()).cpu().numpy()
@@ -121,7 +142,7 @@ class Decoder:
             return self._decode_stream(mags)
         all_tiles, spans, plans = [], [], []
         for m in mags:
-            t, plan = tiles_for_over(m, self.stitch, self.fps)
+            t, plan = tiles_for_over(m, self.stitch, self.fps, self.norm)
             spans.append((len(all_tiles), len(all_tiles) + len(t)))
             all_tiles += t
             plans.append(plan)
@@ -131,6 +152,7 @@ class Decoder:
     def _decode_stream(self, mags: list[np.ndarray]) -> list[str]:
         """All overs stepped together through e04's streaming loop, each step's windows run as batches."""
         states = [StreamState((m.shape[0] - 1) * 48, self.stitch) for m in mags]
+        makers = [TileMaker(m, self.norm) for m in mags]
         while True:
             active = [i for i, s in enumerate(states) if not s.done]
             if not active:
@@ -140,9 +162,7 @@ class Decoder:
                 start, end, final = states[i].next_window()
                 a = 2 * start                                   # input frames: hop 48, stride 2
                 b = min(mags[i].shape[0], a + 1 + (end - start * 96) // 48)
-                w = mags[i][a:b]
-                p = int(np.clip(np.argmax(w.sum(0)), 1, 9))
-                tiles.append(normalize(w[:, p - 1:p + 2]))
+                tiles.append(makers[i](a, b))
                 jobs.append((i, start, final))
             with_key = self.stitch.gap_rule == "silence"
             for (i, start, final), r in zip(jobs, self._run(tiles, with_key)):

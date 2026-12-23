@@ -19,6 +19,13 @@ class FeatureConfig:
     min_freq_hz: float = 787.5
     max_freq_hz: float = 812.5
     noise_level_quantile: float = 0.9
+    # "window": noise_q90_log1p over each window (DeepCW). "running" (track B, B1): the q90 level over the
+    # trailing running_s, causal (the first warm_s use the first warm_s), plus a channel log(q90 / q20 floor)
+    normalization: str = "window"
+    running_s: float = 3.0
+    warm_s: float = 1.0
+    floor_quantile: float = 0.2
+    running_update: int = 8          # frames between level updates (120 ms), held in between
 
     @property
     def bin_hz(self) -> float:
@@ -59,6 +66,8 @@ class ModelConfig:
     # training-only per-frame heads on the final features: key-down share (logit) and instantaneous SNR500
     # (dB / 10). Not part of the deployed model (DeepCW's graph is the CTC output alone).
     aux_heads: bool = False
+    # the input features' normalisation (FeatureConfig.normalization); "running" doubles the input channels
+    input_norm: str = "window"
 
 
 @dataclass

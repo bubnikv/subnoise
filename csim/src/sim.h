@@ -97,12 +97,24 @@ void receive(std::vector<float> &x, double fs, const Receiver &r);   // one ante
 // ---- features (subnoise/features.py) ----------------------------------------------------------------
 
 struct FeatureCfg {
-    int fft_length = 256, hop_length = 48, bin_lo = 63, bin_hi = 66;   // bins [lo, hi): 787.5-812.5 Hz at 3200 Hz
+    int fs = 3200, fft_length = 256, hop_length = 48, bin_lo = 63, bin_hi = 66;   // bins [lo, hi): 787.5-812.5 Hz
     double quantile = 0.9;
+    // 0: noise_q90_log1p over the whole window (DeepCW). 1: "running" (track B, B1): the same q90 level over
+    // the trailing running_s (causal; the first warm_s of a stream use its first warm_s), plus a second
+    // channel log(q90 level / q20 noise floor) — the applied gain against the noise, independent of the
+    // receiver's absolute gain
+    int norm = 0;
+    double running_s = 3.0, warm_s = 1.0, floor_q = 0.2;
+    int update_frames = 8;                 // the level is recomputed every this many frames (120 ms), then held
+    int channels() const { return norm == 1 ? 2 : 1; }
 };
 
 int num_frames(size_t n_samples, const FeatureCfg &f);
-// audio [n] -> [frames][bins] magnitudes, then noise_q90_log1p over the whole window
+// audio [n] -> [frames][bins] magnitudes
+void magnitudes(const float *audio, size_t n, const FeatureCfg &f, float *out);
+// mag [frames][bins] -> out [2][frames][bins] (f.norm 1: normalised bins, then the gain channel)
+void normalize_running(const float *mag, int frames, int nb, const FeatureCfg &f, float *out);
+// audio [n] -> [channels][frames][bins]: magnitudes, then normalised by f.norm
 void features(const float *audio, size_t n, const FeatureCfg &f, float *out);
 
 // ---- scene (subnoise/sim/scene.py) -------------------------------------------------------------------
@@ -144,8 +156,8 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
 
 struct Rendered {
     std::vector<float> audio;              // [n_ant][n]
-    std::vector<float> feats;              // [n_ant][frames][bins]
-    int frames = 0, bins = 0;
+    std::vector<float> feats;              // [channels][frames][bins], channels = n_ant x FeatureCfg::channels()
+    int frames = 0, bins = 0, channels = 1;
     std::string label;
     // per output frame of the model (input frames / 2: 30 ms), the target's truth:
     int out_frames = 0;

@@ -41,8 +41,9 @@ BatchStream::~BatchStream() {
 Batch BatchStream::render_batch(uint64_t index, double difficulty) const {
     Batch b;
     b.batch = m_batch;
-    b.n_ant = m_cfg.n_ant;
-    const FeatureCfg f;
+    FeatureCfg f;
+    f.norm = m_cfg.feat_norm;
+    b.n_ant = m_cfg.n_ant * f.channels();       // input channels
     for (int i = 0; i < m_batch; i++) {
         const uint64_t scene = index * static_cast<uint64_t>(m_batch) + static_cast<uint64_t>(i);
         Rng rng(mix(m_seed, scene));

@@ -150,39 +150,58 @@ nb::ndarray<nb::numpy, T> to_numpy(std::vector<T> &&v, std::initializer_list<siz
 }
 
 using F32 = nb::ndarray<float, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using F32x2 = nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 
 } // namespace
 
 NB_MODULE(_csim, m) {
     m.doc() = "subnoise's HF CW simulator in C++ (see csim/src/sim.h)";
 
-    m.def("render", [](nb::dict spec, uint64_t seed, bool keep_audio) {
+    m.def("render", [](nb::dict spec, uint64_t seed, bool keep_audio, int feat_norm) {
         const Scene sc = scene_from(spec);
-        const FeatureCfg f;
+        FeatureCfg f;
+        f.norm = feat_norm;
         Rendered r;
         {
             nb::gil_scoped_release rel;
             r = render_scene(sc, seed, f, keep_audio);
         }
         const size_t na = static_cast<size_t>(sc.n_ant), n = r.audio.size() / std::max<size_t>(na, 1);
-        auto feats = to_numpy(std::move(r.feats), {na, static_cast<size_t>(r.frames), static_cast<size_t>(r.bins)});
+        auto feats = to_numpy(std::move(r.feats), {static_cast<size_t>(r.channels), static_cast<size_t>(r.frames),
+                                                   static_cast<size_t>(r.bins)});
         auto audio = to_numpy(std::move(r.audio), {keep_audio ? na : 0, keep_audio ? n : 0});
         const size_t To = static_cast<size_t>(r.out_frames);
         return nb::make_tuple(feats, r.label, audio, to_numpy(std::move(r.key), {To}), to_numpy(std::move(r.snr), {To}));
-    }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false,
+    }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false, nb::arg("feat_norm") = 0,
        "spec (dict) -> (features [n_ant, frames, 3], label, audio [n_ant, n] or empty)");
 
-    m.def("features", [](F32 audio) {
-        const FeatureCfg f;
+    m.def("features", [](F32 audio, int norm) {
+        FeatureCfg f;
+        f.norm = norm;
         const size_t n = audio.shape(0);
         const int frames = num_frames(n, f), nb_ = f.bin_hi - f.bin_lo;
-        std::vector<float> out(static_cast<size_t>(frames) * nb_);
+        std::vector<float> out(static_cast<size_t>(f.channels()) * frames * nb_);
         {
             nb::gil_scoped_release rel;
             features(audio.data(), n, f, out.data());
         }
+        if (norm == 1)
+            return to_numpy(std::move(out), {2, static_cast<size_t>(frames), static_cast<size_t>(nb_)});
         return to_numpy(std::move(out), {static_cast<size_t>(frames), static_cast<size_t>(nb_)});
-    }, "audio [n] (3200 Hz) -> noise_q90_log1p features [frames, 3]");
+    }, nb::arg("audio"), nb::arg("norm") = 0,
+       "audio [n] (3200 Hz) -> noise_q90_log1p features [frames, 3] (norm 1: running, [2, frames, 3])");
+
+    m.def("normalize_running", [](F32x2 mag) {
+        const FeatureCfg f;
+        const int frames = static_cast<int>(mag.shape(0)), nb_ = static_cast<int>(mag.shape(1));
+        std::vector<float> m(mag.data(), mag.data() + static_cast<size_t>(frames) * nb_);
+        std::vector<float> out(2 * m.size());
+        {
+            nb::gil_scoped_release rel;
+            normalize_running(m.data(), frames, nb_, f, out.data());
+        }
+        return to_numpy(std::move(out), {2, static_cast<size_t>(frames), static_cast<size_t>(nb_)});
+    }, "magnitudes [frames, bins] (contiguous) -> running-normalised [2, frames, bins] (FeatureCfg norm 1)");
 
     m.def("receive", [](F32 audio, nb::dict rx, double fs) {
         std::vector<float> x(audio.data(), audio.data() + audio.shape(0));
@@ -279,7 +298,7 @@ NB_MODULE(_csim, m) {
     nb::class_<BatchStream>(m, "BatchStream")
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
-                            double p_agc, double p_pauses) {
+                            double p_agc, double p_pauses, int feat_norm) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -289,11 +308,12 @@ NB_MODULE(_csim, m) {
             cfg.allowed = allowed;
             cfg.p_agc = p_agc;
             cfg.p_pauses = p_pauses;
+            cfg.feat_norm = feat_norm;
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
            nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0,
-           nb::arg("p_pauses") = 0.0)
+           nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

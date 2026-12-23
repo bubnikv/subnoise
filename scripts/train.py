@@ -17,7 +17,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from subnoise.config import BLANK_INDEX, ModelConfig  # noqa: E402
+from subnoise.config import BLANK_INDEX, FeatureConfig, ModelConfig  # noqa: E402
 from subnoise.data import SyntheticCW, collate, make_fixed_set  # noqa: E402
 from subnoise.decode import cer, greedy_decode  # noqa: E402
 from subnoise.model import NarrowConformer  # noqa: E402
@@ -83,6 +83,8 @@ def main():
                          "SNR500; frames without a target weigh 1); none: every frame weighs 1")
     ap.add_argument("--aux-snr-lo", type=float, default=-10.0)
     ap.add_argument("--aux-snr-hi", type=float, default=-4.0)
+    ap.add_argument("--input-norm", choices=("window", "running"), default="window",
+                    help="input normalisation: per window (DeepCW) or running 3 s + a gain channel (track B, B1)")
     ap.add_argument("--pauses-prob", type=float, default=0.0,
                     help="share of training scenes whose target pauses 1-6 s at 10-40 %% of its word gaps (one space)")
     ap.add_argument("--agc-prob", type=float, default=0.0,
@@ -98,7 +100,9 @@ def main():
     use_aux = args.aux_key > 0 or args.aux_snr > 0
     if use_aux and args.sim != "cpp":
         sys.exit("--aux-key / --aux-snr need the per-frame truth of --sim cpp")
-    cfg = ModelConfig(in_channels=args.n_ant, aux_heads=use_aux)
+    cfg = ModelConfig(in_channels=args.n_ant * (2 if args.input_norm == "running" else 1), aux_heads=use_aux,
+                      input_norm=args.input_norm)
+    feature = FeatureConfig(normalization=args.input_norm)
     for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads)):
         if v is not None:
             setattr(cfg, k, v)
@@ -142,7 +146,8 @@ def main():
     print("building validation sets ...")
     # the training distribution at full difficulty (how well it fits), and the quick bench (cw_bench
     # conditions, payload CER: what is selected on)
-    val = make_fixed_set(args.val_size, seed=12345, duration_s=args.duration, n_ant=args.n_ant, difficulty=1.0)
+    val = make_fixed_set(args.val_size, seed=12345, duration_s=args.duration, n_ant=args.n_ant, difficulty=1.0,
+                         feature=feature)
     quick = QuickBench(overs=args.quick_overs)
 
     if args.sim == "cpp":
@@ -152,11 +157,11 @@ def main():
         ds = loader = sim_cpp.CppStream(seed=args.seed + step, batch=args.batch, threads=args.workers,
                                         depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
                                         difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob,
-                                        p_pauses=args.pauses_prob)
+                                        p_pauses=args.pauses_prob, feat_norm=args.input_norm)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,
-                         p_agc=args.agc_prob, p_pauses=args.pauses_prob)
+                         p_agc=args.agc_prob, p_pauses=args.pauses_prob, feature=feature)
         loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,

@@ -32,10 +32,12 @@ from subnoise.features import stft_complex  # noqa: E402
 
 BASELINE = ROOT / "engine/experiments/cw_bench/baselines/deepcw_vs_v3_points.csv"
 CONDS = conditions()
+SEED_BASE = 0     # --seed-base (set before the pool forks)
 
 
 def render_job(job):
     ci, seed = job
+    seed += SEED_BASE
     ov = render_over(CONDS[ci], seed)
     return ci, seed, stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE), ov.payload
 
@@ -75,12 +77,19 @@ def main():
     ap.add_argument("--stitch", type=float, nargs=3, default=(1.0, 2.0, 3.0), metavar=("L", "G", "S"),
                     help="left context, freeze guard, step (s); e04's stitcher unless --splice")
     ap.add_argument("--splice", action="store_true", help="the plain splice instead of e04's stitcher")
+    ap.add_argument("--gap-rule", choices=("blank", "silence"), default="blank",
+                    help="word gaps: e04's blank count (2.01 s) or key-up silence (models with the key-state head)")
+    ap.add_argument("--silence-s", type=float, default=1.2, help="--gap-rule silence: key-up needed for a space")
+    ap.add_argument("--seed-base", type=int, default=0, help="offset of the overs' seeds (other test overs)")
     a = ap.parse_args()
+    global SEED_BASE
+    SEED_BASE = a.seed_base
 
     sel = [i for i, c in enumerate(CONDS) if c.group in a.groups]
     jobs = [(i, s) for i in sel for s in range(max(1, round(a.overs * CONDS[i].overs_scale)))]
     pool = mp.get_context("fork").Pool(a.workers)      # before torch touches CUDA
-    dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else StitchCfg(*a.stitch))
+    dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else
+                  StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s))
     tot = collections.defaultdict(lambda: [0, 0])      # (ci, snr) -> [chars, errors]
     t0 = time.time()
     pending = collections.defaultdict(list)

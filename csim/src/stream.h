@@ -19,7 +19,7 @@ namespace csim {
 
 struct Batch {
     int batch = 0, n_ant = 1, frames = 0, bins = 0;
-    std::vector<float> feats;          // [batch][n_ant][frames][bins]
+    std::vector<float> feats;          // [batch][n_ant (x 2 with the running norm)][frames][bins]
     std::vector<int64_t> targets;      // the labels' class indices, concatenated
     std::vector<int64_t> lengths;      // [batch]
     std::vector<float> snr;            // [batch] SNR500 of the target, NaN for an empty scene

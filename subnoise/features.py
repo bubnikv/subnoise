@@ -50,11 +50,42 @@ def normalize(spec: np.ndarray, quantile: float = 0.9) -> np.ndarray:
     return np.log1p(spec / np.float32(noise)).astype(np.float32, copy=False)
 
 
+def running_normalize(mag: np.ndarray, cfg: FeatureConfig) -> np.ndarray:
+    """mag [frames, bins] -> [2, frames, bins]: log1p(mag / level) with the q90 level (as normalize) over the
+    trailing running_s (recomputed every running_update frames, held in between), and the channel
+    log(level / q20 floor). The reference of csim's normalize_running."""
+    fps = cfg.sample_rate / cfg.hop_length
+    W, warm = max(1, round(cfg.running_s * fps)), max(1, round(cfg.warm_s * fps))
+    q, ql = cfg.noise_level_quantile, cfg.floor_quantile
+    r_hi, r_lo = math.sqrt(-2.0 * math.log(1.0 - q)), math.sqrt(-2.0 * math.log(1.0 - ql))
+    T, nb = mag.shape
+    out = np.empty((2, T, nb), np.float32)
+    level = np.float32(1.0)
+    gain = np.float32(0.0)
+    for t in range(T):
+        if t % max(1, cfg.running_update):
+            out[0, t] = np.log1p(mag[t] / level)
+            out[1, t] = gain
+            continue
+        hi = min(T, max(t + 1, warm))
+        v = np.sort(mag[max(0, hi - W):hi].reshape(-1))
+        level = np.float32(max(float(v[math.floor(q * (v.size - 1))]) / r_hi, float(v[-1]) * NOISE_LEVEL_MIN_RELATIVE_TO_PEAK,
+                               NOISE_LEVEL_MIN))
+        floor = np.float32(max(float(v[math.floor(ql * (v.size - 1))]) / r_lo, NOISE_LEVEL_MIN))
+        gain = np.log(level / floor)
+        out[0, t] = np.log1p(mag[t] / level)
+        out[1, t] = gain
+    return out
+
+
 def audio_to_features(audio: np.ndarray, cfg: FeatureConfig, per_channel_norm: bool = True) -> np.ndarray:
-    """audio [samples] or [channels, samples] -> [channels, frames, bins] float32."""
+    """audio [samples] or [channels, samples] -> [channels, frames, bins] float32 (normalization "running":
+    [2 x channels, ...], each antenna's normalised bins then its gain channel)."""
     if audio.ndim == 1:
         audio = audio[None]
     spec = stft_magnitude(audio, cfg)
+    if cfg.normalization == "running":
+        return np.concatenate([running_normalize(s, cfg) for s in spec])
     if per_channel_norm:
         return np.stack([normalize(s, cfg.noise_level_quantile) for s in spec])
     return normalize(spec, cfg.noise_level_quantile)
