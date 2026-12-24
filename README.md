@@ -17,6 +17,13 @@ denoising and more — with antenna-diversity support, trained on a realistic HF
   e04's stitcher; `scripts/compare_runs.py` compares runs.
 - `engine/` — C++ from SDRIAK's CW engine: the narrow model's fused SIMD kernel (AVX2/SSE/NEON),
   channelizer, stitcher, classical decoders as baselines, cw_bench. `hints/sdriak/` — its design notes.
+  `engine/kernel/build.sh` builds the kernel alone (`libdcwn.so`); `subnoise/export_blob.py` exports our
+  checkpoints to it (with the key-state head), `subnoise/kernel.py` runs it from Python.
+- Options beyond DeepCW: `train.py --input-norm running` (causal 3 s input level + a gain channel, track B),
+  `--pauses-prob` (long pauses in the training text), `--d-model/--ff-dim/--heads/--dropout`;
+  `eval_bench.py --gap-rule silence` (word gaps from the key-state output) and its "short" group (single short
+  transmissions in noise, with a strict score that counts false text); `scripts/night_report.py`
+  (the morning summary of a night queue).
 - `docs/RESULTS.md` — training results against e04; `docs/HARDWARE.md` — hardware choice for training and skimming; `docs/REVIEW.md` — review of the reference
   projects; `docs/REFERENCES.md` — pinned sources (`ref/` submodules: `git submodule update --init --depth 1`).
 

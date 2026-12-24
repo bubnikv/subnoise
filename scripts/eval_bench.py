@@ -4,7 +4,7 @@
     python scripts/eval_bench.py --ckpt checkpoints/narrow/best.pt --name run1
 
 Writes runs/eval/<name>.csv (group, condition, snr500_db, payload_chars, payload_errors: the baseline's
-format) and prints SNR500 at payload CER 10 % / 3 % and the top-SNR floor, against the baseline's
+format; plus full_errors, the strict whole-over Levenshtein that also counts false text) and prints SNR500 at payload CER 10 % / 3 % and the top-SNR floor, against the baseline's
 dcw2n (e04 narrow in SDRIAK's pipeline) and v3.
 """
 import os
@@ -27,7 +27,7 @@ from subnoise.eval.conditions import GROUPS, conditions  # noqa: E402
 from subnoise.eval.decoder import WIDE, Decoder, Stitch  # noqa: E402
 from subnoise.eval.stitch import StitchCfg  # noqa: E402
 from subnoise.eval.overs import render_over, snr500_amplitude  # noqa: E402
-from subnoise.eval.score import crossing, payload_errors  # noqa: E402
+from subnoise.eval.score import crossing, full_errors, payload_errors  # noqa: E402
 from subnoise.features import stft_complex  # noqa: E402
 
 BASELINE = ROOT / "engine/experiments/cw_bench/baselines/deepcw_vs_v3_points.csv"
@@ -39,7 +39,7 @@ def render_job(job):
     ci, seed = job
     seed += SEED_BASE
     ov = render_over(CONDS[ci], seed)
-    return ci, seed, stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE), ov.payload
+    return ci, seed, stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE), ov.payload, ov.ref
 
 
 def load_model(a):
@@ -90,25 +90,26 @@ def main():
     pool = mp.get_context("fork").Pool(a.workers)      # before torch touches CUDA
     dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else
                   StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s))
-    tot = collections.defaultdict(lambda: [0, 0])      # (ci, snr) -> [chars, errors]
+    tot = collections.defaultdict(lambda: [0, 0, 0])   # (ci, snr) -> [payload chars, errors, full errors]
     t0 = time.time()
     pending = collections.defaultdict(list)
     left = collections.Counter(ci for ci, _ in jobs)
-    for ci, seed, S, N, pay in pool.imap_unordered(render_job, jobs, chunksize=2):
-        pending[ci].append((S, N, pay))
+    for ci, seed, S, N, pay, ref in pool.imap_unordered(render_job, jobs, chunksize=2):
+        pending[ci].append((S, N, pay, ref))
         left[ci] -= 1
         if left[ci]:
             continue
         c = CONDS[ci]
         mags, meta = [], []
-        for S, N, pay in pending.pop(ci):
+        for S, N, pay, ref in pending.pop(ci):
             for snr in c.snrs:
                 mags.append(np.abs(snr500_amplitude(snr) * S + N).astype(np.float32))
-                meta.append((snr, pay))
-        for hyp, (snr, pay) in zip(dec.decode_many(mags), meta):
+                meta.append((snr, pay, ref))
+        for hyp, (snr, pay, ref) in zip(dec.decode_many(mags), meta):
             t = tot[(ci, snr)]
             t[0] += len(pay)
             t[1] += payload_errors(pay, hyp)
+            t[2] += full_errors(ref, hyp)
         print(f"  {c.group}/{c.label}: done ({time.time() - t0:.0f} s)", file=sys.stderr, flush=True)
     pool.close()
 
@@ -116,9 +117,9 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["group", "condition", "decoder", "snr500_db", "payload_chars", "payload_errors"])
-        for (ci, snr), (n, e) in sorted(tot.items()):
-            w.writerow([CONDS[ci].group, CONDS[ci].label, a.name, snr, n, e])
+        w.writerow(["group", "condition", "decoder", "snr500_db", "payload_chars", "payload_errors", "full_errors"])
+        for (ci, snr), (n, e, fe) in sorted(tot.items()):
+            w.writerow([CONDS[ci].group, CONDS[ci].label, a.name, snr, n, e, fe])
     print(f"wrote {out}")
 
     base = baseline_points()

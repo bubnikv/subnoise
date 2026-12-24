@@ -3,7 +3,8 @@
 
 The kernel is fixed to DeepCW v2 narrow's shape (d 64, 4 heads, FFN 128, 3 layers, 42 classes), so only
 models of that shape export. The front end goes in as fp32 (fe*.wf: the kernel then skips its uint8 QDQ),
-since our models train without quantisation. The aux heads (key state, SNR) are not exported yet.
+since our models train without quantisation. The key-state head (aux_heads models) goes into the
+classifier's first padding column (aux.key.*: free); the SNR head is not exported.
 The blob's 64-character source field holds the checkpoint's sha256; load it with verify off.
 
     python -m subnoise.export_blob checkpoints/run5a/best.pt run5a.dcwn
@@ -95,6 +96,9 @@ def blob_tensors(m: NarrowConformer) -> list[tuple[str, np.ndarray]]:
     put("out_norm.b", sd["output_norm.bias"])
     put("cls.w", sd["classifier.weight"].T)
     put("cls.b", sd["classifier.bias"])
+    if "aux_key.weight" in sd:
+        put("aux.key.w", sd["aux_key.weight"][0])
+        put("aux.key.b", sd["aux_key.bias"])
     return out
 
 

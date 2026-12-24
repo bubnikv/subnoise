@@ -57,7 +57,10 @@ public:
     // tile [T][3] -> logp [output_frames(T)][42]. Thread-safe; each calling
     // thread keeps its own scratch. isa: another available encoder than
     // load()'s (the gate compares them all); one not available runs load()'s.
-    void run(const float *tile, unsigned T, float *logp, Isa isa = Isa::kAuto) const;
+    // key (optional, [output_frames(T)]): the key-down probability of a blob with the key-state head
+    // (subnoise's aux.key.*, has_key()), 0 without it
+    void run(const float *tile, unsigned T, float *logp, Isa isa = Isa::kAuto, float *key = nullptr) const;
+    bool has_key() const { return m_has_key; }
 
     // The encoder run() takes: "avx2", "sse", "neon" or "generic".
     const char *isa() const { return isa_name(m_isa); }
@@ -86,4 +89,6 @@ private:
     std::vector<float> m_pe;                         // [kPeRows][64]
     Isa                m_isa = Isa::kGeneric;
     bool               m_fe_fp32 = false;            // fp32 front end (fe*.wf): no QDQ
+    bool               m_has_key = false;            // the key-state head in classifier column kKeyColumn
+    static constexpr unsigned kKeyColumn = 42;        // the first of the 6 padding columns
 };

@@ -27,6 +27,26 @@ def lev_free(pattern: str, text: str) -> int:
     return int(d.min())                           # free end
 
 
+def lev(a: str, b: str) -> int:
+    """Plain Levenshtein distance (no free ends): text the decoder adds before or after counts."""
+    if not a:
+        return len(b)
+    bb = np.frombuffer(b.encode("latin-1"), np.uint8)
+    j = np.arange(bb.size + 1)
+    d = j.astype(np.int64)
+    for i, ca in enumerate(a.encode("latin-1"), 1):
+        t = np.empty(bb.size + 1, np.int64)
+        t[0] = i
+        t[1:] = np.minimum(d[1:] + 1, d[:-1] + (bb != ca))
+        d = np.minimum.accumulate(t - j) + j
+    return int(d[-1])
+
+
+def full_errors(ref: str, hyp: str) -> int:
+    """Strict errors: lev(ref, hyp) over the whole over, so false text in the silence around it counts."""
+    return lev(ref, normalise(hyp))
+
+
 def payload_errors(payload: str, hyp: str) -> int:
     """cw_bench's pay_dist: min(lev_free(payload, hyp), len(payload))."""
     return min(lev_free(payload, normalise(hyp)), len(payload))

@@ -40,6 +40,22 @@ all 68 conditions, within its decoding set (negative = better).
 | run4long | AGC 0.7, **300k steps** | 4 | 252k | 6.97 % | +0.00 | — | |
 | run5a | AGC 0.7, key-state head λ 0.2, unweighted | 1 | 126k | 6.61 % | — | +0.07 | |
 | run5b | AGC 0.7, key-state λ 0.2 SNR-weighted (−10 → −4 dB) + instantaneous-SNR head λ 0.1 | 1 | 146k | 8.07 % | — | +0.45 | worse |
+| run6a | as run5a + **long pauses** in training (`--pauses-prob 0.3`) | 1 | 148k | 6.90 % | — | +0.19 | no effect (+0.12 vs run5a) |
+| run6b | as run6a (rerun; the first try crashed at 26k when the simulator module was rebuilt under it) | 2 | 150k | 7.35 % | — | +0.21 | no effect (+0.14 vs run5a) |
+| run7 | as run5a, **dropout 0** | 1 | 118k | 6.34 % | — | −0.13 | better (−0.20 vs run5a) |
+| run7b | as run7 | 2 | 146k | 6.18 % | — | −0.18 | better (−0.25 vs run5a) |
+| run8 | as run5a, **width 128** (d 128, FFN 256, 764k parameters; track B) | 1 | 148k | 5.03 % | — | **−0.83** | best (−0.90 vs run5a); one seed |
+| run9 | as run5a, **B1 running input normalisation** (`--input-norm running`; track B) | 1 | 146k | 6.61 % | — | +0.03 | no effect (−0.04 vs run5a) |
+| run9b | as run9 | 2 | 132k | 6.54 % | — | −0.09 | no effect (−0.16 vs run5a) |
+
+From run6a on, training computes LayerNorm in bf16 (`AutocastLayerNorm`, +7 % speed; evaluation is fp32): a
+computation-only change, but a second difference against run5a. The night queues are `runs/run6.sh` and
+`runs/run10.sh`; `scripts/night_report.py` writes the morning summary (`runs/night_report.md`): the noise
+yardsticks (the bench's own sampling noise from run5a on other test overs, the seed spreads), each change
+against run5a with a verdict only when its seeds agree beyond the noise, the pauses group and the silence-rule
+sweep. Night 2026-12-23/24: the bench's own sampling noise (run5a on other test overs) is +0.01 dB on the
+mean over 68 conditions and 0.37 dB per condition (SD); the two seeds of each change differ by 0.02–0.05 dB on
+the mean. Verdicts use 0.2 dB.
 
 ## Conclusions so far
 
@@ -53,19 +69,59 @@ all 68 conditions, within its decoding set (negative = better).
    a free extra output whose decode-side uses (silence-based word gaps, gate, WPM) are still to be tested.
 5. **The SNR-weighted variant with an SNR head (run5b) is worse** (+0.45 dB; 10 WPM −1.2 dB against −4.9,
    fading × speed +1.0 dB). It changed two things at once, so which one hurts is not known.
+6. **Width 128 (run8, track B) is the largest gain so far: −0.90 dB against run5a**, largest under fading
+   (−1.3 to −1.7 dB) and on texts (−1.3 dB). One seed. It costs ~3.4× the multiply-adds per frame and does not
+   fit the fused kernel's fixed shape.
+7. **Dropout off helps a little: −0.22 dB** (run7 −0.20, run7b −0.25; both seeds agree, just beyond the
+   0.2 dB threshold). The model is small enough that dropout only slows learning.
+8. **Long pauses in the training text do not help** (+0.13 dB; run6b reads worse with pauses at 12 WPM):
+   the silence word-gap rule handles pauses at decode time instead. Dropped.
+9. **B1 running input normalisation is neutral** (−0.10 dB, within noise): no gain, but no loss either, so
+   a causal, window-independent input level is available where streaming needs one.
 
 ## Findings outside training
 
 - **Spurious spaces before slow digits** come from e04's stitcher, not the model: its word-gap rule turns a
   blank run of ≥ 2.01 s between CTC spikes into a space, and a spike sits near a character's end, so a long
   character at 10–12 WPM trips it. With the rule at ≥ 3 s, e04 and our models read 10–12 WPM at 0.0–0.2 % CER.
-- **Neither e04 nor our models emit a space across a ~2 s pause**; the rule is what covers that. Planned:
-  long pauses in the training text and a speed-independent threshold.
+- **Neither e04 nor our models emit a space across a ~2 s pause**; the rule is what covers that. Two fixes
+  under test: long pauses in the training text (run6a/b; `--pauses-prob`), and a **silence-based word-gap
+  rule** (`StitchCfg(gap_rule="silence")`, `eval_bench.py --gap-rule silence --silence-s 1.2`): a space where
+  the key-state output says key-up for ≥ 1.2 s, so a long slow character (key-down) never trips it and a pause
+  does at any speed. Smoke test, run5a, payload CER at +15 dB, 10 overs (upstream rule / no rule / silence
+  1.2 s): 10 WPM 5.30 / 0.19 / 0.19 %, 12 WPM alphanumeric 2.69 / 0.17 / 0.17 %, 25 WPM with 2 s pauses
+  0.00 / 2.65 / 0.19 %, 12 WPM with 3 s pauses 0.57 / 3.03 / 0.00 %. The **pauses** eval group (every third
+  word gap followed by 0–8 s of silence, 12 and 25 WPM) measures this. **Threshold sweep** (run5a, run6a,
+  run7; speed, text_speed and pauses groups, 20 overs): payload CER at SNR500 ≥ +10 dB falls from 0.5–0.8 %
+  with e04's blank rule to 0.00–0.24 % with the silence rule at any threshold 0.8–2.0 s, and the 10 %
+  crossings move by at most ±0.1 dB. The curve is flat; 1.2 s is the default.
+- **Short exchanges** (the "short" group: one transmission alone in noise, no VVV, 3 s of noise before and
+  8 s after: an acknowledgement such as TU/5NN/R R, a callsign, or a callsign + 5NN + serial, at 12/25/35
+  WPM). Mean 10 % crossing: run8 −3.1, e04 −2.8, run5a and run7 −2.6 dB: width 128 still leads, by less
+  (−0.5 dB against run5a), and e04 beats run5a on lone callsigns at 25/35 WPM by 0.5–0.8 dB. **Our models
+  invent characters in the noise after a short message** (run8: VK3L → "VK3L XM", ZL1CH → "ZL1CH K"); e04
+  almost never does. The strict score (`full_errors`, whole-over Levenshtein, which counts such text) puts
+  the strict crossings at e04 −2.7, run7 −2.6, run8 −1.7, run5a −1.3 dB, and the strict CER at ≥ +10 dB on
+  callsigns at 1–3 % for ours against ~0 for e04. Likely cause: our training messages fill the 12 s clip, so
+  the models rarely see long noise after a transmission. The silence rule reduces it (run8 strict CER at
+  ≥ +10 dB 3.45 → 2.75 %). All models, e04 included, read a lone "EE" as "I", and e04 and run5a read "R R"
+  as "RR".
 - **1 s of left context is too short for slow keying with a plain splice** (12 WPM groups: 2.6–8 % CER);
   e04's averaging stitcher recovers most of it.
 - **Input scaling is irrelevant** (per-window normalisation; invariant from 1e-7 to 1e6), strong signals are
   fine to +60 dB, and noise-level changes inside a window cost only the SNR they imply. **Low-level
   quantisation** (noise below 1–2 LSB of a fixed-point stream) fails for e04 and ours alike.
+
+## Deployment: our weights on the fused C kernel
+
+`python -m subnoise.export_blob <checkpoint> <out.dcwn>` writes a checkpoint of the DeepCW narrow shape as
+SDRIAK's fused-kernel blob (fp32 front end, `fe*.wf`, since our models train without quantisation; the
+key-state head in a free classifier column, `aux.key.*`). `engine/kernel/build.sh` builds the kernel alone
+(`libdcwn.so`, C interface, `subnoise/kernel.py`); the kernel's sha256 pins apply only with verify on, as
+SDRIAK loads e04. Parity, run5a: the same greedy text as PyTorch on every window and ISA (max |Δ prob|
+5.4e-5), the key-down probability within 1e-4, and the same stitched text with the silence rule on 48 overs.
+e04's QDQ path is unchanged (4.7e-6). One 12 s window on one i5-13400 core: AVX2 5.9 ms, SSE 11.6 ms,
+generic 28 ms (PyTorch, one thread: 6.2 ms). Width-128 and B1 (two input channels) models do not fit the kernel.
 
 ## Mean Δ per group, splice set (SNR500 at 10 %, dB, against run2; negative = better)
 

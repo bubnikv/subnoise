@@ -393,6 +393,17 @@ bool DeepcwNarrowFused::bind(const std::string &path, const std::vector<uint8_t>
     for (unsigned k = 0; k < kD; k++)
         std::copy_n(cw + static_cast<size_t>(k) * dcwn::kClasses, dcwn::kClasses, pw + static_cast<size_t>(k) * dcwn::kClassesPad);
     std::copy_n(cb, dcwn::kClasses, pb);
+    // optional (subnoise): the key-state head in the first free column, at no cost (the GEMM runs 48 wide)
+    m_has_key = entries.count("aux.key.w") > 0;
+    if (m_has_key) {
+        const float *kw = f32("aux.key.w", { kD });
+        const float *kb = f32("aux.key.b", { 1 });
+        if (!kw || !kb)
+            return fail(bad);
+        for (unsigned k = 0; k < kD; k++)
+            pw[static_cast<size_t>(k) * dcwn::kClassesPad + kKeyColumn] = kw[k];
+        pb[kKeyColumn] = kb[0];
+    }
     m_net.cls_w = pw;
     m_net.cls_b = pb;
 
@@ -496,7 +507,7 @@ void DeepcwNarrowFused::front_end(const float *tile, unsigned T, float *feat, Sc
             feat[static_cast<size_t>(t) * kC1 + c] = s.planar[static_cast<size_t>(c) * T1 + t];
 }
 
-void DeepcwNarrowFused::run(const float *tile, unsigned T, float *logp, Isa force) const {
+void DeepcwNarrowFused::run(const float *tile, unsigned T, float *logp, Isa force, float *key) const {
     if (T == 0)
         return;
 #if defined(DCWN_X86)
@@ -537,6 +548,8 @@ void DeepcwNarrowFused::run(const float *tile, unsigned T, float *logp, Isa forc
         const float ls = std::log(sum);
         for (unsigned k = 0; k < dcwn::kClasses; k++)
             o[k] = z[k] - mx - ls;
+        if (key)
+            key[t] = m_has_key ? 1.0f / (1.0f + std::exp(-z[kKeyColumn])) : 0.0f;
     }
 #if defined(DCWN_X86)
     _mm_setcsr(csr);

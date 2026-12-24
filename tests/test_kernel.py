@@ -35,6 +35,32 @@ def test_exported_model_matches_pytorch(tmp_path):
             assert greedy_decode(out) == greedy_decode(ref)
 
 
+def test_key_state_head(tmp_path):
+    from subnoise.config import ModelConfig
+    from subnoise.export_blob import blob_tensors, write_blob
+    from subnoise.kernel import FusedKernel
+    from subnoise.model import NarrowConformer
+    torch.manual_seed(1)
+    m = NarrowConformer(ModelConfig(aux_heads=True)).eval()
+    for p in m.parameters():
+        p.data += 0.05 * torch.randn_like(p)
+    blob = tmp_path / "k.dcwn"
+    write_blob(str(blob), blob_tensors(m), "0" * 64)
+    k = FusedKernel(blob)
+    assert k.has_key
+    x = np.abs(np.random.default_rng(2).normal(1.0, 1.0, (801, 3))).astype(np.float32)
+    with torch.no_grad():
+        lp, kl, _ = m(torch.from_numpy(x[None, None]), return_aux=True)
+    for isa in ("generic", "sse", "avx2"):
+        out, key = k(x, isa, with_key=True)
+        assert np.abs(out - lp[0].numpy()).max() < 1e-3                  # the CTC output untouched
+        assert np.abs(key - torch.sigmoid(kl[0]).numpy()).max() < 1e-4
+    blob0 = tmp_path / "n.dcwn"                                          # a model without the head: zeros
+    write_blob(str(blob0), blob_tensors(NarrowConformer(ModelConfig()).eval()), "0" * 64)
+    k0 = FusedKernel(blob0)
+    assert not k0.has_key and not k0(x, with_key=True)[1].any()
+
+
 def test_rejects_other_shapes():
     from subnoise.config import ModelConfig
     from subnoise.export_blob import blob_tensors

@@ -93,7 +93,24 @@ def qso_text(rng: np.random.Generator) -> str:
     return " ".join(parts)
 
 
+SHORT_ACKS = ["TU", "R", "R R", "5NN", "5NN TU", "TU 73", "73", "QRZ", "EE", "AGN", "NR", "CFM"]
+
+
+def short_text(kind: str, rng: np.random.Generator) -> str:
+    """Contest-style single transmissions: an acknowledgement, a callsign, or a callsign with report and serial."""
+    if kind == "ack":
+        return SHORT_ACKS[rng.integers(len(SHORT_ACKS))]
+    call = _qso_call(rng)
+    if kind == "call":
+        return call
+    if kind == "call_nr":
+        return f"{call} 5NN {1 + rng.integers(999):03d}"
+    raise ValueError(kind)
+
+
 def make_text(kind: str, rng: np.random.Generator) -> str:
+    if kind in ("ack", "call", "call_nr"):
+        return short_text(kind, rng)
     if kind == "payload":
         return payload_text(rng)
     if kind == "letters":
@@ -161,6 +178,7 @@ class Condition:
     wpm_step: float | None = None    # the text's second half at this speed, after the first's 2 s
     pause_s: float = 0.0             # > 0: every pause_every-th word gap that much longer
     pause_every: int = 3
+    vvv: bool = True                 # "VVV " before the payload (cw_bench); False: the payload alone
     lead_s: float = 2.0              # compare.py: --lead 2 --tail 6
     tail_s: float = 6.0
     snrs: list[float] = field(default_factory=list)
@@ -190,7 +208,7 @@ def snr500_amplitude(snr_db: float, fs: int = FS) -> float:
 class Over:
     signal: np.ndarray   # float32 [n], unit tone amplitude (mean over the fading)
     noise: np.ndarray    # float32 [n], unit variance
-    ref: str             # "VVV <payload>"
+    ref: str             # "VVV <payload>" (or the payload alone, Condition.vvv False)
     payload: str
 
 
@@ -199,7 +217,7 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
     rng_ch = np.random.default_rng([5000, seed])   # fading
     rng_n = np.random.default_rng([7000, seed])    # noise
     pay = make_text(c.text, rng)
-    ref = "VVV " + pay
+    ref = "VVV " + pay if c.vvv else pay
     if c.wpm_step:
         cut = ref.find(" ", len(ref) // 2)
         cut = len(ref) if cut < 0 else cut

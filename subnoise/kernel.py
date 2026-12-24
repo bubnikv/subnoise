@@ -18,7 +18,10 @@ class FusedKernel:
         L.dcwn_free.argtypes = [ctypes.c_void_p]
         L.dcwn_out_frames.restype = ctypes.c_uint
         L.dcwn_out_frames.argtypes = [ctypes.c_uint]
-        L.dcwn_run.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_char_p]
+        L.dcwn_run.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_char_p,
+                               ctypes.c_void_p]
+        L.dcwn_has_key.restype = ctypes.c_int
+        L.dcwn_has_key.argtypes = [ctypes.c_void_p]
         L.dcwn_isa.restype = ctypes.c_char_p
         L.dcwn_isa.argtypes = [ctypes.c_void_p]
         err = ctypes.create_string_buffer(512)
@@ -30,13 +33,20 @@ class FusedKernel:
     def isa(self) -> str:
         return self.lib.dcwn_isa(self.h).decode()
 
-    def __call__(self, tile: np.ndarray, isa: str = "") -> np.ndarray:
-        """tile [T, 3] features -> log-probs [T', 42]."""
+    @property
+    def has_key(self) -> bool:
+        return bool(self.lib.dcwn_has_key(self.h))
+
+    def __call__(self, tile: np.ndarray, isa: str = "", with_key: bool = False):
+        """tile [T, 3] features -> log-probs [T', 42], or with_key: (log-probs, key-down probability [T'])."""
         tile = np.ascontiguousarray(tile, np.float32)
         T = tile.shape[0]
-        out = np.empty((self.lib.dcwn_out_frames(T), NUM_CLASSES), np.float32)
-        self.lib.dcwn_run(self.h, tile.ctypes.data, T, out.ctypes.data, isa.encode())
-        return out
+        To = self.lib.dcwn_out_frames(T)
+        out = np.empty((To, NUM_CLASSES), np.float32)
+        key = np.empty(To, np.float32) if with_key else None
+        self.lib.dcwn_run(self.h, tile.ctypes.data, T, out.ctypes.data, isa.encode(),
+                          key.ctypes.data if with_key else None)
+        return (out, key) if with_key else out
 
     def __del__(self):
         if getattr(self, "h", None):

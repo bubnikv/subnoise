@@ -32,11 +32,14 @@ void dcwn_free(void *h) { delete static_cast<DeepcwNarrowFused *>(h); }
 unsigned dcwn_out_frames(unsigned T) { return DeepcwNarrowFused::output_frames(T); }
 
 // tile [T][3] (noise_q90_log1p features) -> logp [out_frames(T)][42]; isa: "" for the loaded one
-void dcwn_run(void *h, const float *tile, unsigned T, float *logp, const char *isa) {
+// key: null, or [out_frames(T)] key-down probabilities (0 without the key-state head)
+void dcwn_run(void *h, const float *tile, unsigned T, float *logp, const char *isa, float *key) {
     DeepcwNarrowFused::Isa want = DeepcwNarrowFused::Isa::kAuto;
     if (isa && *isa) DeepcwNarrowFused::isa_from_name(isa, &want);
-    static_cast<DeepcwNarrowFused *>(h)->run(tile, T, logp, want);
+    static_cast<DeepcwNarrowFused *>(h)->run(tile, T, logp, want, key);
 }
+
+int dcwn_has_key(void *h) { return static_cast<DeepcwNarrowFused *>(h)->has_key() ? 1 : 0; }
 
 const char *dcwn_isa(void *h) { return static_cast<DeepcwNarrowFused *>(h)->isa(); }
 

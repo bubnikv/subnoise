@@ -5,6 +5,10 @@ groups this Python bench can render. Labels match the baseline CSV
 "pauses" (not in cw_bench): every third word gap followed by a pause of 1-8 s, the text keeping one space;
 it measures lost word spaces across pauses (and, at 12 WPM, the word-gap rule's spurious spaces).
 
+"short" (not in cw_bench): one short transmission alone in noise, no VVV (an acknowledgement such as
+"TU" or "5NN", a callsign, or a callsign + "5NN" + serial) at 12/25/35 WPM, 3 s of noise before and 8 s
+after; the CSV's full_errors column (strict, whole-over Levenshtein) also counts false text in the noise.
+
 Not here yet: impulse, interference, impulse_repair and the false-text hours (they need the impulse
 and other-station generators), position / position_flat (they need the channelizer's passband).
 """
@@ -64,7 +68,12 @@ def conditions() -> list[Condition]:
         for p in (0, 1, 2, 3, 5, 8):
             c.append(Condition("pauses", f"{w} WPM, pause {p} s", wpm=w, pause_s=float(p), snrs=SNR_MID,
                                overs_scale=0.6))
+    for text, tname in (("ack", "TU/5NN/R"), ("call", "callsign"), ("call_nr", "call 5NN nr")):
+        for w in (12, 25, 35):
+            c.append(Condition("short", f"{tname}, {w} WPM", wpm=w, text=text, vvv=False, lead_s=3.0,
+                               snrs=SNR_AWGN, overs_scale=2.0))
     return c
 
 
-GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed", "pauses"]
+GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed", "pauses",
+          "short"]
