@@ -62,6 +62,8 @@ Reddit operator reports and the DitStorm Hamvention demo helped identify use cas
 
 Availability checked December 24, 2026 using public release assets, repository file listings, and source documentation. The direct DK3QN WAV link and both MorseDecode database links responded to HTTP HEAD checks. No recordings were downloaded or decoded for this update.
 
+The follow-up survey found a separate Hugging Face distribution of related MorseDecode material, including supervised training shards, receiver noise and public downloads of the original HDSDR IQ. Use its source manifest to identify overlap with the GitHub releases below. [Training data survey](HF_TRAINING_DATA_SURVEY_2026-12-24.md#december-14-hugging-face-release-parsimo2010cw-morse1)
+
 ### Downloadable sources
 
 | Source | What is available and how to get it |
