@@ -112,5 +112,17 @@
     "commit": "2d1fd07ead98ea4f4ec505166ab536eddcda8088",
     "watch": "main",
     "licence": "mixed"
+  },
+  "morsedesk": {
+    "upstream": "github:manh2303code/morsedesk",
+    "ref": "tag v0.7.0",
+    "commit": "3e11ae46a10fcb4faae58ec77f342c74d152e2c6",
+    "watch": "main",
+    "files": {
+      "models/acoustic.onnx": "54bcc721f4a340704d3395bbab6c11149730e90ee28d038b86e97368c2c79e6d"
+    },
+    "licence": "Proprietary (pyproject); LMs from PD/CC sources (models/lm/LICENSES.md)",
+    "adapter": "none: evaluated, not integrated (docs/DECODING_POLICY.md); local evaluation only, adapter would stay outside git",
+    "gate": "n/a"
   }
 }

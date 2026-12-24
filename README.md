@@ -30,8 +30,17 @@ denoising and more — with antenna-diversity support, trained on a realistic HF
   `--combine ant0|power|oracle`) "diversity", and `--scramble-phase`.
 - `scripts/decode_wav.py` — decode a real recording (any WAV) with a checkpoint: candidate pitches, stitched or
   streaming decoding, timestamped text.
-- `docs/RESULTS.md` — training results against e04; `docs/HARDWARE.md` — hardware choice for training and skimming; `docs/REVIEW.md` — review of the reference
-  projects; `docs/REFERENCES.md` — pinned sources (`ref/` submodules: `git submodule update --init --depth 1`).
+- Real-air evaluation: `scripts/eval_offair.py` (reviewed off-air clips of cw-morse1, CER by SNR/speed/pack, as cut
+  or padded with noise), `scripts/eval_falsetext.py` (false text on no-signal audio: simulator scenes, white noise,
+  empty slots of real IQ; call/report-shaped strings per hour). Foreign decoders run through ported adapters
+  (`subnoise/eval/external.py`, `subnoise/eval/morseformer_port.py`; DeepCW v1/v2/web app, CWformer, DeepFist,
+  morseformer), pinned in `subnoise/eval/external_versions.json` (`scripts/check_external_updates.py`).
+- `docs/RESULTS.md` — training results against e04, off-air and false-text results; `docs/HARDWARE.md` — hardware
+  choice for training and skimming; `docs/REVIEW.md` — review of the reference projects; `docs/REFERENCES.md` —
+  pinned sources (`ref/` submodules: `git submodule update --init --depth 1`); `docs/EXTERNAL_DECODERS.md` — the
+  foreign decoders (CWformer vs DeepCW, compute, adapters, lessons); `docs/FALSE_TEXT.md` — false text: target,
+  causes, plan; `docs/DECODING_POLICY.md` — language model and callsign prior (why not in the network);
+  `docs/STATION_CHANGE.md` — proposed station-change output; `docs/STATUS.md` — current state, running work, next steps.
 
 ```
 csim/build.sh                                                     # needs nanobind, libfftw3-dev

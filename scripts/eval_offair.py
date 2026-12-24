@@ -97,7 +97,7 @@ def pad_noise(x: np.ndarray, fs: int, seconds: float, seed: int) -> np.ndarray:
 
 
 def load_models(specs):
-    """name=checkpoint.pt | name=onnx:narrow.onnx (our tile decoder) | name=deepcw:model.onnx[:mode][:L,G,S] (an
+    """name=checkpoint.pt[@gate=G,silence] | name=onnx:narrow.onnx (our tile decoder) | name=deepcw:model.onnx[:mode][:L,G,S] (an
     external adapter, subnoise.eval.external: it reads the raw clip audio its own way)."""
     from subnoise.eval.external import make
     out = {}
@@ -106,8 +106,17 @@ def load_models(specs):
         if path.startswith(("deepcw:", "deepcwapp:", "cwformer:", "deepfist:", "morseformer:")):
             out[name] = make(path)
             continue
+        path, _, opts = path.partition("@")                  # @gate=0.5,silence (aux_heads models)
+        kw = {}
+        for o in filter(None, opts.split(",")):
+            if o == "silence":
+                kw["gap_rule"] = "silence"
+            elif o.startswith("gate="):
+                kw["key_gate"] = float(o[5:])
+            else:
+                raise ValueError(f"unknown model option {o!r}")
         m = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)
-        out[name] = Decoder(m.eval(), device="cpu", stitch=StitchCfg())
+        out[name] = Decoder(m.eval(), device="cpu", stitch=StitchCfg(**kw))
     return out
 
 

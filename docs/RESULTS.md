@@ -154,7 +154,7 @@ passed a gate against its upstream before scoring.
 | DeepCW v2 standard (`deepcw:model.onnx`) | conformer CTC, 3.6 M | 40/40 clips = decode_morse.py | 8.5 % | 9.3 % | 15.6 % | 1.0 % |
 | DeepCW v1 (`deepcw:` v1 model) | conformer CTC, 3.6 M, v1 pipeline | 5/5 clips = v1 decode_morse.py | 8.5 % | 9.9 % | 17.3 % | |
 | DeepCW v2 web app (`deepcwapp:`) | narrow model, app's filter + segmenter | 34/40 same text as engine (expected) | 8.6 % | 9.8 % | 15.6 % | |
-| DeepFist (`deepfist::live`, `::offline`) | CNN + dilated TCN, CTC, 3.3 M | ARRL: 4.6 % vs README ~7 % | running | running | | 4.6 % (offline) |
+| DeepFist (`deepfist::live`, `::offline`) | CNN + dilated TCN, CTC, 3.3 M | ARRL: 4.6 % vs README ~7 % | live 33.1 % / offline 14.4 % | live 33.6 % / offline 16.0 % | live 57.7 % / offline 32.4 % | 4.6 % (offline) |
 | morseformer (`morseformer:`, preset live) | conformer + RNN-T, 4.1 M | front end = direct filter to 1e-15; its bench texts keyed cleanly: 0.3-1.0 % vs published 0.9-1.7 % | 35.7 % | 20.8 % | 45.2 % | 28.6 % (≤ 30 WPM 2.0 %; 35 / 40 WPM 68 / 93 %) |
 | run8 (ours, width 128) | conformer CTC, 0.76 M | | 16.4 % | 7.5 % | **13.9 %** | |
 
@@ -176,9 +176,24 @@ CER against ARRL's transcript; it tests speed range, not weak signals.
   `morseformer::contest`. On real air it is the weakest decoder by far, and not because of its settings or
   the short clips: every 10th test clip, padded 1 s, presets live / contest / ungated 21.7 / 19.3 / 22.4 %; padded
   3 s so that every clip fills its 6 s window, contest 20.0 % (weak signals, < 10 dB, 40 %).
-- **Longer noise around a clip hurts CWformer most** (every 10th test clip, padded 3 s per side): CWformer 8.6 %,
-  e04 8.8 %, run8 8.2 %; below 10 dB CWformer 18.7 % vs e04 and run8 15.3 %. Its lead as cut (4.3 %) comes from
-  clips with little noise; in long noise it adds false text. Measure that before using it as the annotator.
+- **Longer noise around a clip removes CWformer's lead** (every 10th test clip, padded 3 s per side): CWformer
+  8.6 %, e04 8.8 %, run8 8.2 %; below 10 dB CWformer 18.7 % vs e04 and run8 15.3 %. Its extra errors are deleted
+  characters (substitutions / deletions / insertions: CWformer 94 / 193 / 30, e04 63 / 220 / 42, run8 71 / 146 / 86),
+  not false text.
+
+**False text on no-signal audio** (`scripts/eval_falsetext.py`; 40 s segments: white noise through the clips' 450 Hz
+filter, flat white noise, and real receiver noise from slots of the held-out IQ masters where cw-morse1 found no
+signal; 0.49 h; characters per hour, in brackets the share of segments with any output):
+
+| source | e04 | run5a | run8 | CWformer | DeepCW std | DeepCW v1 | DeepCW app | DeepFist live | morseformer contest |
+|---|---|---|---|---|---|---|---|---|---|
+| real receiver noise (0.31 h) | 10 (11 %) | 80 (50 %) | 55 (29 %) | **0** | 16 (18 %) | **0** | 10 (7 %) | 19 (18 %) | 206 (96 %) |
+| all (0.49 h) | 8 (9 %) | 55 (36 %) | 41 (25 %) | **0** | 39 (27 %) | **0** | 10 (9 %) | 12 (11 %) | 188 (95 %) |
+
+- Analysis, decisions and plan: docs/FALSE_TEXT.md. The key gate (stitcher `key_gate`, `ckpt@gate=G`) had no effect
+  at 0.3/0.5/0.7 (run8 55 → 55, run9b 42 → 35 per hour on real noise).
+- CWformer and DeepCW v1 print nothing on noise; e04 about 10 characters per hour; **ours 5-8× more than e04**
+  (run5a 80, run8 55 on real noise). That is a defect of ours to fix, not of the teacher candidate.
 
 ## Deployment: our weights on the fused C kernel
 

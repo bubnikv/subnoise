@@ -185,7 +185,7 @@ class Decoder:
         output read once by the stitcher's decoding (its word-gap rule) as a single final window."""
         from ..streaming import stream_features, stream_forward
         cfg = self.stitch if isinstance(self.stitch, StitchCfg) else StitchCfg()
-        with_key = cfg.gap_rule == "silence"
+        with_key = cfg.needs_key
         fixed_p = fixed_p or [None] * len(mags)
         feats = [stream_features(m, TileMaker(m, "running").running, self.fps, fixed_p=fp)
                  for m, fp in zip(mags, fixed_p)]
@@ -213,7 +213,7 @@ class Decoder:
         """One long over -> [(seconds, text appended)] as a live decoder would commit it: e04's stitcher step by
         step, or (stream) the one-pass output fed to the stitcher's decoding in step_s chunks."""
         cfg = self.stitch if isinstance(self.stitch, StitchCfg) else StitchCfg()
-        with_key = cfg.gap_rule == "silence"
+        with_key = cfg.needs_key
         out = []
         if self.stream:
             from ..streaming import stream_features, stream_forward
@@ -261,7 +261,7 @@ class Decoder:
                 b = min(mags[i].shape[0], a + 1 + (end - start * 96) // 48)
                 tiles.append(makers[i](a, b))
                 jobs.append((i, start, final))
-            with_key = self.stitch.gap_rule == "silence"
+            with_key = self.stitch.needs_key
             for (i, start, final), r in zip(jobs, self._run(tiles, with_key)):
                 if with_key:
                     states[i].feed(start, r[0], final, r[1])

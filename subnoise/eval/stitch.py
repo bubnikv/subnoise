@@ -47,6 +47,15 @@ class StitchCfg:
     # character (key-down) never trips it and a pause does at any speed.
     gap_rule: str = "blank"
     silence_s: float = 1.2
+    # Key gate (aux_heads models; 0 = off): a character is dropped unless the averaged key-down probability reaches
+    # key_gate somewhere in the key_gate_s before its CTC spike, so text the key-state output did not hear (noise)
+    # is not printed.
+    key_gate: float = 0.0
+    key_gate_s: float = 0.5
+
+    @property
+    def needs_key(self) -> bool:
+        return self.gap_rule == "silence" or self.key_gate > 0
 
 
 @dataclass
@@ -159,6 +168,8 @@ class PosteriorStitcher:
         self.weights = np.zeros(0, np.float32)
         self.ksums = np.zeros(0, np.float32)        # weighted key-down probability (silence rule)
         self.silence = cfg.gap_rule == "silence"
+        self.key_gate = cfg.key_gate
+        self.key_gate_frames = max(1, round(cfg.key_gate_s * FPS))
         self.silence_needed = max(1, round(cfg.silence_s * FPS))
         self.silence_frames = 0
         self.covered_end = self.frozen_end = self.committed_end = 0
@@ -208,6 +219,11 @@ class PosteriorStitcher:
         for s in spans:
             s.start_frame += start
             s.end_frame += start
+        if self.key_gate > 0:
+            kd = self._read_keydown(start, self.covered_end)
+            spans = [s for s in spans if s.char.isspace() or
+                     kd[max(0, s.end_frame - start - self.key_gate_frames):s.end_frame - start + 1].max(initial=0)
+                     >= self.key_gate]
         limit = math.inf if final else self.frozen_end
         count = 0
         for i, s in enumerate(spans):
@@ -270,14 +286,18 @@ class PosteriorStitcher:
         scores[cov] = self.sums[rows][cov] / w[cov, None]
         return scores
 
-    def _read_keyup(self, start, end):
-        """Per frame: the averaged key-down probability below 0.5 (uncovered frames: key-up)."""
+    def _read_keydown(self, start, end):
+        """Per frame: the averaged key-down probability (uncovered frames: 0)."""
         rows = slice(start - self.row_base, end - self.row_base)
         w = self.weights[rows]
         k = np.zeros(end - start, np.float32)
         cov = w > 0
         k[cov] = self.ksums[rows][cov] / w[cov]
-        return k < 0.5
+        return k
+
+    def _read_keyup(self, start, end):
+        """Per frame: the averaged key-down probability below 0.5 (uncovered frames: key-up)."""
+        return self._read_keydown(start, end) < 0.5
 
 
 class StreamState:

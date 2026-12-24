@@ -1,0 +1,54 @@
+# Status and next steps (2026-12-24 evening)
+
+Goal (user): improve decoding as much as possible while staying comparable to DeepCW v2 narrow (e04).
+
+## Where we stand
+
+| cw-morse1 test split (real air) | e04 | run8 (ours, d128) | CWformer |
+|---|---|---|---|
+| CER as cut | 7.9 % | 16.4 % | **4.3 %** |
+| CER padded 1 s | 8.9 % | **7.5 %** | 6.5 % |
+| CER padded 3 s (every 10th clip) | 8.8 % | **8.2 %** | 8.6 % |
+| CER < 10 dB, padded 3 s | 15.3 % | **15.3 %** | 18.7 % |
+| false characters / hour, real noise | 10 | 55 | **0** |
+
+- Ahead of e04 when noise surrounds the signal and on weak signals; behind on tightly cut clips (first/last
+  character; fix under test: run15_edge) and on false text (docs/FALSE_TEXT.md).
+- Foreign decoders: docs/EXTERNAL_DECODERS.md. CWformer is the teacher candidate (clean on noise; ~170× DeepCW's
+  CPU, so not a skimmer engine). morseformer and DeepFist are far behind on real air.
+
+## Running (local queues; logs in runs/, gitignored)
+
+- Queue 4 (`runs/run13.sh`, `runs/queue4.log`): streaming pieces run13_s4 (done), s3 (done), s2a (running), s2b,
+  s1 → `runs/day_report.md`; ends around midnight.
+- Queue 5 (`runs/run14.sh`, `runs/queue5.log`), starts after queue 4: run15_edge (`--edge-prob 0.3`) with its
+  off-air evaluation (test/validation, as cut and padded → `runs/offair/run15_*`), then coherent runs run14_c1
+  (logpolar), run14_c2 (coherent bank 16), refs, run14_c1b, diversity baselines → `runs/night_report2.md`.
+- `runs/falsetext/v2`: 3.2 h false-text set (simulator scenes, real empty slots) on e04, CWformer, DeepCW v1/std,
+  run5a/run8/run9b/run12.
+- OK1HRA downloads (labels lane, evaluation IQ hours at night 22:00-07:00, `/mnt/data/subnoise/download`).
+
+## Next steps (agreed order)
+
+1. **False text** (docs/FALSE_TEXT.md): read the 3.2 h set (target: e04's rate on call/report-shaped strings);
+   decode-time gates on spike posterior and SNR head; then training runs, one change each: more noise-only
+   windows (on top of run12), frame-level no-character loss on noise frames, labels without inaudible characters.
+   Minimum-risk fine-tuning only if needed.
+2. **Morning**: queue 4/5 reports; run15_edge off-air result (does it fix first/last characters?).
+3. **Station-change head** (docs/STATION_CHANGE.md): design awaiting the user's review (esp. the ±10 Hz copied /
+   ≥ 20 Hz ignored co-channel rule); then exchange scenes in both simulators, the head, spliced real evaluation.
+4. **Callsign prior / structure grammar in a CTC beam search** (docs/DECODING_POLICY.md): parked behind 1-3.
+5. OK1HRA alignment pipeline (CQ WW eval hours + logs + CW Skimmer + RBN) when the data is complete.
+
+## Open decisions with the user
+
+- Station-change design (above). Not yet approved: the CODEX "now" fixes (diversity oracle phase fix, exporter
+  whitelist, scramble seed, strict denominator); the diversity evaluations in queue 5 use the unfixed oracle
+  (ITU-poor oracle about 1.5 dB pessimistic).
+
+## Data and handling rules
+
+- Large data under `/mnt/data/subnoise` (index: its README.md; each directory has ABOUT.md). Mixed licences: local
+  training/evaluation only, never committed or redistributed.
+- Downloads are untrusted: no third-party scripts run; `.pt` only with `weights_only=True`; never unpickle `.pkl`.
+- OK1HRA server credentials are never stored in the repository, docs or logs.
