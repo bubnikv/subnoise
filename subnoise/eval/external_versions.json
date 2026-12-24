@@ -1,0 +1,105 @@
+{
+  "_doc": "Pinned versions of the foreign decoders and datasets we evaluate against. scripts/check_external_updates.py compares the pins with upstream. Local files live under /mnt/data/subnoise/models (not in git) unless noted.",
+  "deepcw-v1": {
+    "upstream": "github:e04/deepcw-engine",
+    "ref": "8e264d2 (before the v2 commit c18fce5)",
+    "commit": "8e264d243bbd4467bd19f3f28292219405b47e0e",
+    "watch": null,
+    "files": {
+      "model.onnx": "ef120799457bca042d4690944f0faf93268eb4654e7f50f28784ad63bdc1fe02"
+    },
+    "licence": "AGPL-3.0 at that commit (MIT from 79104fb on)",
+    "adapter": "deepcw:/mnt/data/subnoise/models/deepcw-v1/model.onnx:native",
+    "gate": "identical text to v1's examples/python/decode_morse.py on 5/5 synthetic WAVs (2026-12-24)"
+  },
+  "deepcw-v2-engine": {
+    "upstream": "github:e04/deepcw-engine",
+    "ref": "main (submodule ref/deepcw-engine)",
+    "commit": "a0ec8524a6594ce563fe20bfad0f62eaf938e523",
+    "watch": "main",
+    "files": {
+      "model.onnx": "cd5ee38106348ad86a8f2d40ef1ce7dccea0d7f7fbfd0f2dee0fd1a8a28773ae",
+      "model_narrow.onnx": "fc80c4baec72d756af1dbce9b70357a731b0b1a6b8306815bcfc61b6403c46e5"
+    },
+    "licence": "MIT",
+    "adapter": "deepcw:ref/deepcw-engine/model.onnx:native (also :tuned, and model_narrow.onnx)",
+    "gate": "identical text to examples/python/decode_morse.py on 40/40 real clips (tests/test_external.py)"
+  },
+  "deepcw-v2-webapp": {
+    "upstream": "github:e04/web-deep-cw-decoder",
+    "ref": "main (deepcw.cc)",
+    "commit": "90297025c32b7f9091ae1f6c8b7902e46ac119c1",
+    "watch": "main",
+    "files": {
+      "public/models/en (= deepcw-engine model.onnx)": "cd5ee38106348ad86a8f2d40ef1ce7dccea0d7f7fbfd0f2dee0fd1a8a28773ae"
+    },
+    "licence": "MIT",
+    "adapter": "deepcwapp:ref/deepcw-engine/model.onnx[:width][:pitch] (normal mode, streaming decode)",
+    "gate": "no runnable reference (browser TypeScript): line-by-line port of const.ts, stft.ts, spectrogramUtils.ts, textDecoder.ts, inferenceWorker.ts, useStreamingDecode.ts; same text as the engine path on 34/40 real clips (differences: word-gap rule, resampling, frequency shift). Pile-up mode (narrow model, usePileupDecode) not ported yet. Test split as cut: 8.6 % CER vs engine 8.5 %."
+  },
+  "cwformer": {
+    "upstream": "github:parsimo2010/CWformer",
+    "ref": "v0.5.0 (release) + master files",
+    "commit": "016f353ff09f7dc95eb3d2683c8ab46990ecf950",
+    "watch": "master",
+    "master_commit_when_fetched": "69847598b2dd9b40a7a308636c61131979e59842",
+    "files": {
+      "web/int8.onnx": "fc96173577699aa58a8a4e281f6bee64e079fb223b458b019f28488d6fa06322",
+      "web/initial.bin": "be1d1b2e30f73f48f10ef776c8eb9dda30604f19de23a69c47dba6500301c51c"
+    },
+    "licence": "MIT",
+    "adapter": "cwformer: (subnoise.eval.external.CWformerWeb: web/int8.onnx driven as web/receiver.mjs, 8 kHz, 120 ms blocks, greedy CTC)",
+    "gate": "held-out 'confirmation' set (298 IZ4KBW cases, benchmarks/continuous-field/confirmation.json): 46 edits with prosigns scored as Morse equivalents (<BT>= '=', <AR>= '+') vs 53 published for v0.5.0 (their count convention: 1503 chars); 2026-12-24",
+    "contamination": "developed on MorseDecode / cw-morse1 references: fair only on cw-morse1 test (held out) and its own held-out sets"
+  },
+  "deepfist": {
+    "upstream": "github:n9bc/DeepFist",
+    "ref": "release exp27_bt-champion",
+    "commit": "930bd3cea7d9bf19fd45413acc9064b54c722871",
+    "watch": "main",
+    "files": {
+      "deepfist.onnx": "6d2d4e3d66f9001d15e21a1b38b79150eae19ead86a310202900ee69d672b94d"
+    },
+    "licence": "GPL-3.0-or-later",
+    "adapter": "deepfist::live (scripts/tci_decode.py: 6 s window, 0.4 s tick, 1.3 s guard, keying squelch 550-800 Hz after tuning to 700 Hz, despike, conditioner, greedy) | deepfist::offline (tools/eval_real_session.py: 15 s windows, conditioner)",
+    "gate": "ARRL code practice 2026-03-03/04 (11 sessions, 5-40 WPM, their transcript cleaning, space-normalised CER): offline 4.6 % overall vs README ~7 % on its 198 clips (10-40 WPM), same per-speed pattern; approximate (different clip set); 2026-12-24"
+  },
+  "morseformer": {
+    "upstream": "hf:sderhy/morseformer",
+    "ref": "main",
+    "commit": "9eab86a3ad7482f8c5801eabf26ec46f9493b919",
+    "watch": "main",
+    "files": {
+      "rnnt_phase11b.pt": "d9dba3f279090dc674800054a956bc0ddd7fd4c1d67205d6d101877da3f51d18"
+    },
+    "licence": "Apache-2.0",
+    "adapter": "pending",
+    "gate": "pending"
+  },
+  "deeprtty": {
+    "upstream": "github:e04/DeepRTTY",
+    "ref": "main",
+    "commit": "9cc243b730f96ac1804386e21b8fc96b869c4df9",
+    "watch": "main",
+    "files": {
+      "model.onnx": "84b80f2cdea5b8bc21564ab2aa42839ee81d25b614a98309d9bef0ef1230bfa7"
+    },
+    "licence": "MIT",
+    "adapter": "pending (RTTY stage)",
+    "gate": "pending"
+  },
+  "cw-morse1 (dataset)": {
+    "upstream": "hf-dataset:parsimo2010/cw-morse1",
+    "ref": "main",
+    "commit": "74b21bb270716bbc78659eb51fa16f8641a1962c",
+    "watch": "main",
+    "licence": "mixed (owner-authorized for training/evaluating CW receivers, CC0, CC BY 4.0)"
+  },
+  "MorseDecode (dataset)": {
+    "upstream": "github:parsimo2010/MorseDecode",
+    "ref": "tag cw-survey-20261212",
+    "commit": "2d1fd07ead98ea4f4ec505166ab536eddcda8088",
+    "watch": "main",
+    "licence": "mixed"
+  }
+}

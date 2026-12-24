@@ -46,3 +46,18 @@ def _decode_upstream(f):
                         "../../model.onnx.json", "--wav", str(f)], cwd=REF / "examples/python", capture_output=True,
                        text=True, check=True)
     return r.stdout.strip()
+
+
+CWF = Path("/mnt/data/subnoise/models/cwformer-master/web")
+
+
+@pytest.mark.skipif(not (CWF / "int8.onnx").exists() or not (CWF / "initial.bin").exists(),
+                    reason="needs CWformer's web model (/mnt/data/subnoise/models)")
+def test_cwformer_web_receiver_decodes(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import decode_wav as dw
+    ad = make("cwformer:")
+    f = tmp_path / "c.wav"
+    wav(f, "CQ TEST OK1IAK", 22, 700, 10, 7)
+    x, fs = dw.read_wav(str(f))
+    assert "OK1IAK" in ad.decode(x, fs).replace(" ", "")
