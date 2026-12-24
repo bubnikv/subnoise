@@ -248,6 +248,12 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         t.style.pause_min_s = 1.0;
         t.style.pause_max_s = 6.0;
     }
+    if (cfg.p_short > 0 && rng.uniform() < cfg.p_short) {   // one short transmission, anywhere, noise around it
+        t.text = short_message(rng);
+        t.random_trim = false;
+        const double room = cfg.duration_s - estimate_duration(t.text, t.style) - 0.5;
+        t.lead_s = rng.uniform(0.05, std::max(0.1, room));
+    }
     if (has(kCut)) {   // characters cut at either edge are not labelled
         t.fit = false;
         t.lead_s = rng.uniform(-3.0, 1.0);

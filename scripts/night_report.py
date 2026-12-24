@@ -30,14 +30,22 @@ from subnoise.eval.score import crossing  # noqa: E402
 CHANGES = {
     "long pauses (A)": ["run6a", "run6b"],
     "dropout off (A)": ["run7", "run7b"],
-    "width 128 (B)": ["run8"],
+    "width 128 (B)": ["run8", "run8b"],
     "B1 running norm (B)": ["run9", "run9b"],
+    "short messages (A)": ["run12"],
+    "streaming, all pieces (B)": ["run13_s4"],
+    "band attention 3 s / 0.5 s (B)": ["run13_s3"],
+    "relative position bias (B)": ["run13_s2a"],
+    "relative bias + edge taper (B)": ["run13_s2b"],
+    "BatchNorm front end (B)": ["run13_s1"],
 }
 REF = "run5a"
 OTHERS = ["e04_st", "run2b_st"]
+STREAMED = ["run13_s4_stream"]   # decoded as one stream (no windows): shown in the table, no verdict
 PAUSES = ["e04_pz", "run2b_pz", "run5a_pz"]
 SWEEP_MODELS = ["run5a", "run6a", "run7"]
-SHORT = ["e04_sh", "run5a_sh", "run7_sh", "run8_sh", "run5a_sh_sil", "run8_sh_sil"]
+SHORT = ["e04_sh", "run5a_sh", "run7_sh", "run8_sh", "run5a_sh_sil", "run8_sh_sil", "run12_sh", "run8b_sh",
+         "run13_s4_sh", "run13_s4_sh_stream", "run13_s3_sh", "run13_s2a_sh", "run13_s2b_sh", "run13_s1_sh"]
 THRESHOLDS = ["0.8", "1.2", "1.6", "2.0"]
 HIGH_SNR = 10.0
 
@@ -139,7 +147,8 @@ def report(d: Path) -> str:
 
     # ---- 2. runs vs ref
     L.append(f"## 2. Against {REF} (dB, negative = better; groups where both cross)\n")
-    names = [n for n in OTHERS if get(n)] + [r for runs in CHANGES.values() for r in runs if get(r)]
+    names = [n for n in OTHERS if get(n)] + [r for runs in CHANGES.values() for r in runs if get(r)] + \
+        [n for n in STREAMED if get(n)]
     groups = list(dict.fromkeys(k[0] for k in ref))
     L.append("| run | " + " | ".join(groups) + " | all |")
     L.append("|---|" + "---|" * (len(groups) + 1))

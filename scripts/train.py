@@ -85,6 +85,17 @@ def main():
     ap.add_argument("--aux-snr-hi", type=float, default=-4.0)
     ap.add_argument("--input-norm", choices=("window", "running"), default="window",
                     help="input normalisation: per window (DeepCW) or running 3 s + a gain channel (track B, B1)")
+    ap.add_argument("--frontend-norm", choices=("group", "batch"), default="group",
+                    help="front-end norm: GroupNorm over the window (DeepCW) or BatchNorm (per frame; streaming)")
+    ap.add_argument("--pos-enc", choices=("abs", "none", "rel"), default="abs",
+                    help="absolute sinusoidal (DeepCW), none, or a learned relative bias per head")
+    ap.add_argument("--edge-taper-s", type=float, default=0.0,
+                    help="> 0: learned start/end vectors at the stream's real edges, tapered to 0 over this time")
+    ap.add_argument("--attn-band", type=float, nargs=2, default=None, metavar=("LEFT_S", "RIGHT_S"),
+                    help="banded attention: each frame sees LEFT_S back and RIGHT_S ahead (per layer)")
+    ap.add_argument("--short-prob", type=float, default=0.0,
+                    help="share of training scenes whose target sends one short message (1-3 exchange pieces) "
+                         "placed anywhere in the clip, with noise around it")
     ap.add_argument("--pauses-prob", type=float, default=0.0,
                     help="share of training scenes whose target pauses 1-6 s at 10-40 %% of its word gaps (one space)")
     ap.add_argument("--agc-prob", type=float, default=0.0,
@@ -106,6 +117,11 @@ def main():
     for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads)):
         if v is not None:
             setattr(cfg, k, v)
+    ofps = feature.sample_rate / feature.hop_length / cfg.output_time_stride   # output frames per second
+    cfg.frontend_norm, cfg.pos_enc = args.frontend_norm, args.pos_enc
+    cfg.edge_taper = round(args.edge_taper_s * ofps)
+    if args.attn_band:
+        cfg.attn_left, cfg.attn_right = (max(1, round(v * ofps)) for v in args.attn_band)
     if args.init_from_onnx:
         from subnoise.onnx_io import load_reference_onnx
         model = load_reference_onnx(args.init_from_onnx)
@@ -157,11 +173,13 @@ def main():
         ds = loader = sim_cpp.CppStream(seed=args.seed + step, batch=args.batch, threads=args.workers,
                                         depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
                                         difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob,
-                                        p_pauses=args.pauses_prob, feat_norm=args.input_norm)
+                                        p_pauses=args.pauses_prob, feat_norm=args.input_norm,
+                                        p_short=args.short_prob)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,
-                         p_agc=args.agc_prob, p_pauses=args.pauses_prob, feature=feature)
+                         p_agc=args.agc_prob, p_pauses=args.pauses_prob, feature=feature,
+                         p_short=args.short_prob)
         loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,

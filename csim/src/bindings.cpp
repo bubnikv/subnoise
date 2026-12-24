@@ -261,6 +261,10 @@ NB_MODULE(_csim, m) {
         return to_numpy(std::move(sc), {n, size_t(2)});
     }, "x -> [n, 2] (sin, cos) by the simulator's fast polynomial, for tests");
 
+    m.def("short_message", [](uint64_t seed) {
+        Rng rng(seed);
+        return short_message(rng);
+    }, nb::arg("seed"));
     m.def("random_message", [](uint64_t seed) {
         Rng rng(seed);
         return random_message(rng);
@@ -298,7 +302,7 @@ NB_MODULE(_csim, m) {
     nb::class_<BatchStream>(m, "BatchStream")
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
-                            double p_agc, double p_pauses, int feat_norm) {
+                            double p_agc, double p_pauses, int feat_norm, double p_short) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -309,11 +313,12 @@ NB_MODULE(_csim, m) {
             cfg.p_agc = p_agc;
             cfg.p_pauses = p_pauses;
             cfg.feat_norm = feat_norm;
+            cfg.p_short = p_short;
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
            nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0,
-           nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0)
+           nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0, nb::arg("p_short") = 0.0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

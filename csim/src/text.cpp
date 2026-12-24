@@ -128,23 +128,38 @@ std::string skimmer_text(Rng &rng, int n_words) {
     return s;
 }
 
-std::string contest_text(Rng &rng) {
-    const std::string me = callsign(rng), dx = callsign(rng);
-    std::string nr = num(1 + rng.integers(2999), 3);
+struct ContestCtx {
+    std::string me, dx, nr, r;
+    bool lid;
+};
+
+ContestCtx contest_ctx(Rng &rng) {   // the draws of contest_text, in its order
+    ContestCtx c;
+    c.me = callsign(rng);
+    c.dx = callsign(rng);
+    c.nr = num(1 + rng.integers(2999), 3);
     if (rng.uniform() < 0.3) {   // cut numbers: 0 -> T, 9 -> N, or 1 -> A
         const bool tn = rng.uniform() < 0.7;
-        for (char &c : nr) {
-            if (tn && c == '0') c = 'T';
-            else if (tn && c == '9') c = 'N';
-            else if (!tn && c == '1') c = 'A';
+        for (char &ch : c.nr) {
+            if (tn && ch == '0') ch = 'T';
+            else if (tn && ch == '9') ch = 'N';
+            else if (!tn && ch == '1') ch = 'A';
         }
     }
-    const std::string r = rng.uniform() < 0.8 ? std::string("5NN") : rst(rng);
-    const bool lid = rng.uniform() < 0.1;
-    const std::vector<std::string> msgs = {
-        "CQ TEST " + me + " " + me, me + " TEST", "CQ " + me, dx, dx + " " + dx, dx + " " + r + " " + nr,
-        "TU " + r + " " + nr, "R " + r + " " + nr, "TU " + me, "TU", lid ? dx.substr(0, 3) + "?" : dx + "?", "AGN",
-        "NR?", "?", "QRL?", "QSY", "DE " + dx, lid ? r + " " + nr + " " + nr : r + " " + nr};
+    c.r = rng.uniform() < 0.8 ? std::string("5NN") : rst(rng);
+    c.lid = rng.uniform() < 0.1;
+    return c;
+}
+
+std::vector<std::string> contest_msgs(const ContestCtx &c) {
+    const std::string &me = c.me, &dx = c.dx, &nr = c.nr, &r = c.r;
+    return {"CQ TEST " + me + " " + me, me + " TEST", "CQ " + me, dx, dx + " " + dx, dx + " " + r + " " + nr,
+            "TU " + r + " " + nr, "R " + r + " " + nr, "TU " + me, "TU", c.lid ? dx.substr(0, 3) + "?" : dx + "?", "AGN",
+            "NR?", "?", "QRL?", "QSY", "DE " + dx, c.lid ? r + " " + nr + " " + nr : r + " " + nr};
+}
+
+std::string contest_text(Rng &rng) {
+    const auto msgs = contest_msgs(contest_ctx(rng));
     std::string s;
     for (int i = 0; i < 10; i++) {
         if (i) s += ' ';
@@ -166,6 +181,20 @@ std::string callsign(Rng &rng) {
     if (r < 0.06) c += pick(port, rng);
     else if (r < 0.09) c = pick(prefixes(), rng) + "/" + c;
     return c;
+}
+
+std::string short_message(Rng &rng) {
+    static const std::vector<std::string> acks = {"TU", "R", "R R", "73", "TU 73", "EE", "QRZ?", "AGN", "5NN", "599",
+                                                  "CFM", "TNX", "K", "BK", "GL", "?"};
+    const auto msgs = contest_msgs(contest_ctx(rng));
+    const double u = rng.uniform();
+    const int n = u < 0.7 ? 1 : (u < 0.92 ? 2 : 3);
+    std::string s;
+    for (int i = 0; i < n; i++) {
+        if (i) s += ' ';
+        s += rng.uniform() < 0.3 ? pick(acks, rng) : pick(msgs, rng);
+    }
+    return s;
 }
 
 std::string random_message(Rng &rng) {

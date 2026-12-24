@@ -12,9 +12,9 @@ import numpy as np
 
 from . import noise as nz
 from .channel import PRESETS, ChannelModel, apply_channel, random_channel
-from .morse import KeyerStyle, fit_text, key_text, random_style
+from .morse import KeyerStyle, estimate_duration, fit_text, key_text, random_style
 from .receiver import ReceiverConfig, random_receiver, receive
-from .text import random_message
+from .text import random_message, short_message
 
 
 @dataclass
@@ -238,7 +238,7 @@ def _impairment_count(rng: np.random.Generator, d: float) -> int:
 def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, duration_s: float = 12.0,
                         n_ant: int = 1, center_hz: float = 800.0, snr_range=SNR500_RANGE,
                         p_empty: float = P_EMPTY, force: set[str] | None = None, p_agc: float = P_AGC,
-                        p_pauses: float = 0.0) -> SceneConfig:
+                        p_pauses: float = 0.0, p_short: float = 0.0) -> SceneConfig:
     """force: impairments to apply regardless of the draw (tests and diagnostics); p_agc: the share of
     scenes whose receiver has an AGC."""
     d = float(np.clip(difficulty, 0.0, 1.0))
@@ -262,6 +262,10 @@ def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, durat
     )
     if p_pauses > 0 and rng.random() < p_pauses:  # the target pauses 1-6 s at some word gaps (one space each)
         target.style.pause_prob = float(rng.uniform(0.1, 0.4))
+    if p_short > 0 and rng.random() < p_short:  # one short transmission, anywhere, noise around it
+        target.text = short_message(rng)
+        room = duration_s - estimate_duration(target.text, target.style) - 0.5
+        target.lead_s = float(rng.uniform(0.05, max(0.1, room)))
     if "cut" in kinds:  # characters cut at either edge are not labelled
         target.fit = False
         target.lead_s = float(rng.uniform(-3.0, 1.0))

@@ -26,6 +26,7 @@ struct SamplerCfg {
     double p_empty = 0.04;
     double p_agc = 0.0;                     // scenes whose receiver has an AGC (scene.py P_AGC)
     double p_pauses = 0.0;                  // scenes whose target pauses 1-6 s at some word gaps (scene.py)
+    double p_short = 0.0;                   // scenes whose target sends one short message, noise around it
     int feat_norm = 0;                      // FeatureCfg::norm
     uint32_t allowed = kRenderedImpairments;
 };

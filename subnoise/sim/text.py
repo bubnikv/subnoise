@@ -99,8 +99,8 @@ def skimmer_text(rng: np.random.Generator, n_words: int = 30) -> str:
     return " ".join("".join(rng.choice(_SK_CHARS, int(L), p=_SK_P)) for L in lens if L > 0)
 
 
-def contest_text(rng: np.random.Generator) -> str:
-    """MorseRunner-style run/pile-up exchanges (CQ WW / WPX style, LIDs included)."""
+def _contest_msgs(rng: np.random.Generator) -> list[str]:
+    """The exchange pieces of one run/pile-up context (contest_text's draws, in its order)."""
     me, dx = callsign(rng), callsign(rng)
     nr = int(rng.integers(1, 3000))
     nr_s = f"{nr:03d}"
@@ -108,13 +108,29 @@ def contest_text(rng: np.random.Generator) -> str:
         nr_s = nr_s.replace("0", "T").replace("9", "N") if rng.random() < 0.7 else nr_s.replace("1", "A")
     rst = "5NN" if rng.random() < 0.8 else _rst(rng)
     lid = rng.random() < 0.1
-    msgs = [
+    return [
         f"CQ TEST {me} {me}", f"{me} TEST", f"CQ {me}", f"{dx}", f"{dx} {dx}",
         f"{dx} {rst} {nr_s}", f"TU {rst} {nr_s}", f"R {rst} {nr_s}", f"TU {me}", f"TU",
         f"{dx[:3]}?" if lid else f"{dx}?", "AGN", "NR?", "?", "QRL?", f"QSY", f"DE {dx}",
         f"{rst} {nr_s} {nr_s}" if lid else f"{rst} {nr_s}",
     ]
+
+
+def contest_text(rng: np.random.Generator) -> str:
+    """MorseRunner-style run/pile-up exchanges (CQ WW / WPX style, LIDs included)."""
+    msgs = _contest_msgs(rng)
     return " ".join(str(rng.choice(msgs)) for _ in range(10))
+
+
+SHORT_ACKS = ["TU", "R", "R R", "73", "TU 73", "EE", "QRZ?", "AGN", "5NN", "599", "CFM", "TNX", "K", "BK", "GL", "?"]
+
+
+def short_message(rng: np.random.Generator) -> str:
+    """One short transmission: 1-3 contest exchange pieces or acknowledgements (csim's short_message)."""
+    msgs = _contest_msgs(rng)
+    u = rng.random()
+    n = 1 if u < 0.7 else (2 if u < 0.92 else 3)
+    return " ".join(str(rng.choice(SHORT_ACKS)) if rng.random() < 0.3 else str(rng.choice(msgs)) for _ in range(n))
 
 
 def random_message(rng: np.random.Generator) -> str:

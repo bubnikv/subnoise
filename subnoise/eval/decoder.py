@@ -25,7 +25,7 @@ import torch
 from ..config import FeatureConfig
 from ..decode import greedy_decode
 from ..features import normalize, running_normalize
-from .stitch import StitchCfg, StreamState
+from .stitch import PosteriorStitcher, StitchCfg, StreamState
 
 WIDE = FeatureConfig(min_freq_hz=737.5, max_freq_hz=862.5)   # 11 bins, centre bin 5 = 800 Hz
 assert WIDE.n_bins == 11
@@ -75,14 +75,18 @@ class TileMaker:
         p = int(np.clip(np.argmax(w.sum(0)), 1, 9))
         if self.norm == "window":
             return normalize(w[:, p - 1:p + 2])                # [W, 3]
-        if p not in self.cache:                                # the whole over's slice p, as a stream
+        return self.running(p)[:, a:b]                         # [2, W, 3]
+
+    def running(self, p: int) -> np.ndarray:
+        """The whole over's slice p normalised as a stream (cached) -> [2, T, 3]."""
+        if p not in self.cache:
             sl = np.ascontiguousarray(self.mag[:, p - 1:p + 2], np.float32)
             try:
                 from .. import _csim
                 self.cache[p] = _csim.normalize_running(sl)
             except ImportError:
                 self.cache[p] = running_normalize(sl, FeatureConfig(normalization="running"))
-        return self.cache[p][:, a:b]                           # [2, W, 3]
+        return self.cache[p]
 
 
 def tiles_for_over(mag11: np.ndarray, st: Stitch, fps: float, norm: str = "window"):
@@ -105,13 +109,17 @@ class Decoder:
     """Runs a narrow model on batches of tiles. model: [B, 1, T, 3] -> log-probs [B, T', 42]."""
 
     def __init__(self, model: torch.nn.Module, device: str | None = None, batch: int = 256,
-                 stitch: StitchCfg | Stitch | None = None, feature: FeatureConfig | None = None):
+                 stitch: StitchCfg | Stitch | None = None, feature: FeatureConfig | None = None,
+                 stream: bool = False):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = model.to(self.device).eval()
         self.batch = batch
         self.stitch = stitch if stitch is not None else StitchCfg()
         self.fps = (feature or FeatureConfig()).sample_rate / (feature or FeatureConfig()).hop_length
         self.norm = getattr(getattr(model, "cfg", None), "input_norm", "window")
+        self.stream = stream
+        if stream and not getattr(model, "stream_ready", False):
+            raise ValueError("streaming decode needs a stream-ready model (NarrowConformer.stream_ready)")
 
     @torch.no_grad()
     def _run(self, tiles: list[np.ndarray], with_key: bool = False):
@@ -138,6 +146,8 @@ class Decoder:
 
     def decode_many(self, mags: list[np.ndarray]) -> list[str]:
         """[T, 11] magnitude spectrograms of whole overs -> decoded texts."""
+        if self.stream:
+            return self._decode_onepass(mags)
         if isinstance(self.stitch, StitchCfg):
             return self._decode_stream(mags)
         all_tiles, spans, plans = [], [], []
@@ -148,6 +158,33 @@ class Decoder:
             plans.append(plan)
         lps = self._run(all_tiles)
         return [greedy_decode(splice(lps[a:b], plan)) for (a, b), plan in zip(spans, plans)]
+
+    @torch.no_grad()
+    def _decode_onepass(self, mags: list[np.ndarray]) -> list[str]:
+        """No windows: each over as one stream through a stream-ready model (subnoise.streaming), the CTC
+        output read once by the stitcher's decoding (its word-gap rule) as a single final window."""
+        from ..streaming import stream_features, stream_forward
+        cfg = self.stitch if isinstance(self.stitch, StitchCfg) else StitchCfg()
+        with_key = cfg.gap_rule == "silence"
+        feats = [stream_features(m, TileMaker(m, "running").running, self.fps) for m in mags]
+        out: list[str] = [""] * len(mags)
+        by_len: dict[int, list[int]] = {}
+        for i, f in enumerate(feats):
+            by_len.setdefault(f.shape[1], []).append(i)
+        n_per = max(1, self.batch // 8)
+        for idx in by_len.values():
+            for j in range(0, len(idx), n_per):
+                sel = idx[j:j + n_per]
+                x = torch.from_numpy(np.stack([feats[i] for i in sel])).to(self.device)
+                r = stream_forward(self.model, x, return_aux=with_key)
+                lp, kp = (r[0], torch.sigmoid(r[1].float())) if with_key else (r, None)
+                lp = lp.float().cpu().numpy()
+                for n, i in enumerate(sel):
+                    st = PosteriorStitcher(cfg)
+                    st.add_window(0, lp[n], True, kp[n].cpu().numpy() if kp is not None else None)
+                    st.take(True)
+                    out[i] = st.transcript
+        return out
 
     def _decode_stream(self, mags: list[np.ndarray]) -> list[str]:
         """All overs stepped together through e04's streaming loop, each step's windows run as batches."""

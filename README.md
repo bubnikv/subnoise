@@ -20,7 +20,9 @@ denoising and more — with antenna-diversity support, trained on a realistic HF
   `engine/kernel/build.sh` builds the kernel alone (`libdcwn.so`); `subnoise/export_blob.py` exports our
   checkpoints to it (with the key-state head), `subnoise/kernel.py` runs it from Python.
 - Options beyond DeepCW: `train.py --input-norm running` (causal 3 s input level + a gain channel, track B),
-  `--pauses-prob` (long pauses in the training text), `--d-model/--ff-dim/--heads/--dropout`;
+  `--pauses-prob` (long pauses in the training text), `--short-prob` (single short messages with noise
+  around them), `--d-model/--ff-dim/--heads/--dropout`; streaming options `--frontend-norm batch --pos-enc rel
+  --edge-taper-s --attn-band` with `eval_bench.py --stream` (one pass, no windows; `subnoise/streaming.py`);
   `eval_bench.py --gap-rule silence` (word gaps from the key-state output) and its "short" group (single short
   transmissions in noise, with a strict score that counts false text); `scripts/night_report.py`
   (the morning summary of a night queue).

@@ -10,5 +10,7 @@ namespace csim {
 
 std::string callsign(Rng &rng);
 std::string random_message(Rng &rng);
+// one short transmission: 1-3 contest exchange pieces or acknowledgements ("TU", "R R", "DL1ABC 5NN 123", ...)
+std::string short_message(Rng &rng);
 
 } // namespace csim

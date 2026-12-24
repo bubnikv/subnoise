@@ -80,6 +80,10 @@ class ConformerBlock(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
+        self.n_heads = cfg.n_heads
+        self.rel_max = cfg.rel_max
+        if cfg.pos_enc == "rel":
+            self.rel_bias = nn.Parameter(torch.zeros(cfg.n_heads, 2 * cfg.rel_max + 1))
         self.ffn1 = FeedForward(d, cfg.ff_dim, cfg.dropout)
         self.attn_norm = nn.LayerNorm(d)
         self.self_attn = nn.MultiheadAttention(d, cfg.n_heads, dropout=cfg.dropout)
@@ -88,11 +92,38 @@ class ConformerBlock(nn.Module):
         self.ffn2 = FeedForward(d, cfg.ff_dim, cfg.dropout)
         self.final_norm = nn.LayerNorm(d)
 
-    def forward(self, x, pad_mask=None):
+    def attention(self, y, bias, pad_mask):
+        """nn.MultiheadAttention's projections with an additive [h, T, T] bias (band mask, relative bias)."""
+        mha = self.self_attn
+        b, t, d = y.shape
+        h = self.n_heads
+        q, k, v = F.linear(y, mha.in_proj_weight, mha.in_proj_bias).view(b, t, 3, h, d // h).permute(2, 0, 3, 1, 4)
+        mask = bias[None].to(q.dtype)
+        if pad_mask is not None:
+            mask = mask.masked_fill(pad_mask[:, None, None, :], float("-inf"))
+        tp = (t + 7) // 8 * 8 if q.is_cuda else t   # CUDA's efficient kernel wants 8-aligned mask rows
+        if tp != t:                                 # pad the sequence: padded keys -inf, padded queries dropped
+            q, k, v = (F.pad(z, (0, 0, 0, tp - t)) for z in (q, k, v))
+            mask = F.pad(F.pad(mask, (0, tp - t), value=float("-inf")), (0, 0, 0, tp - t), value=0.0)
+        o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=mha.dropout if self.training else 0.0)
+        return mha.out_proj(o[:, :, :t].transpose(1, 2).reshape(b, t, d))
+
+    def forward(self, x, pad_mask=None, band=None):
+        """band: None (the reference's full attention) or an additive [T, T] mask (0 / -inf) for this block."""
         x = x + 0.5 * self.ffn1(x)
-        y = self.attn_norm(x).transpose(0, 1)  # MHA is seq-first in the reference
-        y, _ = self.self_attn(y, y, y, key_padding_mask=pad_mask, need_weights=False)
-        x = x + self.attn_dropout(y.transpose(0, 1))
+        if band is None and not hasattr(self, "rel_bias"):
+            y = self.attn_norm(x).transpose(0, 1)  # MHA is seq-first in the reference
+            y, _ = self.self_attn(y, y, y, key_padding_mask=pad_mask, need_weights=False)
+            y = y.transpose(0, 1)
+        else:
+            t = x.shape[1]
+            bias = torch.zeros(self.n_heads, t, t, device=x.device) + (band if band is not None else 0.0)
+            if hasattr(self, "rel_bias"):
+                pos = torch.arange(t, device=x.device)
+                off = (pos[None, :] - pos[:, None]).clamp(-self.rel_max, self.rel_max) + self.rel_max
+                bias = bias + self.rel_bias[:, off]
+            y = self.attention(self.attn_norm(x), bias, pad_mask)
+        x = x + self.attn_dropout(y)
         x = x + self.conv_module(x, pad_mask)
         x = x + 0.5 * self.ffn2(x)
         return self.final_norm(x)
@@ -104,9 +135,11 @@ class Frontend(nn.Module):
         c1, c2 = cfg.frontend_channels
         g1, g2 = cfg.frontend_groups
         self.conv1 = nn.Conv2d(cfg.in_channels, c1, 3, stride=(2, 2), padding=1, bias=False)
-        self.norm1 = nn.GroupNorm(g1, c1)
         self.conv2 = nn.Conv2d(c1, c2, 3, stride=(1, 2), padding=1, bias=False)
-        self.norm2 = nn.GroupNorm(g2, c2)
+        if cfg.frontend_norm == "batch":   # per-frame at inference (running statistics): no window statistic
+            self.norm1, self.norm2 = nn.BatchNorm2d(c1), nn.BatchNorm2d(c2)
+        else:
+            self.norm1, self.norm2 = nn.GroupNorm(g1, c1), nn.GroupNorm(g2, c2)
         f = cfg.n_freq_bins
         f = (f - 1) // 2 + 1
         f = (f - 1) // 2 + 1
@@ -152,23 +185,60 @@ class NarrowConformer(nn.Module):
         if cfg.aux_heads:
             self.aux_key = nn.Linear(cfg.d_model, 1)
             self.aux_snr = nn.Linear(cfg.d_model, 1)
+        if cfg.edge_taper > 0:
+            self.edge = nn.Parameter(torch.zeros(2, cfg.d_model))   # [start, end]
+
+    @property
+    def stream_ready(self) -> bool:
+        """Each output frame independent of the window around it (beyond the receptive field)."""
+        c = self.cfg
+        return c.input_norm == "running" and c.frontend_norm == "batch" and c.pos_enc != "abs" and c.attn_left > 0
+
+    def receptive_field(self) -> tuple[int, int]:
+        """(past, future) output frames a frame depends on (front end +-2, each block band + conv k // 2)."""
+        c = self.cfg
+        k = c.conv_kernel // 2
+        return 2 + c.n_layers * (c.attn_left + k), 2 + c.n_layers * (c.attn_right + k)
+
+    def _band(self, t: int, device):
+        c = self.cfg
+        if c.attn_left <= 0:
+            return None
+        pos = torch.arange(t, device=device)
+        off = pos[None, :] - pos[:, None]
+        allowed = (off >= -c.attn_left) & (off <= c.attn_right)
+        return torch.zeros(t, t, device=device).masked_fill(~allowed, float("-inf"))
 
     @staticmethod
     def output_lengths(in_frames: torch.Tensor) -> torch.Tensor:
         return torch.div(in_frames - 1, 2, rounding_mode="floor") + 1
 
-    def forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None, return_aux: bool = False):
+    def forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None, return_aux: bool = False,
+                edges: tuple[bool, bool] = (True, True)):
         """spec [B, C, T, F] -> log_probs [B, T', classes]. `lengths` = valid input frames.
-        return_aux (aux_heads only): (log_probs, key-down logit [B, T'], SNR500 / 10 [B, T'])."""
+        return_aux (aux_heads only): (log_probs, key-down logit [B, T'], SNR500 / 10 [B, T']).
+        edges (edge_taper only): whether the input's (start, end) are the stream's real edges; a crop of a
+        stream passes False for a cut side."""
         x = self.input_norm(self.input_projection(self.frontend(spec)))
-        x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype)[None]
+        if self.cfg.pos_enc == "abs":
+            x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype)[None]
+        t = x.shape[1]
+        pos = torch.arange(t, device=x.device)
+        out_len = self.output_lengths(lengths) if lengths is not None else None
+        if self.cfg.edge_taper > 0:
+            e = float(self.cfg.edge_taper)
+            last = (out_len[:, None] - 1) if out_len is not None else torch.full((1, 1), t - 1, device=x.device)
+            start = (1 - pos / e).clamp(min=0)[None].expand(last.shape[0], t) * float(edges[0])
+            end = (1 - (last - pos[None]) / e).clamp(min=0, max=1) * float(edges[1])
+            end = end.masked_fill(pos[None] > last, 0.0)
+            x = x + start[..., None] * self.edge[0] + end[..., None] * self.edge[1]
         x = self.input_dropout(x)
         pad_mask = None
-        if lengths is not None:
-            out_len = self.output_lengths(lengths)
-            pad_mask = torch.arange(x.shape[1], device=x.device)[None] >= out_len[:, None]
+        if out_len is not None:
+            pad_mask = pos[None] >= out_len[:, None]
+        band = self._band(t, x.device)
         for block in self.encoder:
-            x = block(x, pad_mask)
+            x = block(x, pad_mask, band)
         h = self.output_norm(x)
         lp = F.log_softmax(self.classifier(h), dim=-1)
         if return_aux:

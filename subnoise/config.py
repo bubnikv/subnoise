@@ -68,6 +68,16 @@ class ModelConfig:
     aux_heads: bool = False
     # the input features' normalisation (FeatureConfig.normalization); "running" doubles the input channels
     input_norm: str = "window"
+    # Streaming options (track B; the defaults are DeepCW's graph). A model computes each output frame
+    # independently of the window it sits in (so a streaming decoder can compute it once and reuse it) when
+    # input_norm "running", frontend_norm "batch", pos_enc not "abs" and attn_left > 0.
+    frontend_norm: str = "group"   # "group": GroupNorm over the window (DeepCW); "batch": BatchNorm (per frame)
+    pos_enc: str = "abs"           # "abs": sinusoidal, absolute in the window; "none"; "rel": learned per-head
+    rel_max: int = 128             #   bias by offset s - t, clipped to +-rel_max output frames
+    edge_taper: int = 0            # > 0: learned start / end vectors at the stream's real edges, tapered to 0
+                                   #   linearly over this many output frames (0 in the interior)
+    attn_left: int = 0             # > 0: banded attention, a frame sees attn_left frames back and attn_right
+    attn_right: int = 0            #   ahead (output frames); 0: the whole window
 
 
 @dataclass

@@ -81,6 +81,8 @@ def main():
                     help="word gaps: e04's blank count (2.01 s) or key-up silence (models with the key-state head)")
     ap.add_argument("--silence-s", type=float, default=1.2, help="--gap-rule silence: key-up needed for a space")
     ap.add_argument("--seed-base", type=int, default=0, help="offset of the overs' seeds (other test overs)")
+    ap.add_argument("--stream", action="store_true",
+                    help="no windows: each over as one stream (stream-ready models; subnoise/streaming.py)")
     a = ap.parse_args()
     global SEED_BASE
     SEED_BASE = a.seed_base
@@ -89,7 +91,7 @@ def main():
     jobs = [(i, s) for i in sel for s in range(max(1, round(a.overs * CONDS[i].overs_scale)))]
     pool = mp.get_context("fork").Pool(a.workers)      # before torch touches CUDA
     dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else
-                  StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s))
+                  StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s), stream=a.stream)
     tot = collections.defaultdict(lambda: [0, 0, 0])   # (ci, snr) -> [payload chars, errors, full errors]
     t0 = time.time()
     pending = collections.defaultdict(list)
