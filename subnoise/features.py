@@ -36,6 +36,30 @@ def stft_complex(audio: np.ndarray, cfg: FeatureConfig) -> np.ndarray:
     return (framed @ basis).astype(np.complex64)
 
 
+def noise_level(spec: np.ndarray, quantile: float = 0.9) -> float:
+    """noise_qXX_log1p's noise estimate over the whole window."""
+    flat = np.sort(spec.reshape(-1))
+    rayleigh = math.sqrt(-2.0 * math.log(1.0 - quantile))
+    return max(float(flat[math.floor(quantile * (flat.size - 1))]) / rayleigh,
+               float(flat[-1]) * NOISE_LEVEL_MIN_RELATIVE_TO_PEAK, NOISE_LEVEL_MIN)
+
+
+def complex_features(z: np.ndarray, repr_: str, quantile: float = 0.9) -> np.ndarray:
+    """Complex bins [frames, bins] -> [3, frames, bins]: L = log1p(|z| / noise) (as normalize), then the phase:
+    "logpolar" L cos(phi), L sin(phi); "linear" Re z / noise, Im z / noise. The reference of csim's repr."""
+    mag = np.abs(z).astype(np.float32)
+    noise = np.float32(noise_level(mag, quantile))
+    L = np.log1p(mag / noise).astype(np.float32)
+    if repr_ == "logpolar":
+        s = np.where(mag > 0, L / np.maximum(mag, np.float32(1e-30)), 0).astype(np.float32)
+        a, b = z.real.astype(np.float32) * s, z.imag.astype(np.float32) * s
+    elif repr_ == "linear":
+        a, b = z.real.astype(np.float32) / noise, z.imag.astype(np.float32) / noise
+    else:
+        raise ValueError(repr_)
+    return np.stack([L, a, b]).astype(np.float32)
+
+
 def normalize(spec: np.ndarray, quantile: float = 0.9) -> np.ndarray:
     """noise_qXX_log1p normalisation, computed over the whole window (all channels jointly)."""
     flat = np.sort(spec.reshape(-1))
@@ -83,6 +107,11 @@ def audio_to_features(audio: np.ndarray, cfg: FeatureConfig, per_channel_norm: b
     [2 x channels, ...], each antenna's normalised bins then its gain channel)."""
     if audio.ndim == 1:
         audio = audio[None]
+    if cfg.input_repr != "mag":
+        if cfg.normalization != "window":
+            raise ValueError("coherent input needs the window normalisation")
+        return np.concatenate([complex_features(z, cfg.input_repr, cfg.noise_level_quantile)
+                               for z in stft_complex(audio, cfg)])
     spec = stft_magnitude(audio, cfg)
     if cfg.normalization == "running":
         return np.concatenate([running_normalize(s, cfg) for s in spec])

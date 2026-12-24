@@ -28,6 +28,7 @@ struct SamplerCfg {
     double p_pauses = 0.0;                  // scenes whose target pauses 1-6 s at some word gaps (scene.py)
     double p_short = 0.0;                   // scenes whose target sends one short message, noise around it
     int feat_norm = 0;                      // FeatureCfg::norm
+    int feat_repr = 0;                      // FeatureCfg::repr
     uint32_t allowed = kRenderedImpairments;
 };
 

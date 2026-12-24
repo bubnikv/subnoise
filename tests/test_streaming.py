@@ -78,5 +78,7 @@ def test_onepass_decoder_runs():
     mags = [np.abs(rng.normal(size=(n, 11))).astype(np.float32) for n in (900, 900, 1300)]
     out = Decoder(m, device="cpu", stitch=StitchCfg(gap_rule="silence"), stream=True).decode_many(mags)
     assert len(out) == 3 and all(isinstance(s, str) for s in out)
+    d = Decoder(m, device="cpu", stitch=StitchCfg(), stream=True)
+    assert len(d.decode_many(mags, [5, None, 5])) == 3                  # a fixed line bin (selectivity group)
     with pytest.raises(ValueError):
         Decoder(NarrowConformer(ModelConfig()), device="cpu", stream=True)

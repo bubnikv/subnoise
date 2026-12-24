@@ -4,6 +4,7 @@
 #include "fastmath.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <cmath>
 #include <numeric>
 #include <sstream>
@@ -521,6 +522,10 @@ int num_frames(size_t n_samples, const FeatureCfg &f) {
 }
 
 void magnitudes(const float *audio, size_t n, const FeatureCfg &f, float *out) {
+    spectrum(audio, n, f, out, nullptr, nullptr);
+}
+
+void spectrum(const float *audio, size_t n, const FeatureCfg &f, float *out, float *re_out, float *im_out) {
     const int N = f.fft_length, pad = N / 2, nb = f.bin_hi - f.bin_lo;
     const int frames = num_frames(n, f);
     // reflect padding as np.pad(mode="reflect")
@@ -563,6 +568,10 @@ void magnitudes(const float *audio, size_t n, const FeatureCfg &f, float *out) {
                 im += fr[i] * ci[i];
             }
             out[static_cast<size_t>(t) * nb + b] = std::sqrt(re * re + im * im);
+            if (re_out) {
+                re_out[static_cast<size_t>(t) * nb + b] = re;
+                im_out[static_cast<size_t>(t) * nb + b] = im;
+            }
         }
     }
 }
@@ -607,15 +616,23 @@ void normalize_running(const float *mag, int frames, int nb, const FeatureCfg &f
 
 void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
     const int nb = f.bin_hi - f.bin_lo, frames = num_frames(n, f);
+    if (f.norm == 1 && f.repr != 0) throw std::invalid_argument("coherent input (repr) needs the window norm");
     if (f.norm == 1) {
         std::vector<float> mag(static_cast<size_t>(frames) * nb);
         magnitudes(audio, n, f, mag.data());
         normalize_running(mag.data(), frames, nb, f, out);
         return;
     }
-    magnitudes(audio, n, f, out);
-    // noise_q90_log1p over the window
     const size_t cnt = static_cast<size_t>(frames) * nb;
+    std::vector<float> zre, zim;
+    if (f.repr != 0) {
+        zre.resize(cnt);
+        zim.resize(cnt);
+        spectrum(audio, n, f, out, zre.data(), zim.data());
+    } else {
+        magnitudes(audio, n, f, out);
+    }
+    // noise_q90_log1p over the window
     std::vector<float> sorted(out, out + cnt);
     const size_t qi = static_cast<size_t>(std::floor(f.quantile * (cnt - 1)));
     std::nth_element(sorted.begin(), sorted.begin() + qi, sorted.end());
@@ -623,7 +640,18 @@ void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
     const float peak = *std::max_element(out, out + cnt);
     const double rayleigh = std::sqrt(-2.0 * std::log(1.0 - f.quantile));
     const float noise = static_cast<float>(std::max({qv / rayleigh, peak * 1e-3, 1e-5}));
-    for (size_t i = 0; i < cnt; i++) out[i] = std::log1p(out[i] / noise);
+    for (size_t i = 0; i < cnt; i++) {
+        const float mag = out[i];
+        out[i] = std::log1p(mag / noise);
+        if (f.repr == 1) {        // log-polar: the compressed magnitude with the phase
+            const float s = mag > 0 ? out[i] / mag : 0.0f;
+            out[cnt + i] = zre[i] * s;
+            out[2 * cnt + i] = zim[i] * s;
+        } else if (f.repr == 2) { // linear, on the noise's scale
+            out[cnt + i] = zre[i] / noise;
+            out[2 * cnt + i] = zim[i] / noise;
+        }
+    }
 }
 
 // ============================================================================ scene

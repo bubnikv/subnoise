@@ -35,7 +35,7 @@ def stream_forward(model, x: torch.Tensor, chunk: int = 300, return_aux: bool = 
 
 
 def stream_features(mag11: np.ndarray, running, fps: float, block_s: float = 3.0, left_s: float = 1.0,
-                    right_s: float = 2.0) -> np.ndarray:
+                    right_s: float = 2.0, fixed_p: int | None = None) -> np.ndarray:
     """mag11 [T, 11] -> [2, T, 3]: the line bin p re-picked every block_s from the profile over
     [block - left_s, block end + right_s] (the span of a stitcher window, so the same tiles as the stitched
     decode), each frame from slice p normalised as a stream (`running(p)` -> [2, T, 3])."""
@@ -44,6 +44,6 @@ def stream_features(mag11: np.ndarray, running, fps: float, block_s: float = 3.0
     out = np.empty((2, t, 3), np.float32)
     for a in range(0, t, blk):
         lo, hi = max(0, a - lo_n), min(t, a + blk + hi_n)
-        p = int(np.clip(np.argmax(mag11[lo:hi].sum(0)), 1, 9))
+        p = fixed_p if fixed_p is not None else int(np.clip(np.argmax(mag11[lo:hi].sum(0)), 1, 9))
         out[:, a:a + blk] = running(p)[:, a:a + blk]
     return out

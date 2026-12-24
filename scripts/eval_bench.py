@@ -81,6 +81,9 @@ def main():
                     help="word gaps: e04's blank count (2.01 s) or key-up silence (models with the key-state head)")
     ap.add_argument("--silence-s", type=float, default=1.2, help="--gap-rule silence: key-up needed for a space")
     ap.add_argument("--seed-base", type=int, default=0, help="offset of the overs' seeds (other test overs)")
+    ap.add_argument("--scramble-phase", action="store_true",
+                    help="each STFT frame times a random phase: destroys the phase between frames, keeps magnitudes "
+                         "(a no-op for magnitude models; shows whether a coherent model uses the phase)")
     ap.add_argument("--stream", action="store_true",
                     help="no windows: each over as one stream (stream-ready models; subnoise/streaming.py)")
     a = ap.parse_args()
@@ -103,11 +106,16 @@ def main():
             continue
         c = CONDS[ci]
         mags, meta = [], []
-        for S, N, pay, ref in pending.pop(ci):
+        for n_ov, (S, N, pay, ref) in enumerate(pending.pop(ci)):
+            rot = (np.exp(1j * np.random.default_rng([13000, ci, n_ov]).uniform(0, 2 * np.pi, (S.shape[0], 1)))
+                   .astype(np.complex64) if a.scramble_phase else None)
             for snr in c.snrs:
-                mags.append(np.abs(snr500_amplitude(snr) * S + N).astype(np.float32))
+                z = (snr500_amplitude(snr) * S + N).astype(np.complex64)
+                if rot is not None:
+                    z = z * rot
+                mags.append(z if dec.wants_complex else np.abs(z).astype(np.float32))
                 meta.append((snr, pay, ref))
-        for hyp, (snr, pay, ref) in zip(dec.decode_many(mags), meta):
+        for hyp, (snr, pay, ref) in zip(dec.decode_many(mags, [c.fixed_bin] * len(mags)), meta):
             t = tot[(ci, snr)]
             t[0] += len(pay)
             t[1] += payload_errors(pay, hyp)

@@ -106,12 +106,17 @@ struct FeatureCfg {
     int norm = 0;
     double running_s = 3.0, warm_s = 1.0, floor_q = 0.2;
     int update_frames = 8;                 // the level is recomputed every this many frames (120 ms), then held
-    int channels() const { return norm == 1 ? 2 : 1; }
+    // 0: magnitudes only (DeepCW). Coherent input (track B, window norm only), two more channels with the phase:
+    // 1 "logpolar": L cos(phi), L sin(phi) with L = log1p(|z| / noise); 2 "linear": Re z / noise, Im z / noise
+    int repr = 0;
+    int channels() const { return (norm == 1 ? 2 : 1) + (repr != 0 ? 2 : 0); }
 };
 
 int num_frames(size_t n_samples, const FeatureCfg &f);
 // audio [n] -> [frames][bins] magnitudes
 void magnitudes(const float *audio, size_t n, const FeatureCfg &f, float *out);
+// audio [n] -> [frames][bins] magnitudes and the complex bins (re, im; frame-start phase reference)
+void spectrum(const float *audio, size_t n, const FeatureCfg &f, float *mag, float *re, float *im);
 // mag [frames][bins] -> out [2][frames][bins] (f.norm 1: normalised bins, then the gain channel)
 void normalize_running(const float *mag, int frames, int nb, const FeatureCfg &f, float *out);
 // audio [n] -> [channels][frames][bins]: magnitudes, then normalised by f.norm

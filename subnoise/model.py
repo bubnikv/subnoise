@@ -11,8 +11,10 @@ Graph recovered from the ONNX export (opset 18, pytorch 2.10):
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -162,6 +164,39 @@ class Frontend(nn.Module):
         return x.permute(0, 2, 1, 3).reshape(b, t, c * f)
 
 
+class CoherentBank(nn.Module):
+    """Learned coherent integrators (track B, C2): k complex FIR filters of `taps` frames along time on each bin's
+    complex sequence (Re, Im channels, frame-start phase reference), then log1p|.|. Invariant to the absolute
+    phase by construction; a filter's length is its coherent span, its phase ramp the frequency it integrates
+    at. Initialised as a bank of Hann windows of several lengths at several residual offsets (+-6.25 Hz)."""
+
+    def __init__(self, k: int, taps: int, fps: float = 3200 / 48):
+        super().__init__()
+        self.k, self.taps = k, taps
+        lengths = np.linspace(5, taps, 4).round().astype(int) | 1
+        offsets = np.array([-4.5, -1.5, 1.5, 4.5])
+        w = np.zeros((k, 2, taps), np.float32)
+        for i in range(k):
+            L, f = lengths[i % 4], offsets[(i // 4) % 4]
+            h = np.zeros(taps)
+            a = (taps - L) // 2
+            h[a:a + L] = np.hanning(L + 2)[1:-1]
+            ph = -2 * np.pi * f * (np.arange(taps) - taps // 2) / fps
+            c = h * np.exp(1j * ph)
+            c /= np.sqrt((np.abs(c) ** 2).sum())
+            w[i, 0], w[i, 1] = c.real, c.imag
+        self.weight = nn.Parameter(torch.from_numpy(w))
+
+    def forward(self, re, im):          # [B, T, F] each -> [B, k, T, F]
+        b, t, f = re.shape
+        x = torch.stack([re, im], 1).permute(0, 3, 1, 2).reshape(b * f, 2, t)
+        wr, wi = self.weight[:, 0], self.weight[:, 1]
+        W = torch.cat([torch.stack([wr, -wi], 1), torch.stack([wi, wr], 1)], 0)      # complex as real
+        y = F.conv1d(x, W, padding=self.taps // 2)
+        mag = torch.sqrt(y[:, :self.k] ** 2 + y[:, self.k:] ** 2 + 1e-8)
+        return torch.log1p(mag).reshape(b, f, self.k, t).permute(0, 2, 3, 1)
+
+
 def sinusoidal_pe(length: int, d: int, device, dtype) -> torch.Tensor:
     pos = torch.arange(length, device=device, dtype=torch.float32)[:, None]
     div = torch.exp(torch.arange(0, d, 2, device=device, dtype=torch.float32) * (-math.log(10000.0) / d))
@@ -175,6 +210,12 @@ class NarrowConformer(nn.Module):
     def __init__(self, cfg: ModelConfig | None = None):
         super().__init__()
         self.cfg = cfg = cfg or ModelConfig()
+        if cfg.coh_bank > 0:
+            if cfg.input_repr != "linear":
+                raise ValueError("coh_bank needs input_repr 'linear'")
+            self.coh = CoherentBank(cfg.coh_bank, cfg.coh_taps)
+            per = cfg.in_channels // self.n_ant()                   # [L (, gain), Re, Im] per antenna
+            cfg = dataclasses.replace(cfg, in_channels=self.n_ant() * (per - 2 + cfg.coh_bank))
         self.frontend = Frontend(cfg)
         self.input_projection = nn.Linear(self.frontend.out_dim, cfg.d_model)
         self.input_norm = nn.LayerNorm(cfg.d_model)
@@ -188,6 +229,20 @@ class NarrowConformer(nn.Module):
         if cfg.edge_taper > 0:
             self.edge = nn.Parameter(torch.zeros(2, cfg.d_model))   # [start, end]
 
+    def n_ant(self) -> int:
+        c = self.cfg
+        per = (2 if c.input_norm == "running" else 1) + (2 if c.input_repr != "mag" else 0)
+        return max(1, c.in_channels // per)
+
+    def _coherent(self, spec):
+        """[B, n_ant x (nn + 2), T, F] -> [B, n_ant x (nn + k), T, F]: each antenna's (Re, Im) through the bank."""
+        per = spec.shape[1] // self.n_ant()
+        parts = []
+        for a in range(self.n_ant()):
+            x = spec[:, a * per:(a + 1) * per]
+            parts += [x[:, :per - 2], self.coh(x[:, per - 2], x[:, per - 1])]
+        return torch.cat(parts, 1)
+
     @property
     def stream_ready(self) -> bool:
         """Each output frame independent of the window around it (beyond the receptive field)."""
@@ -198,7 +253,8 @@ class NarrowConformer(nn.Module):
         """(past, future) output frames a frame depends on (front end +-2, each block band + conv k // 2)."""
         c = self.cfg
         k = c.conv_kernel // 2
-        return 2 + c.n_layers * (c.attn_left + k), 2 + c.n_layers * (c.attn_right + k)
+        b = (c.coh_taps // 2 + 1) // 2 + 1 if c.coh_bank > 0 else 0   # the bank's half-length in output frames
+        return 2 + b + c.n_layers * (c.attn_left + k), 2 + b + c.n_layers * (c.attn_right + k)
 
     def _band(self, t: int, device):
         c = self.cfg
@@ -219,6 +275,8 @@ class NarrowConformer(nn.Module):
         return_aux (aux_heads only): (log_probs, key-down logit [B, T'], SNR500 / 10 [B, T']).
         edges (edge_taper only): whether the input's (start, end) are the stream's real edges; a crop of a
         stream passes False for a cut side."""
+        if self.cfg.coh_bank > 0:
+            spec = self._coherent(spec)
         x = self.input_norm(self.input_projection(self.frontend(spec)))
         if self.cfg.pos_enc == "abs":
             x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype)[None]

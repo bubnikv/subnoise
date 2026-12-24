@@ -31,13 +31,13 @@ class QuickBench:
                 ov = render_over(c, seed0 + s)
                 S, N = stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE)
                 for snr in snrs:
-                    mag = np.abs(snr500_amplitude(snr) * S + N).astype(np.float32)
-                    self.items.append((f"{label} @{snr:+g}", ov.payload, mag))
+                    mix = (snr500_amplitude(snr) * S + N).astype(np.complex64)     # complex: coherent models
+                    self.items.append((f"{label} @{snr:+g}", ov.payload, mix))
 
     def __call__(self, model, device: str | None = None) -> dict[str, float]:
         """Payload CER per 'condition @SNR', plus 'mean' over them. Leaves the model in eval mode."""
         dec = Decoder(model, device=device)
-        hyps = dec.decode_many([m for _, _, m in self.items])
+        hyps = dec.decode_many([m if dec.wants_complex else np.abs(m).astype(np.float32) for _, _, m in self.items])
         tot: dict[str, list[int]] = {}
         for (key, pay, _), hyp in zip(self.items, hyps):
             t = tot.setdefault(key, [0, 0])

@@ -179,6 +179,13 @@ class Condition:
     pause_s: float = 0.0             # > 0: every pause_every-th word gap that much longer
     pause_every: int = 3
     vvv: bool = True                 # "VVV " before the payload (cw_bench); False: the payload alone
+    phase_reset: bool = False        # the oscillator restarts at each key-down: a random phase per mark
+    fm_walk_hz: float = 0.0          # frequency random walk, its SD after 1 s (oscillator wander)
+    freq_step_hz: float = 0.0        # a frequency step at the middle of the over
+    qrm_offset_hz: float | None = None   # a second CW station this far above the target (its own text)
+    qrm_db: float = 0.0              #   its level against the target
+    qrm_wpm: float = 20.0
+    fixed_bin: int | None = None     # the decoder's line bin, fixed (a channel centred on the target)
     lead_s: float = 2.0              # compare.py: --lead 2 --tail 6
     tail_s: float = 6.0
     snrs: list[float] = field(default_factory=list)
@@ -242,7 +249,16 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
             last = np.maximum.accumulate(np.where(np.isin(k, onset), k, -1e18))
             since = np.where(last >= 0, k - last, 1e9)
         f_extra = f_extra + hz * np.exp(-since / (ms * 1e-3 * fs))
+    rng_p = np.random.default_rng([9000, seed])   # phase stresses (other draws unchanged)
+    if c.fm_walk_hz:
+        f_extra = f_extra + np.cumsum(rng_p.normal(0.0, c.fm_walk_hz / np.sqrt(fs), n))
+    if c.freq_step_hz:
+        f_extra = f_extra + c.freq_step_hz * (k >= n // 2)
     phase = 2 * np.pi * ((CENTER_HZ + c.offset_hz) * k + np.cumsum(f_extra) - f_extra) / fs
+    if c.phase_reset:
+        on = env > 0
+        run_id = np.cumsum(on & ~np.concatenate([[False], on[:-1]]))
+        phase = phase + rng_p.uniform(0, 2 * np.pi, run_id.max() + 1)[run_id]
 
     paths = fade_paths(c.fade)
     if not paths:
@@ -256,6 +272,12 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
             env_d = np.interp(kd, k, env, left=0.0)
             ph_d = np.interp(kd, k, phase, left=0.0)
             s += np.sqrt(power) * g * env_d * np.exp(1j * ph_d)
+    if c.qrm_offset_hz is not None:                # a second station, steady, its own text and speed
+        rng_q = np.random.default_rng([11000, seed])
+        eq = envelope(payload_text(rng_q), c.qrm_wpm, c.jitter, float(rng_q.uniform(0.0, 3.0)), c.edge_ms, rng_q, fs)
+        eq = np.pad(eq, (0, max(0, n - eq.size)))[:n]
+        fq = CENTER_HZ + c.offset_hz + c.qrm_offset_hz
+        s = s + 10 ** (c.qrm_db / 20) * eq * np.exp(1j * (2 * np.pi * fq * k / fs + rng_q.uniform(0, 2 * np.pi)))
     signal = s.real.astype(np.float32)
     noise = rng_n.standard_normal(n).astype(np.float32)
     return Over(signal, noise, ref, pay)

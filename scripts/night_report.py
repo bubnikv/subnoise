@@ -38,12 +38,16 @@ CHANGES = {
     "relative position bias (B)": ["run13_s2a"],
     "relative bias + edge taper (B)": ["run13_s2b"],
     "BatchNorm front end (B)": ["run13_s1"],
+    "coherent input C1, log-polar (B)": ["run14_c1", "run14_c1b"],
+    "coherent bank C2 (B)": ["run14_c2"],
 }
 REF = "run5a"
 OTHERS = ["e04_st", "run2b_st"]
 STREAMED = ["run13_s4_stream"]   # decoded as one stream (no windows): shown in the table, no verdict
 PAUSES = ["e04_pz", "run2b_pz", "run5a_pz"]
 SWEEP_MODELS = ["run5a", "run6a", "run7"]
+PHASE_MODELS = ["e04_ph", "run5a_ph", "run7_ph", "run8_ph", "run12", "run8b", "run13_s4", "run14_c1",
+                "run14_c1_scr", "run14_c2", "run14_c2_scr", "run14_c1b"]
 SHORT = ["e04_sh", "run5a_sh", "run7_sh", "run8_sh", "run5a_sh_sil", "run8_sh_sil", "run12_sh", "run8b_sh",
          "run13_s4_sh", "run13_s4_sh_stream", "run13_s3_sh", "run13_s2a_sh", "run13_s2b_sh", "run13_s1_sh"]
 THRESHOLDS = ["0.8", "1.2", "1.6", "2.0"]
@@ -232,6 +236,20 @@ def report(d: Path) -> str:
             f"{fmt(100 * mean([high_strict(v) for k, v in get(n).items() if k[0] == 'short']), '.2f')}" for n in sh) + " |")
     else:
         L.append("no short-exchange results yet")
+
+    # ---- 6. phase stresses and selectivity
+    L.append("\n## 6. Phase stresses and selectivity: SNR500 at 10 % CER (dB; — never below 10 %)\n")
+    pm = [n for n in PHASE_MODELS if get(n) and any(k[0] in ("phase", "selectivity") for k in get(n))]
+    if pm:
+        conds = list(dict.fromkeys(k for n in pm for k in get(n) if k[0] in ("phase", "selectivity")))
+        L.append("| condition | " + " | ".join(pm) + " |")
+        L.append("|---|" + "---|" * len(pm))
+        for k in conds:
+            L.append(f"| {k[0]}: {k[1]} | " + " | ".join(fmt(cross(get(n)[k]), ".1f") if k in get(n) else "·"
+                                                         for n in pm) + " |")
+        L.append("\n*_scr: each frame's phase scrambled; a coherent model that uses the phase gets worse there.")
+    else:
+        L.append("no phase or selectivity results yet")
     return "\n".join(L)
 
 

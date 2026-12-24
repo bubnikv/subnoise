@@ -93,6 +93,12 @@ def main():
                     help="> 0: learned start/end vectors at the stream's real edges, tapered to 0 over this time")
     ap.add_argument("--attn-band", type=float, nargs=2, default=None, metavar=("LEFT_S", "RIGHT_S"),
                     help="banded attention: each frame sees LEFT_S back and RIGHT_S ahead (per layer)")
+    ap.add_argument("--input-repr", choices=("mag", "logpolar", "linear"), default="mag",
+                    help="coherent input (track B, window norm): magnitudes only (DeepCW), or with the phase as "
+                         "log-polar (C1) or linear (Re, Im) channels")
+    ap.add_argument("--coh-bank", type=int, default=0,
+                    help="> 0: learned coherent integrators (C2, implies --input-repr linear): this many complex "
+                         "FIRs along time, log1p|.| as input channels")
     ap.add_argument("--short-prob", type=float, default=0.0,
                     help="share of training scenes whose target sends one short message (1-3 exchange pieces) "
                          "placed anywhere in the clip, with noise around it")
@@ -111,9 +117,12 @@ def main():
     use_aux = args.aux_key > 0 or args.aux_snr > 0
     if use_aux and args.sim != "cpp":
         sys.exit("--aux-key / --aux-snr need the per-frame truth of --sim cpp")
-    cfg = ModelConfig(in_channels=args.n_ant * (2 if args.input_norm == "running" else 1), aux_heads=use_aux,
-                      input_norm=args.input_norm)
-    feature = FeatureConfig(normalization=args.input_norm)
+    if args.coh_bank > 0:
+        args.input_repr = "linear"
+    per = (2 if args.input_norm == "running" else 1) + (2 if args.input_repr != "mag" else 0)
+    cfg = ModelConfig(in_channels=args.n_ant * per, aux_heads=use_aux, input_norm=args.input_norm,
+                      input_repr=args.input_repr, coh_bank=args.coh_bank)
+    feature = FeatureConfig(normalization=args.input_norm, input_repr=args.input_repr)
     for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads)):
         if v is not None:
             setattr(cfg, k, v)
@@ -174,7 +183,7 @@ def main():
                                         depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
                                         difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob,
                                         p_pauses=args.pauses_prob, feat_norm=args.input_norm,
-                                        p_short=args.short_prob)
+                                        p_short=args.short_prob, feat_repr=args.input_repr)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,

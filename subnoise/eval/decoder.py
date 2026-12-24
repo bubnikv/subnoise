@@ -24,7 +24,7 @@ import torch
 
 from ..config import FeatureConfig
 from ..decode import greedy_decode
-from ..features import normalize, running_normalize
+from ..features import complex_features, normalize, running_normalize
 from .stitch import PosteriorStitcher, StitchCfg, StreamState
 
 WIDE = FeatureConfig(min_freq_hz=737.5, max_freq_hz=862.5)   # 11 bins, centre bin 5 = 800 Hz
@@ -65,14 +65,22 @@ def plan_windows(n_frames: int, st: Stitch, fps: float) -> list[tuple[int, int, 
 
 
 class TileMaker:
-    """Tiles of one over: bins p-1..p+1 of frames [a, b), the line bin p picked per window."""
+    """Tiles of one over: bins p-1..p+1 of frames [a, b), the line bin p picked per window (or fixed_p: a
+    channel centred on the target, as a skimmer gives each signal its own). A complex over [T, 11] with a
+    coherent model (repr "logpolar" / "linear"): [3, W, 3] tiles with the phase channels."""
 
-    def __init__(self, mag11: np.ndarray, norm: str = "window"):
-        self.mag, self.norm, self.cache = mag11, norm, {}
+    def __init__(self, mag11: np.ndarray, norm: str = "window", repr_: str = "mag", fixed_p: int | None = None):
+        self.z = mag11 if np.iscomplexobj(mag11) else None
+        self.mag = np.abs(mag11).astype(np.float32) if self.z is not None else mag11
+        self.norm, self.repr, self.fixed_p, self.cache = norm, repr_, fixed_p, {}
+        if repr_ != "mag" and (self.z is None or norm != "window"):
+            raise ValueError("coherent input needs complex overs and the window normalisation")
 
     def __call__(self, a: int, b: int) -> np.ndarray:
         w = self.mag[a:b]
-        p = int(np.clip(np.argmax(w.sum(0)), 1, 9))
+        p = self.fixed_p if self.fixed_p is not None else int(np.clip(np.argmax(w.sum(0)), 1, 9))
+        if self.repr != "mag":
+            return complex_features(self.z[a:b, p - 1:p + 2], self.repr)   # [3, W, 3]
         if self.norm == "window":
             return normalize(w[:, p - 1:p + 2])                # [W, 3]
         return self.running(p)[:, a:b]                         # [2, W, 3]
@@ -89,10 +97,11 @@ class TileMaker:
         return self.cache[p]
 
 
-def tiles_for_over(mag11: np.ndarray, st: Stitch, fps: float, norm: str = "window"):
+def tiles_for_over(mag11: np.ndarray, st: Stitch, fps: float, norm: str = "window", repr_: str = "mag",
+                   fixed_p: int | None = None):
     """mag11 [T, 11] -> (tiles [n_win, (2,) W, 3] normalised, plan)."""
     plan = plan_windows(mag11.shape[0], st, fps)
-    tm = TileMaker(mag11, norm)
+    tm = TileMaker(mag11, norm, repr_, fixed_p)
     return [tm(a, b) for a, b, _, _ in plan], plan
 
 
@@ -117,6 +126,7 @@ class Decoder:
         self.stitch = stitch if stitch is not None else StitchCfg()
         self.fps = (feature or FeatureConfig()).sample_rate / (feature or FeatureConfig()).hop_length
         self.norm = getattr(getattr(model, "cfg", None), "input_norm", "window")
+        self.repr = getattr(getattr(model, "cfg", None), "input_repr", "mag")
         self.stream = stream
         if stream and not getattr(model, "stream_ready", False):
             raise ValueError("streaming decode needs a stream-ready model (NarrowConformer.stream_ready)")
@@ -144,15 +154,24 @@ class Decoder:
                         out[i] = l
         return out  # type: ignore[return-value]
 
-    def decode_many(self, mags: list[np.ndarray]) -> list[str]:
-        """[T, 11] magnitude spectrograms of whole overs -> decoded texts."""
+    @property
+    def wants_complex(self) -> bool:
+        """The model reads the phase: pass complex overs [T, 11] (magnitude models take either)."""
+        return self.repr != "mag"
+
+    def decode_many(self, mags: list[np.ndarray], fixed_p: list[int | None] | None = None) -> list[str]:
+        """[T, 11] magnitude (or complex) spectrograms of whole overs -> decoded texts. fixed_p: per over, the
+        line bin to use instead of picking it per window."""
+        fixed_p = fixed_p or [None] * len(mags)
         if self.stream:
-            return self._decode_onepass(mags)
+            if self.wants_complex:
+                raise ValueError("the one-pass decode reads magnitudes (running normalisation)")
+            return self._decode_onepass(mags, fixed_p)
         if isinstance(self.stitch, StitchCfg):
-            return self._decode_stream(mags)
+            return self._decode_stream(mags, fixed_p)
         all_tiles, spans, plans = [], [], []
-        for m in mags:
-            t, plan = tiles_for_over(m, self.stitch, self.fps, self.norm)
+        for m, fp in zip(mags, fixed_p):
+            t, plan = tiles_for_over(m, self.stitch, self.fps, self.norm, self.repr, fp)
             spans.append((len(all_tiles), len(all_tiles) + len(t)))
             all_tiles += t
             plans.append(plan)
@@ -160,13 +179,15 @@ class Decoder:
         return [greedy_decode(splice(lps[a:b], plan)) for (a, b), plan in zip(spans, plans)]
 
     @torch.no_grad()
-    def _decode_onepass(self, mags: list[np.ndarray]) -> list[str]:
+    def _decode_onepass(self, mags: list[np.ndarray], fixed_p: list[int | None] | None = None) -> list[str]:
         """No windows: each over as one stream through a stream-ready model (subnoise.streaming), the CTC
         output read once by the stitcher's decoding (its word-gap rule) as a single final window."""
         from ..streaming import stream_features, stream_forward
         cfg = self.stitch if isinstance(self.stitch, StitchCfg) else StitchCfg()
         with_key = cfg.gap_rule == "silence"
-        feats = [stream_features(m, TileMaker(m, "running").running, self.fps) for m in mags]
+        fixed_p = fixed_p or [None] * len(mags)
+        feats = [stream_features(m, TileMaker(m, "running").running, self.fps, fixed_p=fp)
+                 for m, fp in zip(mags, fixed_p)]
         out: list[str] = [""] * len(mags)
         by_len: dict[int, list[int]] = {}
         for i, f in enumerate(feats):
@@ -186,10 +207,10 @@ class Decoder:
                     out[i] = st.transcript
         return out
 
-    def _decode_stream(self, mags: list[np.ndarray]) -> list[str]:
+    def _decode_stream(self, mags: list[np.ndarray], fixed_p: list[int | None] | None = None) -> list[str]:
         """All overs stepped together through e04's streaming loop, each step's windows run as batches."""
         states = [StreamState((m.shape[0] - 1) * 48, self.stitch) for m in mags]
-        makers = [TileMaker(m, self.norm) for m in mags]
+        makers = [TileMaker(m, self.norm, self.repr, fp) for m, fp in zip(mags, fixed_p or [None] * len(mags))]
         while True:
             active = [i for i, s in enumerate(states) if not s.done]
             if not active:

@@ -175,9 +175,10 @@ NB_MODULE(_csim, m) {
     }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false, nb::arg("feat_norm") = 0,
        "spec (dict) -> (features [n_ant, frames, 3], label, audio [n_ant, n] or empty)");
 
-    m.def("features", [](F32 audio, int norm) {
+    m.def("features", [](F32 audio, int norm, int repr) {
         FeatureCfg f;
         f.norm = norm;
+        f.repr = repr;
         const size_t n = audio.shape(0);
         const int frames = num_frames(n, f), nb_ = f.bin_hi - f.bin_lo;
         std::vector<float> out(static_cast<size_t>(f.channels()) * frames * nb_);
@@ -185,10 +186,11 @@ NB_MODULE(_csim, m) {
             nb::gil_scoped_release rel;
             features(audio.data(), n, f, out.data());
         }
-        if (norm == 1)
-            return to_numpy(std::move(out), {2, static_cast<size_t>(frames), static_cast<size_t>(nb_)});
+        if (f.channels() > 1)
+            return to_numpy(std::move(out), {static_cast<size_t>(f.channels()), static_cast<size_t>(frames),
+                                             static_cast<size_t>(nb_)});
         return to_numpy(std::move(out), {static_cast<size_t>(frames), static_cast<size_t>(nb_)});
-    }, nb::arg("audio"), nb::arg("norm") = 0,
+    }, nb::arg("audio"), nb::arg("norm") = 0, nb::arg("repr") = 0,
        "audio [n] (3200 Hz) -> noise_q90_log1p features [frames, 3] (norm 1: running, [2, frames, 3])");
 
     m.def("normalize_running", [](F32x2 mag) {
@@ -302,7 +304,7 @@ NB_MODULE(_csim, m) {
     nb::class_<BatchStream>(m, "BatchStream")
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
-                            double p_agc, double p_pauses, int feat_norm, double p_short) {
+                            double p_agc, double p_pauses, int feat_norm, double p_short, int feat_repr) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -314,11 +316,13 @@ NB_MODULE(_csim, m) {
             cfg.p_pauses = p_pauses;
             cfg.feat_norm = feat_norm;
             cfg.p_short = p_short;
+            cfg.feat_repr = feat_repr;
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
            nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0,
-           nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0, nb::arg("p_short") = 0.0)
+           nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0, nb::arg("p_short") = 0.0,
+           nb::arg("feat_repr") = 0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

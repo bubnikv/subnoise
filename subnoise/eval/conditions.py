@@ -9,6 +9,14 @@ it measures lost word spaces across pauses (and, at 12 WPM, the word-gap rule's 
 "TU" or "5NN", a callsign, or a callsign + "5NN" + serial) at 12/25/35 WPM, 3 s of noise before and 8 s
 after; the CSV's full_errors column (strict, whole-over Levenshtein) also counts false text in the noise.
 
+"phase" (not in cw_bench): phase stresses a coherent decoder must survive and a magnitude one barely sees, at
+12 and 25 WPM: steady (the reference), an oscillator restarting with a random phase at each key-down, frequency
+random walks of 1 and 3 Hz (SD after 1 s), a 6 Hz frequency step mid-over.
+
+"selectivity" (not in cw_bench): a second CW station (20 WPM, its own text) 10-50 Hz above a 25 WPM target, at
+the same level and 6 dB stronger; the decoder's channel is centred on the target (fixed line bin), as a skimmer
+gives each signal its own.
+
 Not here yet: impulse, interference, impulse_repair and the false-text hours (they need the impulse
 and other-station generators), position / position_flat (they need the channelizer's passband).
 """
@@ -72,8 +80,16 @@ def conditions() -> list[Condition]:
         for w in (12, 25, 35):
             c.append(Condition("short", f"{tname}, {w} WPM", wpm=w, text=text, vvv=False, lead_s=3.0,
                                snrs=SNR_AWGN, overs_scale=2.0))
+    for w in (12, 25):
+        for label, kw in (("steady", {}), ("osc restart", {"phase_reset": True}), ("FM walk 1 Hz", {"fm_walk_hz": 1.0}),
+                          ("FM walk 3 Hz", {"fm_walk_hz": 3.0}), ("step 6 Hz", {"freq_step_hz": 6.0})):
+            c.append(Condition("phase", f"{w} WPM, {label}", wpm=w, snrs=SNR_MID, overs_scale=0.6, **kw))
+    for off in (10, 20, 30, 50):
+        for db in (0, 6):
+            c.append(Condition("selectivity", f"+{off} Hz, {db:+d} dB", wpm=25, offset_hz=0.0, fixed_bin=5,
+                               qrm_offset_hz=float(off), qrm_db=float(db), snrs=SNR_MID, overs_scale=0.6))
     return c
 
 
 GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed", "pauses",
-          "short"]
+          "short", "phase", "selectivity"]

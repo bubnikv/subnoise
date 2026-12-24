@@ -43,6 +43,7 @@ Batch BatchStream::render_batch(uint64_t index, double difficulty) const {
     b.batch = m_batch;
     FeatureCfg f;
     f.norm = m_cfg.feat_norm;
+    f.repr = m_cfg.feat_repr;
     b.n_ant = m_cfg.n_ant * f.channels();       // input channels
     for (int i = 0; i < m_batch; i++) {
         const uint64_t scene = index * static_cast<uint64_t>(m_batch) + static_cast<uint64_t>(i);

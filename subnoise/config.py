@@ -26,6 +26,9 @@ class FeatureConfig:
     warm_s: float = 1.0
     floor_quantile: float = 0.2
     running_update: int = 8          # frames between level updates (120 ms), held in between
+    # "mag": magnitudes (DeepCW). Coherent input (track B, window normalisation only): two more channels with the
+    # phase, "logpolar" L cos(phi), L sin(phi) (L the normalised log1p magnitude) or "linear" Re z, Im z / noise
+    input_repr: str = "mag"
 
     @property
     def bin_hz(self) -> float:
@@ -78,6 +81,9 @@ class ModelConfig:
                                    #   linearly over this many output frames (0 in the interior)
     attn_left: int = 0             # > 0: banded attention, a frame sees attn_left frames back and attn_right
     attn_right: int = 0            #   ahead (output frames); 0: the whole window
+    input_repr: str = "mag"        # FeatureConfig.input_repr: per antenna [L (, gain)] + [phase channels]
+    coh_bank: int = 0              # > 0 (input_repr "linear"): learned coherent integrators on (Re, Im) along
+    coh_taps: int = 21             #   time, coh_bank complex FIRs of coh_taps frames, log1p|.| replacing them
 
 
 @dataclass
