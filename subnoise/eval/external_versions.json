@@ -73,8 +73,19 @@
       "rnnt_phase11b.pt": "d9dba3f279090dc674800054a956bc0ddd7fd4c1d67205d6d101877da3f51d18"
     },
     "licence": "Apache-2.0",
-    "adapter": "pending",
-    "gate": "pending"
+    "adapter": "morseformer:[ckpt][:preset] -> subnoise/eval/morseformer_port.py (code from morseformer-code); EMA weights, front end centred on the clip's pitch (their --freq), streaming 6 s / 2 s central commit, greedy RNN-T, preset live (confidence 0.6, digits 0.9), no LM, no word splitter",
+    "gate": "port's numpy Butterworth/sosfiltfilt = direct recursion to 1e-15; its bench transcripts keyed cleanly at 600 Hz (first 900 chars, live preset): pacino 20 WPM 0.44 %, 24 WPM 0.33 %, callsign_lcwo_001 1.00 % vs its release gate v2 (LCWO MP3 audio) 1.68 / 1.58 / 0.88 %; clean ARRL 20 WPM 30 s exact; 2026-12-24"
+  },
+  "morseformer-code": {
+    "upstream": "github:sderhy/morseformer",
+    "ref": "tag v0.6.4",
+    "commit": "76682f0ce4734cc73ff3db3a0fcbc55c40f353f6",
+    "watch": "main",
+    "files": {},
+    "licence": "Apache-2.0",
+    "adapter": "ported (not imported): features/frontend.py, models/{conformer,acoustic,rnnt}.py greedy_rnnt_decode_aligned, decoding/streaming.py, core/tokenizer.py, decoding/postprocess.format_output",
+    "gate": "see morseformer",
+    "note": "main after v0.6.4 (to cbfd141, 2026-09-19): GUI/web page, format_output display flags, and the contest preset's 100 Hz front-end band-pass (ec74716) — ported as preset 'contest'; weights unchanged"
   },
   "deeprtty": {
     "upstream": "github:e04/DeepRTTY",

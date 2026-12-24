@@ -137,6 +137,10 @@ def make(spec: str):
     """'deepcw:<onnx>[:native|tuned][:L,G,S]' (engine reference) | 'deepcwapp:<onnx>[:width][:pitch]' (the web
     app's normal mode) -> an adapter."""
     kind, _, rest = spec.partition(":")
+    if kind == "morseformer":
+        parts = rest.split(":")
+        path = parts[0] or "/mnt/data/subnoise/models/morseformer/rnnt_phase11b.pt"
+        return MorseformerRnnt(path, parts[1] if len(parts) > 1 and parts[1] else "live")
     if kind == "deepfist":
         parts = rest.split(":")
         path = parts[0] or "/mnt/data/subnoise/models/deepfist-exp27/deepfist.onnx"
@@ -580,3 +584,26 @@ class DeepFistOnnx:
             if emit:
                 out.append(self._text(emit).replace("=", "\n").replace(",", "").replace(".", ""))
         return " ".join("".join(out).split())
+
+
+# ---- morseformer (sderhy): conformer + RNN-T, ported in subnoise/eval/morseformer_port.py ---------------------------
+class MorseformerRnnt:
+    """morseformer v0.6.4 `decode` as its CLI runs it: rnnt_phase11b with EMA weights, audio at 8 kHz, front end
+    centred on --freq (we pass the clip's detected pitch, as an operator sets it; their default is 600 Hz), streaming
+    offline decode (6 s windows, 2 s hop, central commit), greedy RNN-T with the preset's confidence/digit gates
+    (live: 0.6 / 0.9; contest: 0.5 / 0.8 with main's 100 Hz band-pass), format_output (BK -> =). No LM (the presets use none); the 'prose' word splitter is not used."""
+
+    def __init__(self, ckpt: str | Path = "/mnt/data/subnoise/models/morseformer/rnnt_phase11b.pt",
+                 preset: str = "live", threads: int = 2):
+        import torch
+        from subnoise.eval import morseformer_port as mp
+        torch.set_num_threads(threads)
+        self.mp = mp
+        self.model = mp.load_rnnt(ckpt)
+        self.conf, self.digit, self.bw = mp.PRESETS[preset]
+
+    def decode(self, audio: np.ndarray, fs: int, pitch: float | None = None) -> str:
+        x = audio if fs == 8000 else resample_fft(audio, fs, 8000)
+        tone = float(pitch) if pitch and 150 < pitch < 3800 else 600.0
+        return self.mp.decode_offline(self.model, np.asarray(x, np.float32), 8000, tone, conf=self.conf,
+                                      digit=self.digit, bandwidth=self.bw)

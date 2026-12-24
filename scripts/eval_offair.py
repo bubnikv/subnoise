@@ -103,7 +103,7 @@ def load_models(specs):
     out = {}
     for s in specs:
         name, path = s.split("=", 1)
-        if path.startswith(("deepcw:", "deepcwapp:", "cwformer:", "deepfist:")):
+        if path.startswith(("deepcw:", "deepcwapp:", "cwformer:", "deepfist:", "morseformer:")):
             out[name] = make(path)
             continue
         m = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)

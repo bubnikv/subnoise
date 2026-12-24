@@ -140,6 +140,46 @@ the clips are cropped at the first and last mark.
   `subnoise/eval/external.py` matches e04's decode_morse.py on 40/40 clips) is not better than narrow:
   test as cut 8.5 %, padded 9.3 %.
 
+### Foreign decoders on the same clips
+
+Each foreign decoder runs with its own front end and post-processing, ported from a pinned upstream commit
+(`subnoise/eval/external.py`, `subnoise/eval/morseformer_port.py`; pins and file sha256s in
+`subnoise/eval/external_versions.json`, `scripts/check_external_updates.py` reports upstream changes). Each adapter
+passed a gate against its upstream before scoring.
+
+| decoder (adapter spec) | architecture, size | gate | test as cut | test padded | SNR < 10 dB padded | ARRL practice |
+|---|---|---|---|---|---|---|
+| CWformer (`cwformer:`, web int8, streaming) | causal conformer CTC (12 × d256), ~20 M | its held-out "confirmation" set: 46 edits vs 53 published | **4.3 %** | **6.5 %** | 15.1 % | **0.2 %** |
+| DeepCW v2 narrow, e04 (`onnx:`) | conformer CTC, 0.2 M | parity with e04 | 7.9 % | 8.9 % | 16.4 % | |
+| DeepCW v2 standard (`deepcw:model.onnx`) | conformer CTC, 3.6 M | 40/40 clips = decode_morse.py | 8.5 % | 9.3 % | 15.6 % | 1.0 % |
+| DeepCW v1 (`deepcw:` v1 model) | conformer CTC, 3.6 M, v1 pipeline | 5/5 clips = v1 decode_morse.py | 8.5 % | 9.9 % | 17.3 % | |
+| DeepCW v2 web app (`deepcwapp:`) | narrow model, app's filter + segmenter | 34/40 same text as engine (expected) | 8.6 % | 9.8 % | 15.6 % | |
+| DeepFist (`deepfist::live`, `::offline`) | CNN + dilated TCN, CTC, 3.3 M | ARRL: 4.6 % vs README ~7 % | running | running | | 4.6 % (offline) |
+| morseformer (`morseformer:`, preset live) | conformer + RNN-T, 4.1 M | front end = direct filter to 1e-15; its bench texts keyed cleanly: 0.3-1.0 % vs published 0.9-1.7 % | 35.7 % | 20.8 % | 45.2 % | 28.6 % (≤ 30 WPM 2.0 %; 35 / 40 WPM 68 / 93 %) |
+| run8 (ours, width 128) | conformer CTC, 0.76 M | | 16.4 % | 7.5 % | **13.9 %** | |
+
+ARRL practice = the 11 current W1AW code-practice sessions (5-40 WPM, clean computer-sent audio), space-normalised
+CER against ARRL's transcript; it tests speed range, not weak signals.
+
+- **CWformer is the strongest decoder overall**, roughly half e04's errors as cut, and the candidate teacher for
+  annotating real recordings. Two caveats: noise padding costs it more than any other decoder (insertions), and
+  below 10 dB SNR padded our run8 beats it, so its false text on noise (characters per hour on empty band) must be
+  measured before its transcripts are trusted. Its training data may include cw-morse1's "original" pack
+  (7.7 % there vs 4.3 % overall, so no visible advantage).
+- **No DeepCW variant beats e04's narrow model on real air**: the 3.6 M standard model, v1 and the web app's
+  filter/segmenter all land at 8.5-8.6 % as cut.
+- **All foreign decoders handle tight cuts** (first character wrong in about 6 % of clips); ours lose 15-43 %
+  there, hence run15_edge.
+- morseformer was trained on 6 s windows and repeats characters on 1-2 s clips (`73` → `7773`); on continuous
+  clean 20 WPM text it copies exactly. It fails above its 16-28 WPM training range: ARRL 35 WPM 68 %, 40 WPM 93 %
+  CER (30 WPM 2.9 %), while slow speeds cost little (5-13 WPM 4-7 %). Its post-release contest preset (100 Hz front-end band-pass) is available as
+  `morseformer::contest`. On real air it is the weakest decoder by far, and not because of its settings or
+  the short clips: every 10th test clip, padded 1 s, presets live / contest / ungated 21.7 / 19.3 / 22.4 %; padded
+  3 s so that every clip fills its 6 s window, contest 20.0 % (weak signals, < 10 dB, 40 %).
+- **Longer noise around a clip hurts CWformer most** (every 10th test clip, padded 3 s per side): CWformer 8.6 %,
+  e04 8.8 %, run8 8.2 %; below 10 dB CWformer 18.7 % vs e04 and run8 15.3 %. Its lead as cut (4.3 %) comes from
+  clips with little noise; in long noise it adds false text. Measure that before using it as the annotator.
+
 ## Deployment: our weights on the fused C kernel
 
 `python -m subnoise.export_blob <checkpoint> <out.dcwn>` writes a checkpoint of the DeepCW narrow shape as
