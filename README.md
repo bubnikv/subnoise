@@ -40,7 +40,8 @@ denoising and more — with antenna-diversity support, trained on a realistic HF
   pinned sources (`ref/` submodules: `git submodule update --init --depth 1`); `docs/EXTERNAL_DECODERS.md` — the
   foreign decoders (CWformer vs DeepCW, compute, adapters, lessons); `docs/FALSE_TEXT.md` — false text: target,
   causes, plan; `docs/DECODING_POLICY.md` — language model and callsign prior (why not in the network);
-  `docs/STATION_CHANGE.md` — proposed station-change output; `docs/STATUS.md` — current state, running work, next steps.
+  `docs/STATION_CHANGE.md` — proposed station-change output; `docs/STATUS.md` — current state, running work, next steps; `docs/REAL_DATA_TRAINING.md` — proposed training
+  on real clips and distillation from CWformer.
 
 ```
 csim/build.sh                                                     # needs nanobind, libfftw3-dev

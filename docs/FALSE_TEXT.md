@@ -28,7 +28,16 @@ through their adapters):
 
 Metrics: call-shaped tokens (`CALL_RE`), exchange tokens (`EXCH_RE`), characters, share of segments with output.
 
-## First results (0.49 h; the 3.2 h run `runs/falsetext/v2` with simulator scenes was in progress)
+## Results (tables in docs/RESULTS.md)
+
+- 3.2 h set (`runs/falsetext/v2`) and cw-morse1's noise recordings (`runs/falsetext/noiserec`, `--noiserec`): no
+  decoder prints call-shaped strings on real noise; **ours print exchange-shaped digit groups (1-16 per hour,
+  e04 0)** and 5-10× e04's characters (noise recordings: e04 18, run8 90, run5a 178 per hour).
+- Simulator scenes by noise kind: **SSB splatter (ours 585-765 per hour, e04 0) and power-line noise (ours ~100,
+  e04 0)** are our specific weaknesses; RTTY/FT8 fools every decoder (ours least). Training has SSB only next to a
+  signal, never alone.
+
+### First small set (0.49 h)
 
 - Characters per hour on real receiver noise: CWformer 0, DeepCW v1 0, e04 10, DeepCW app 10, DeepCW standard 16,
   DeepFist 19, run12 26, run9b 42, run8 55, run5a 80, morseformer 206.
@@ -64,8 +73,8 @@ Metrics: call-shaped tokens (`CALL_RE`), exchange tokens (`EXCH_RE`), characters
 1. **Measure properly** (running): the 3.2 h set; add the strict short-group score and weak-signal CER beside it.
 2. **Free decode-time tests**: a gate on the CTC spike's own posterior; a gate on the SNR head.
 3. **Training runs**:
-   - (a) more noise: empty / noise-only windows 4 % → ~20 %, empty windows with every noise kind (impulses,
-     crackle, carriers, SSB, RTTY/FT8, radar), on top of run12's short messages;
+   - (a) more noise: empty / noise-only windows 4 % → ~20 %, empty windows with every noise kind, weighted toward
+     our measured weaknesses (SSB splatter, power line, impulses; RTTY/FT8 too), on top of run12's short messages;
    - (b) a frame-level "no character on noise" loss: on frames more than ~0.3 s from any mark of the copied
      station (the simulator knows), penalise probability of characters (blank and space allowed). For empty
      windows CTC already is −Σ log p(blank), so weighting empty windows up is the same idea;

@@ -18,6 +18,7 @@ file sha256s: `subnoise/eval/external_versions.json`; `scripts/check_external_up
 | `deepcwapp:<onnx>[:width][:pitch]` | DeepCW web app normal mode (9600 Hz STFT, click/bandwidth shift, streaming segmenter) | 34/40 same text as the engine (expected differences) |
 | `cwformer:[dir]` | CWformer field v5 web int8 receiver | held-out "confirmation" set: 46 edits vs 53 published |
 | `deepfist::live\|offline` | DeepFist exp27 (tci_decode live loop / eval_real_session offline) | ARRL practice 4.6 % vs README ~7 % |
+| `cwnet:[dir][:int8\|fp32]` | CW-Former v1 (parsimo2010/CWNet afdee4e, MIT; CWformer's synthetic-only predecessor): 16 kHz log-mel, 8 s windows every 4 s, greedy CTC, word-overlap merging | clean keyed text exact at 20-25 WPM; int8 vs fp32 same text on 24/40 real clips |
 | `morseformer:[ckpt][:live\|contest\|contest064\|conservative\|raw]` | morseformer v0.6.4 RNN-T (port: `subnoise/eval/morseformer_port.py`) | its bench texts 0.3-1.0 % vs published 0.9-1.7 % |
 
 ## CWformer vs DeepCW v2 narrow
@@ -51,4 +52,13 @@ the order of 140 cores. CWformer suits a single-station receiver or the slow ann
 - **morseformer** (conformer + RNN-T, 4.1 M, Apache): fails above its 16-28 WPM training range (ARRL 35/40 WPM:
   68/93 % CER), weakest on real air (20.8 % padded), false text in 95 % of noise segments. Its post-release contest
   preset uses a 100 Hz front-end filter. Not a teacher candidate.
+- **CW-Former v1** (parsimo2010/CWNet, March-April 2026, MIT): CWformer's own predecessor, trained only on
+  synthetic audio months before cw-morse1, so an uncontaminated check of how much of CWformer's lead on cw-morse1
+  is architecture/training vs having developed on its references. Offline (non-causal) conformer on a 40-bin mel
+  spectrogram (16 kHz, 200-1400 Hz), 8 s windows every 4 s merged by word overlap; that merging fails at slow speed
+  (ARRL 5-15 WPM 22-79 % CER, 20-40 WPM 0.9-7 %). The repository snapshot before cleanup (2730403) also holds an
+  event-based transformer, a hybrid decoder, a classical probabilistic-timing decoder with beam search + LM, a
+  57 KB design document on keying styles, and the three noise recordings cw-morse1 later published.
+- **Arsenic-er/cwformer**: an unrelated project with the same name (a text-level QSO-semantics classifier for a
+  game, "all rights reserved"); nothing to integrate.
 - **morsedesk**: evaluated, not integrated (docs/DECODING_POLICY.md).

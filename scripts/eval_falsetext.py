@@ -14,6 +14,8 @@ foreign decoders through their adapters):
 - real:     receiver noise from cw-morse1's held-out IQ masters (HDSDR 14046 kHz 2026-12-06, KC2LRC 2017-08-21):
             frequency slots where the dataset found no candidate signal window (any status) within +-400 Hz during
             the segment +-5 s, rendered like the clips (complex shift, |f| < 225 Hz, tone 700 Hz, 8 kHz).
+- noiserec: cw-morse1's three receiver-noise recordings (20 m day, 20 m night, 40 m day; 8 kHz, published as
+            noise beds), cut into 40 s segments.
 Weak signals the dataset's detector missed can remain in "real" slots, so real counts are an upper bound; the
 summary also reports them without segments where two decoders print the same 3 characters (likely a real signal).
 
@@ -53,6 +55,7 @@ MASTERS = {"HDSDR_20261206_170425Z_14046kHz_RF.wav": "0cc40ca0a4a8", "kc2lrc-201
 FS = 8000
 CALL_RE = re.compile(r"^(?:[A-Z0-9]{1,4}/)?(?:[A-Z]{1,2}|[A-Z][0-9]|[0-9][A-Z])[0-9]{1,4}[A-Z]{1,4}(?:/[A-Z0-9]{1,4})?$")
 EXCH_RE = re.compile(r"^(?:5NN[0-9]*|599[0-9]*|[0-9]{2,4})$")      # reports, zones, serials
+NOISE_RECS = ["5a66a1107a3b/noise_20m_day.wav", "4d52568e9db5/noise_20m_night.wav", "bfd8517f50d2/noise_40m_day.wav"]
 SIM_KINDS = ("none", "impulses", "carrier", "ssb", "fsk", "radar", "powerline")
 SEG = 40.0
 DEFAULT_MODELS = ["e04=onnx:ref/deepcw-engine/model_narrow.onnx", "run5a=checkpoints/run5a/best.pt",
@@ -142,8 +145,18 @@ def sim_segment(kind: str, rng) -> np.ndarray:
     return (0.05 * y / (np.sqrt(np.mean(y ** 2)) + 1e-12)).astype(np.float32)
 
 
-def segments(n_real: int, n_awgn: int, seed: int = 1, n_sim: int = 0):
+def segments(n_real: int, n_awgn: int, seed: int = 1, n_sim: int = 0, noiserec: bool = False):
     rng = np.random.default_rng(seed)
+    if noiserec:
+        import wave
+        for rel in NOISE_RECS:
+            with wave.open(str(CW / "originals" / rel)) as w:
+                assert w.getframerate() == FS and w.getnchannels() == 1
+                x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768.0
+            n = int(SEG * FS)
+            for k in range(len(x) // n):
+                seg = x[k * n:(k + 1) * n]
+                yield f"noiserec-{Path(rel).stem}-{k}", "noiserec", (0.05 * seg / (seg.std() + 1e-12)).astype(np.float32)
     srng = np.random.default_rng(seed + 1000)
     for i in range(n_sim):
         kind = SIM_KINDS[i % len(SIM_KINDS)]
@@ -187,7 +200,7 @@ def run(a):
     done = {json.loads(l)["seg"] for l in open(path)} if path.exists() else set()
     t0 = time.time()
     with open(path, "a") as fo:
-        for k, (sid, kind, x) in enumerate(segments(a.real, a.awgn, n_sim=a.sim)):
+        for k, (sid, kind, x) in enumerate(segments(a.real, a.awgn, n_sim=a.sim, noiserec=a.noiserec)):
             if sid in done:
                 continue
             pk = dw.spectrum_peaks(x, FS, 400, 1000, 1)
@@ -236,7 +249,7 @@ def summary(path, out_md=None):
             for m in models:
                 c, calls, ex = shaped(r["hyp"][m])
                 tot[(g, m)] += (calls, ex, c, c > 0)
-    kinds = [k for k in ("sim", "awgn450", "awgnwide", "real", "real-unflagged", "all") if sec[k]]
+    kinds = [k for k in ("sim", "noiserec", "awgn450", "awgnwide", "real", "real-unflagged", "all") if sec[k]]
     lines = [f"# False text on no-signal audio ({path})\n",
              "Per hour of input: call-shaped strings / exchange tokens (5NN, 599, 2-4 digits) / characters; "
              "share of 40 s segments with any output\n",
@@ -257,6 +270,7 @@ def main():
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
     ap.add_argument("--real", type=int, default=24, help="empty slots per IQ master")
     ap.add_argument("--awgn", type=int, default=8, help="segments of each white-noise kind")
+    ap.add_argument("--noiserec", action="store_true", help="add cw-morse1's three receiver-noise recordings")
     ap.add_argument("--sim", type=int, default=0, help="simulator no-target segments (noise kinds in turn)")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--out", default="runs/falsetext/v1")

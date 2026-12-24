@@ -124,5 +124,18 @@
     "licence": "Proprietary (pyproject); LMs from PD/CC sources (models/lm/LICENSES.md)",
     "adapter": "none: evaluated, not integrated (docs/DECODING_POLICY.md); local evaluation only, adapter would stay outside git",
     "gate": "n/a"
+  },
+  "cwnet-v1": {
+    "upstream": "github:parsimo2010/CWNet",
+    "ref": "main (last commit; repo superseded by CWformer)",
+    "commit": "afdee4eb74b1e00530ad1156446ef01c37fd9910",
+    "watch": "main",
+    "files": {
+      "deploy/cwformer_int8.onnx": "f7351658c25771e6ed36edd10997555b134c34087163dfcde37d2d74478e0f6d",
+      "deploy/cwformer_fp32.onnx": "99454b02548b7308a673b1ae6ee4428378229db79fa3e7037f986740bea75bb7"
+    },
+    "licence": "MIT",
+    "adapter": "cwnet:[dir][:int8|fp32] (deploy/inference_onnx.py: 16 kHz log-mel, 8 s windows / 4 s stride, greedy CTC, word-overlap merge)",
+    "gate": "clean keyed text exact at 20-25 WPM incl. window merging; int8 vs fp32 same text on 24/40 real clips; ARRL 11.5 % (slow speeds fail in its merging); 2026-12-24"
   }
 }

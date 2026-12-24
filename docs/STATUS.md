@@ -10,7 +10,9 @@ Goal (user): improve decoding as much as possible while staying comparable to De
 | CER padded 1 s | 8.9 % | **7.5 %** | 6.5 % |
 | CER padded 3 s (every 10th clip) | 8.8 % | **8.2 %** | 8.6 % |
 | CER < 10 dB, padded 3 s | 15.3 % | **15.3 %** | 18.7 % |
-| false characters / hour, real noise | 10 | 55 | **0** |
+| false characters / hour, real empty IQ slots | 6 | 37 | 1 |
+| exchange-shaped false tokens / hour, noise recordings | 0 | 10.8 | 0 |
+| callsigns copied exactly, padded 1 s | **93.3 %** | 92.7 % | 92.0 % |
 
 - Ahead of e04 when noise surrounds the signal and on weak signals; behind on tightly cut clips (first/last
   character; fix under test: run15_edge) and on false text (docs/FALSE_TEXT.md).
@@ -24,16 +26,19 @@ Goal (user): improve decoding as much as possible while staying comparable to De
 - Queue 5 (`runs/run14.sh`, `runs/queue5.log`), starts after queue 4: run15_edge (`--edge-prob 0.3`) with its
   off-air evaluation (test/validation, as cut and padded → `runs/offair/run15_*`), then coherent runs run14_c1
   (logpolar), run14_c2 (coherent bank 16), refs, run14_c1b, diversity baselines → `runs/night_report2.md`.
-- `runs/falsetext/v2`: 3.2 h false-text set (simulator scenes, real empty slots) on e04, CWformer, DeepCW v1/std,
-  run5a/run8/run9b/run12.
+- `runs/offair/test_{cut,pad1}_cwnet`: CW-Former v1 (CWformer's synthetic-only predecessor) on the test split,
+  int8 and fp32: the contamination check on CWformer.
 - OK1HRA downloads (labels lane, evaluation IQ hours at night 22:00-07:00, `/mnt/data/subnoise/download`).
 
 ## Next steps (agreed order)
 
 1. **False text** (docs/FALSE_TEXT.md): read the 3.2 h set (target: e04's rate on call/report-shaped strings);
    decode-time gates on spike posterior and SNR head; then training runs, one change each: more noise-only
-   windows (on top of run12), frame-level no-character loss on noise frames, labels without inaudible characters.
-   Minimum-risk fine-tuning only if needed.
+   windows weighted to our weaknesses (SSB splatter, power line; on top of run12), frame-level no-character loss on
+   noise frames, labels without inaudible characters. Minimum-risk fine-tuning only if needed.
+1b. **Real-air training** (docs/REAL_DATA_TRAINING.md, proposal for review): cw-morse1's reviewed train clips
+   mixed into the simulator stream (then their key-down marks as key-state targets), then sequence-level
+   distillation from CWformer on unlabelled cw-morse1 windows (filtered by confidence and agreement).
 2. **Morning**: queue 4/5 reports; run15_edge off-air result (does it fix first/last characters?).
 3. **Station-change head** (docs/STATION_CHANGE.md): design awaiting the user's review (esp. the ±10 Hz copied /
    ≥ 20 Hz ignored co-channel rule); then exchange scenes in both simulators, the head, spliced real evaluation.

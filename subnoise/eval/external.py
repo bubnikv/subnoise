@@ -137,6 +137,10 @@ def make(spec: str):
     """'deepcw:<onnx>[:native|tuned][:L,G,S]' (engine reference) | 'deepcwapp:<onnx>[:width][:pitch]' (the web
     app's normal mode) -> an adapter."""
     kind, _, rest = spec.partition(":")
+    if kind == "cwnet":
+        parts = rest.split(":")
+        return CWNetV1(parts[0] or "/mnt/data/subnoise/models/cwnet-v1/deploy",
+                       parts[1] if len(parts) > 1 and parts[1] else "int8")
     if kind == "morseformer":
         parts = rest.split(":")
         path = parts[0] or "/mnt/data/subnoise/models/morseformer/rnnt_phase11b.pt"
@@ -607,3 +611,106 @@ class MorseformerRnnt:
         tone = float(pitch) if pitch and 150 < pitch < 3800 else 600.0
         return self.mp.decode_offline(self.model, np.asarray(x, np.float32), 8000, tone, conf=self.conf,
                                       digit=self.digit, bandwidth=self.bw)
+
+
+# ---- CW-Former v1 (parsimo2010/CWNet, CWformer's predecessor) --------------------------------------------------------
+# Pinned: github.com/parsimo2010/CWNet afdee4eb74 (2026-04-16, MIT), deploy/{cwformer_int8,cwformer_fp32}.onnx,
+# deploy/mel_config.json, deploy/inference_onnx.py (MelComputer, greedy_ctc_decode, CWFormerONNX.decode_audio,
+# merge_all_windows). Synthetic training only, months before cw-morse1: an uncontaminated CWformer ancestor.
+CWNET_TOKENS = (["<blank>", " "] + [chr(c) for c in range(65, 91)] + [str(d) for d in range(10)] + list(".,?/(&=+")
+                + ["AR", "SK", "BT", "KN", "AS", "CT"])
+
+
+def cwnet_mel_filterbank(n_fft: int, sr: int, n_mels: int, f_min: float, f_max: float) -> np.ndarray:
+    mel = lambda hz: 2595.0 * np.log10(1.0 + hz / 700.0)                               # noqa: E731
+    hz = 700.0 * (10.0 ** (np.linspace(mel(f_min), mel(f_max), n_mels + 2) / 2595.0) - 1.0)
+    ff = np.linspace(0, sr / 2.0, n_fft // 2 + 1)
+    fb = np.zeros((n_mels, len(ff)), np.float32)
+    for i in range(n_mels):
+        lo, c, hi = hz[i], hz[i + 1], hz[i + 2]
+        fb[i] = np.clip(np.minimum((ff - lo) / max(c - lo, 1e-10), (hi - ff) / max(hi - c, 1e-10)), 0.0, None)
+    return fb
+
+
+def cwnet_merge_two(a: str, b: str) -> str:
+    """inference_onnx.merge_two_texts: word overlap (>= 60 % matching, longer overlap preferred, longer word kept),
+    else the longest common substring (>= 3 characters), else joined with a space."""
+    from difflib import SequenceMatcher
+    if not a:
+        return b
+    if not b:
+        return a
+    wa, wb = a.split(), b.split()
+    best_i, best = 0, 0.0
+    for i in range(1, min(len(wa), len(wb)) + 1):
+        m = sum(x == y for x, y in zip(wa[-i:], wb[:i]))
+        if m < 1:
+            continue
+        r = m / i
+        s = r + i / 10000.0
+        if s > best and r >= 0.6:
+            best, best_i = s, i
+    if best_i >= 1:
+        ov = [y if x == y else (x if len(x) > len(y) else y) for x, y in zip(wa[-best_i:], wb[:best_i])]
+        return " ".join(wa[:-best_i] + ov + wb[best_i:])
+    k = min(len(a), len(b))
+    tail, head = a[-k:], b[:k]
+    mt = SequenceMatcher(None, tail, head, autojunk=False).find_longest_match(0, len(tail), 0, len(head))
+    if mt.size >= 3:
+        return a[:len(a) - len(tail) + mt.a] + b[mt.b:]
+    return a + " " + b
+
+
+class CWNetV1:
+    """CW-Former v1 as deploy/inference_onnx.py decodes a file (CLI defaults): audio at 16 kHz, 8 s windows every
+    4 s (the last one if >= 2 s), log-mel (periodic Hann 400, hop 160, 40 mels 200-1400 Hz, centre zero pad) of
+    the window's real samples, greedy CTC per window, texts merged by word overlap. Clips <= 8 s: one window."""
+
+    def __init__(self, root: str | Path = "/mnt/data/subnoise/models/cwnet-v1/deploy", precision: str = "int8",
+                 threads: int = 2):
+        import onnxruntime as ort
+        root = Path(root)
+        cfg = json.loads((root / "mel_config.json").read_text())
+        self.sr, self.n_fft, self.hop = cfg["sample_rate"], cfg["n_fft"], cfg["hop_length"]
+        self.win = (0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(self.n_fft) / self.n_fft))).astype(np.float32)
+        self.fb = cwnet_mel_filterbank(self.n_fft, self.sr, cfg["n_mels"], cfg["f_min"], cfg["f_max"])
+        opt = ort.SessionOptions()
+        opt.intra_op_num_threads = threads
+        self.session = ort.InferenceSession(str(root / f"cwformer_{precision}.onnx"), opt,
+                                            providers=["CPUExecutionProvider"])
+
+    def mel(self, x: np.ndarray) -> np.ndarray:
+        p = np.pad(x, (self.n_fft // 2, self.n_fft // 2)).astype(np.float32)
+        n = (len(p) - self.n_fft) // self.hop + 1
+        fr = np.lib.stride_tricks.sliding_window_view(p, self.n_fft)[::self.hop][:n]
+        pw = np.abs(np.fft.rfft(fr * self.win, n=self.n_fft)) ** 2
+        return np.log(pw @ self.fb.T + 1e-6).astype(np.float32)
+
+    def _window(self, x: np.ndarray) -> str:
+        m = self.mel(x)
+        lp, tl = self.session.run(None, {"mel": m[None], "mel_lengths": np.array([len(m)], np.int64)})
+        idx = lp[:int(tl[0]), 0, :].argmax(-1)
+        out, prev = [], -1
+        for i in idx:
+            if i != prev and i != 0:
+                out.append(CWNET_TOKENS[int(i)])
+            prev = i
+        return "".join(out).strip()
+
+    def decode(self, audio: np.ndarray, fs: int, pitch: float | None = None) -> str:
+        x = resample_fft(np.asarray(audio, np.float32), fs, self.sr) if fs != self.sr else audio
+        W, S = 8 * self.sr, 4 * self.sr
+        if len(x) <= W:
+            return self._window(x)
+        texts, pos = [], 0
+        while pos < len(x):
+            chunk = x[pos:pos + W]
+            if len(chunk) < W // 4:
+                break
+            texts.append(self._window(chunk))
+            pos += S
+        res = texts[0]
+        for t in texts[1:]:
+            if t:
+                res = cwnet_merge_two(res, t)
+        return res.strip()

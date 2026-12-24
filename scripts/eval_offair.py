@@ -13,7 +13,8 @@ decoder trained with noise before the text its first character.
 
 Scoring: CER = Levenshtein(reference, hypothesis) / reference characters, both normalised to our 42-character
 alphabet (prosigns <BT> etc. and = + ( & - removed, spaces collapsed); first-character errors; groups by pack
-(the Parquet file's prefix), SNR in 250 Hz and speed.
+(the Parquet file's prefix), SNR (the dataset's, referenced to 250 Hz; ours elsewhere is 500 Hz, about 3 dB lower
+for white noise) and speed; callsigns copied exactly and wrong call-shaped strings (busted or invented).
 """
 from __future__ import annotations
 
@@ -103,7 +104,7 @@ def load_models(specs):
     out = {}
     for s in specs:
         name, path = s.split("=", 1)
-        if path.startswith(("deepcw:", "deepcwapp:", "cwformer:", "deepfist:", "morseformer:")):
+        if path.startswith(("deepcw:", "deepcwapp:", "cwformer:", "deepfist:", "morseformer:", "cwnet:")):
             out[name] = make(path)
             continue
         path, _, opts = path.partition("@")                  # @gate=0.5,silence (aux_heads models)
@@ -187,6 +188,21 @@ def summary(pred_path, out_md=None):
                                                    for m in models) + " |")
     lines.append("\nfirst character wrong or missing: " + ", ".join(f"{m} {100 * first[m] / max(1, len(rows)):.1f} %"
                                                                      for m in models))
+    # callsigns (eval_falsetext.CALL_RE): recall = reference calls copied exactly; wrong = call-shaped strings in
+    # the output that are not in the reference (busted or invented), per 100 reference calls
+    call_re = re.compile(r"^(?:[A-Z0-9]{1,4}/)?(?:[A-Z]{1,2}|[A-Z][0-9]|[0-9][A-Z])[0-9]{1,4}[A-Z]{1,4}"
+                         r"(?:/[A-Z0-9]{1,4})?$")
+    n_ref, hit, wrong = 0, collections.Counter(), collections.Counter()
+    for r in rows:
+        ref_calls = [t for t in norm(r["ref"]).split() if call_re.match(t)]
+        n_ref += len(ref_calls)
+        for m in models:
+            hyp = norm(r["hyp"][m]).split()
+            hit[m] += sum(c in hyp for c in ref_calls)
+            wrong[m] += sum(1 for t in hyp if call_re.match(t) and t not in ref_calls)
+    lines.append(f"\ncallsigns ({n_ref} in the references): copied exactly / wrong call-shaped strings per 100: " +
+                 ", ".join(f"{m} {100 * hit[m] / max(1, n_ref):.1f} % / {100 * wrong[m] / max(1, n_ref):.1f}"
+                           for m in models))
     text = "\n".join(lines)
     print(text)
     if out_md:
