@@ -73,3 +73,28 @@ def test_phase_and_selectivity_groups():
     sel = cs[("selectivity", "+30 Hz, +6 dB")]
     ov = render_over(sel, 1)
     assert sel.fixed_bin == 5 and ov.signal.std() > 1.5 * render_over(cs[("phase", "25 WPM, steady")], 1).signal.std()
+
+
+def test_diversity_overs_and_oracle_combining():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("eval_bench", Path(__file__).resolve().parents[1] / "scripts/eval_bench.py")
+    eb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eb)
+    cs = {(c.group, c.label): c for c in conditions()}
+    one = render_over(cs[("speed", "25 WPM")], 4)
+    for lab in ("25 WPM, steady", "25 WPM, flat 1 Hz"):
+        c = cs[("diversity", lab)]
+        ov = render_over(c, 4)
+        assert ov.signal.shape[0] == 2 and ov.noise.shape == ov.signal.shape and ov.gain.shape == ov.signal.shape
+        single = render_over(__import__("dataclasses").replace(c, n_ant=1), 4)
+        assert np.allclose(ov.signal[0], single.signal) and np.allclose(ov.noise[0], single.noise)
+    c = cs[("diversity", "25 WPM, steady")]
+    ov = render_over(c, 4)
+    S = stft_complex(ov.signal, WIDE)
+    g = ov.gain[:, ::48][:, :S.shape[-2]]
+    sig_mrc = np.abs(eb.combine(S, g, "oracle")).max()
+    assert abs(sig_mrc / np.abs(S[0]).max() - np.sqrt(2)) < 0.05          # coherent: +3 dB of amplitude^2
+    Nn = stft_complex(ov.noise, WIDE)
+    assert abs(np.std(eb.combine(Nn, g, "oracle")) / np.std(Nn[0]) - 1) < 0.05   # noise unchanged
+    assert one.ref  # the one-antenna groups are untouched (antenna 0 = n_ant 1)

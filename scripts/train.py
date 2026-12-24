@@ -99,6 +99,9 @@ def main():
     ap.add_argument("--coh-bank", type=int, default=0,
                     help="> 0: learned coherent integrators (C2, implies --input-repr linear): this many complex "
                          "FIRs along time, log1p|.| as input channels")
+    ap.add_argument("--phase-prob", type=float, default=0.0,
+                    help="share of training scenes whose target has phase impairments (keyed oscillator, "
+                         "oscillator wander, a frequency step): robustness of the coherent input")
     ap.add_argument("--short-prob", type=float, default=0.0,
                     help="share of training scenes whose target sends one short message (1-3 exchange pieces) "
                          "placed anywhere in the clip, with noise around it")
@@ -183,12 +186,13 @@ def main():
                                         depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
                                         difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob,
                                         p_pauses=args.pauses_prob, feat_norm=args.input_norm,
-                                        p_short=args.short_prob, feat_repr=args.input_repr)
+                                        p_short=args.short_prob, feat_repr=args.input_repr,
+                                        p_phase=args.phase_prob)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,
                          p_agc=args.agc_prob, p_pauses=args.pauses_prob, feature=feature,
-                         p_short=args.short_prob)
+                         p_short=args.short_prob, p_phase=args.phase_prob)
         loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,

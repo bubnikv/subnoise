@@ -17,6 +17,11 @@ random walks of 1 and 3 Hz (SD after 1 s), a 6 Hz frequency step mid-over.
 the same level and 6 dB stronger; the decoder's channel is centred on the target (fixed line bin), as a skimmer
 gives each signal its own.
 
+"diversity" (not in cw_bench; not in the default groups): two antennas (independent noise, fading correlated
+0.3, a fixed relative phase), SNR500 per antenna; eval_bench --combine chooses how a one-antenna model reads
+them: antenna 1 only, the power sum, or the oracle (maximal-ratio combining with the true gains, the ceiling
+of coherent combining).
+
 Not here yet: impulse, interference, impulse_repair and the false-text hours (they need the impulse
 and other-station generators), position / position_flat (they need the channelizer's passband).
 """
@@ -88,8 +93,13 @@ def conditions() -> list[Condition]:
         for db in (0, 6):
             c.append(Condition("selectivity", f"+{off} Hz, {db:+d} dB", wpm=25, offset_hz=0.0, fixed_bin=5,
                                qrm_offset_hz=float(off), qrm_db=float(db), snrs=SNR_MID, overs_scale=0.6))
+    for w, fade, lab in ((25, "none", "steady"), (25, "flat:1", "flat 1 Hz"), (25, "itu:poor", "ITU poor"),
+                         (25, "flat:3", "flat 3 Hz"), (12, "none", "steady"), (12, "flat:1", "flat 1 Hz")):
+        c.append(Condition("diversity", f"{w} WPM, {lab}", wpm=w, fade=fade, n_ant=2,
+                           snrs=SNR_AWGN if fade == "none" else SNR_FADE, overs_scale=0.6))
     return c
 
 
+ALL_GROUPS_EXTRA = ["diversity"]   # selectable, not run by default
 GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed", "pauses",
           "short", "phase", "selectivity"]

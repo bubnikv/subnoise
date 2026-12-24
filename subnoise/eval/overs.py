@@ -186,6 +186,8 @@ class Condition:
     qrm_db: float = 0.0              #   its level against the target
     qrm_wpm: float = 20.0
     fixed_bin: int | None = None     # the decoder's line bin, fixed (a channel centred on the target)
+    n_ant: int = 1                   # > 1: diversity, signal and noise [n_ant, n]; antenna 0 as with one
+    ant_corr: float = 0.3            #   the antennas' fading correlation (the training simulator's default)
     lead_s: float = 2.0              # compare.py: --lead 2 --tail 6
     tail_s: float = 6.0
     snrs: list[float] = field(default_factory=list)
@@ -217,6 +219,7 @@ class Over:
     noise: np.ndarray    # float32 [n], unit variance
     ref: str             # "VVV <payload>" (or the payload alone, Condition.vvv False)
     payload: str
+    gain: np.ndarray | None = None   # n_ant > 1: [n_ant, n] complex channel gain per antenna (oracle combining)
 
 
 def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
@@ -261,23 +264,36 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
         phase = phase + rng_p.uniform(0, 2 * np.pi, run_id.max() + 1)[run_id]
 
     paths = fade_paths(c.fade)
+    na = c.n_ant
+    rng_a = np.random.default_rng([15000, seed])      # the other antennas (antenna 0's draws unchanged)
+    theta = np.concatenate([[0.0], rng_a.uniform(0, 2 * np.pi, na - 1)])   # their fixed relative phases
+    rot = np.exp(1j * theta)
+    sig = np.zeros((na, n), np.complex128)
+    gain = np.zeros((na, n), np.complex128)
     if not paths:
-        s = env * np.exp(1j * phase)
+        sig[:] = rot[:, None] * (env * np.exp(1j * phase))[None]
+        gain[:] = rot[:, None]
     else:
-        s = np.zeros(n, np.complex128)
         for power, spread, delay_ms in paths:
-            g = gaussian_doppler_process(n, fs, spread, rng_ch).astype(np.complex128)
+            g0 = gaussian_doppler_process(n, fs, spread, rng_ch).astype(np.complex128)
+            gs = [g0] + [c.ant_corr * g0 + np.sqrt(1 - c.ant_corr ** 2) *
+                         gaussian_doppler_process(n, fs, spread, rng_a).astype(np.complex128) for _ in range(na - 1)]
             d = delay_ms * 1e-3 * fs
             kd = k - d
             env_d = np.interp(kd, k, env, left=0.0)
             ph_d = np.interp(kd, k, phase, left=0.0)
-            s += np.sqrt(power) * g * env_d * np.exp(1j * ph_d)
+            for a in range(na):
+                sig[a] += np.sqrt(power) * rot[a] * gs[a] * env_d * np.exp(1j * ph_d)
+                gain[a] += np.sqrt(power) * rot[a] * gs[a]
     if c.qrm_offset_hz is not None:                # a second station, steady, its own text and speed
         rng_q = np.random.default_rng([11000, seed])
         eq = envelope(payload_text(rng_q), c.qrm_wpm, c.jitter, float(rng_q.uniform(0.0, 3.0)), c.edge_ms, rng_q, fs)
         eq = np.pad(eq, (0, max(0, n - eq.size)))[:n]
         fq = CENTER_HZ + c.offset_hz + c.qrm_offset_hz
-        s = s + 10 ** (c.qrm_db / 20) * eq * np.exp(1j * (2 * np.pi * fq * k / fs + rng_q.uniform(0, 2 * np.pi)))
-    signal = s.real.astype(np.float32)
-    noise = rng_n.standard_normal(n).astype(np.float32)
-    return Over(signal, noise, ref, pay)
+        q = 10 ** (c.qrm_db / 20) * eq * np.exp(1j * (2 * np.pi * fq * k / fs + rng_q.uniform(0, 2 * np.pi)))
+        sig += np.exp(1j * np.concatenate([[0.0], rng_a.uniform(0, 2 * np.pi, na - 1)]))[:, None] * q[None]
+    noise = np.stack([rng_n.standard_normal(n)] + [np.random.default_rng([7000 + a, seed]).standard_normal(n)
+                                                   for a in range(1, na)]).astype(np.float32)
+    if na == 1:
+        return Over(sig[0].real.astype(np.float32), noise[0], ref, pay)
+    return Over(sig.real.astype(np.float32), noise, ref, pay, gain.astype(np.complex64))

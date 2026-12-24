@@ -25,7 +25,11 @@ denoising and more — with antenna-diversity support, trained on a realistic HF
   --edge-taper-s --attn-band` with `eval_bench.py --stream` (one pass, no windows; `subnoise/streaming.py`);
   `eval_bench.py --gap-rule silence` (word gaps from the key-state output) and its "short" group (single short
   transmissions in noise, with a strict score that counts false text); `scripts/night_report.py`
-  (the morning summary of a night queue).
+  (the morning summary of a night queue). Coherent input: `--input-repr logpolar`, `--coh-bank K`, with
+  `--phase-prob` (phase impairments in training); eval groups "phase", "selectivity" and (2 antennas, with
+  `--combine ant0|power|oracle`) "diversity", and `--scramble-phase`.
+- `scripts/decode_wav.py` — decode a real recording (any WAV) with a checkpoint: candidate pitches, stitched or
+  streaming decoding, timestamped text.
 - `docs/RESULTS.md` — training results against e04; `docs/HARDWARE.md` — hardware choice for training and skimming; `docs/REVIEW.md` — review of the reference
   projects; `docs/REFERENCES.md` — pinned sources (`ref/` submodules: `git submodule update --init --depth 1`).
 

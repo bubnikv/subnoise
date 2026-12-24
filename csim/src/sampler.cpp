@@ -254,6 +254,15 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         const double room = cfg.duration_s - estimate_duration(t.text, t.style) - 0.5;
         t.lead_s = rng.uniform(0.05, std::max(0.1, room));
     }
+    if (cfg.p_phase > 0 && rng.uniform() < cfg.p_phase) {   // phase impairments (scene.py)
+        const bool reset = rng.uniform() < 0.35, wander = rng.uniform() < 0.5, step = rng.uniform() < 0.3;
+        t.tx.phase_reset = reset;
+        if (wander || !(reset || step)) t.tx.phase_noise_hz = std::max(t.tx.phase_noise_hz, log_uniform(rng, 0.1, 3.0));
+        if (step) {
+            t.tx.step_hz = sign(rng) * rng.uniform(2.0, 8.0);
+            t.tx.step_t = rng.uniform(1.0, cfg.duration_s - 1.0);
+        }
+    }
     if (has(kCut)) {   // characters cut at either edge are not labelled
         t.fit = false;
         t.lead_s = rng.uniform(-3.0, 1.0);

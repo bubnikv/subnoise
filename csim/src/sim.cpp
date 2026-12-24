@@ -715,6 +715,8 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
         double f = st.pitch_hz + st.tx.drift_hz_s * (t - 0.5 * sc.duration_s);
         const size_t ki = static_cast<size_t>(i + pre);
         if (st.tx.chirp_hz != 0.0) f += st.tx.chirp_hz * std::exp(-k.keydown_age[ki] / (st.tx.chirp_tau_ms * 1e-3));
+        if (st.tx.step_hz != 0.0 && t >= st.tx.step_t) f += st.tx.step_hz;
+        if (st.tx.phase_reset && k.keydown_age[ki] == 0.0f) phase = rng.uniform(0, 2 * M_PI);
         if (st.tx.phase_noise_hz != 0.0) {
             pn += rng.normal() * pn_sd;
             f += pn;

@@ -24,6 +24,9 @@ class TxImpairments:
     drift_hz_s: float = 0.0  # linear frequency drift, Hz/s
     hum_depth: float = 0.0  # AM at 2x mains
     phase_noise_hz: float = 0.0
+    phase_reset: bool = False  # keyed oscillator: a random carrier phase at each key-down
+    step_hz: float = 0.0  # a frequency step from step_t (s) on (RIT, retune)
+    step_t: float = 0.0
 
 
 @dataclass
@@ -111,7 +114,12 @@ def render_station(st: Station, cfg: SceneConfig, rng: np.random.Generator) -> t
         f = f + st.tx.chirp_hz * np.exp(-age / (st.tx.chirp_tau_ms * 1e-3))
     if st.tx.phase_noise_hz:
         f = f + np.cumsum(rng.normal(0, st.tx.phase_noise_hz / np.sqrt(fs), n))
+    if st.tx.step_hz:
+        f = f + st.tx.step_hz * (t >= st.tx.step_t)
     phase = 2 * np.pi * np.cumsum(f) / fs + rng.uniform(0, 2 * np.pi)
+    if st.tx.phase_reset:
+        run = np.cumsum(age == 0)
+        phase = phase + rng.uniform(0, 2 * np.pi, int(run.max()) + 1)[run]
     if st.tx.hum_depth:
         env = env * (1 + st.tx.hum_depth * np.sin(2 * np.pi * 100 * t + rng.uniform(0, 6.3)))
     x = (env * np.exp(1j * phase)).astype(np.complex64)
@@ -238,7 +246,7 @@ def _impairment_count(rng: np.random.Generator, d: float) -> int:
 def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, duration_s: float = 12.0,
                         n_ant: int = 1, center_hz: float = 800.0, snr_range=SNR500_RANGE,
                         p_empty: float = P_EMPTY, force: set[str] | None = None, p_agc: float = P_AGC,
-                        p_pauses: float = 0.0, p_short: float = 0.0) -> SceneConfig:
+                        p_pauses: float = 0.0, p_short: float = 0.0, p_phase: float = 0.0) -> SceneConfig:
     """force: impairments to apply regardless of the draw (tests and diagnostics); p_agc: the share of
     scenes whose receiver has an AGC."""
     d = float(np.clip(difficulty, 0.0, 1.0))
@@ -266,6 +274,14 @@ def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, durat
         target.text = short_message(rng)
         room = duration_s - estimate_duration(target.text, target.style) - 0.5
         target.lead_s = float(rng.uniform(0.05, max(0.1, room)))
+    if p_phase > 0 and rng.random() < p_phase:  # phase impairments: keyed oscillator, wander, a frequency step
+        reset, wander, step = rng.random() < 0.35, rng.random() < 0.5, rng.random() < 0.3
+        target.tx.phase_reset = bool(reset)
+        if wander or not (reset or step):
+            target.tx.phase_noise_hz = max(target.tx.phase_noise_hz, float(np.exp(rng.uniform(np.log(0.1), np.log(3.0)))))
+        if step:
+            target.tx.step_hz = float(rng.choice([-1, 1]) * rng.uniform(2.0, 8.0))
+            target.tx.step_t = float(rng.uniform(1.0, duration_s - 1.0))
     if "cut" in kinds:  # characters cut at either edge are not labelled
         target.fit = False
         target.lead_s = float(rng.uniform(-3.0, 1.0))

@@ -250,6 +250,21 @@ def report(d: Path) -> str:
         L.append("\n*_scr: each frame's phase scrambled; a coherent model that uses the phase gets worse there.")
     else:
         L.append("no phase or selectivity results yet")
+
+    # ---- 7. diversity baselines
+    L.append("\n## 7. Diversity (2 antennas): SNR500 per antenna at 10 % CER (dB)\n")
+    dv = [f"{m}_div_{c}" for m in ("e04", "run5a", "run8") for c in ("ant0", "power", "oracle")]
+    dv = [n for n in dv if get(n)]
+    if dv:
+        conds = list(dict.fromkeys(k for n in dv for k in get(n)))
+        L.append("| condition | " + " | ".join(n.replace("_div_", " ") for n in dv) + " |")
+        L.append("|---|" + "---|" * len(dv))
+        for k in conds:
+            L.append(f"| {k[1]} | " + " | ".join(fmt(cross(get(n)[k]), ".1f") if k in get(n) else "·" for n in dv) + " |")
+        L.append("\nant0: antenna 1 alone; power: the power sum (no phase); oracle: maximal-ratio combining with the "
+                 "true gains (the ceiling a coherent diversity model aims at).")
+    else:
+        L.append("no diversity results yet")
     return "\n".join(L)
 
 

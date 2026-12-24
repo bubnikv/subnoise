@@ -23,7 +23,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from subnoise.eval.conditions import GROUPS, conditions  # noqa: E402
+from subnoise.eval.conditions import ALL_GROUPS_EXTRA, GROUPS, conditions  # noqa: E402
 from subnoise.eval.decoder import WIDE, Decoder, Stitch  # noqa: E402
 from subnoise.eval.stitch import StitchCfg  # noqa: E402
 from subnoise.eval.overs import render_over, snr500_amplitude  # noqa: E402
@@ -39,7 +39,23 @@ def render_job(job):
     ci, seed = job
     seed += SEED_BASE
     ov = render_over(CONDS[ci], seed)
-    return ci, seed, stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE), ov.payload, ov.ref
+    g = None
+    if ov.gain is not None:                         # per STFT frame (frame m is centred on sample 48 m)
+        g = ov.gain[:, ::WIDE.hop_length]
+    S, N = stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE)
+    return ci, seed, S, N, ov.payload, ov.ref, (g[:, :S.shape[-2]] if g is not None else None)
+
+
+def combine(z, g, how):
+    """Diversity overs [n_ant, T, 11] -> one [T, 11] for a one-antenna model."""
+    if z.ndim == 2:
+        return z
+    if how == "ant0":
+        return z[0]
+    if how == "power":                              # non-coherent: the magnitude of the summed power
+        return np.sqrt((np.abs(z) ** 2).sum(0)).astype(np.float32)
+    w = np.conj(g) / np.sqrt((np.abs(g) ** 2).sum(0, keepdims=True) + 1e-12)     # oracle MRC, unit noise gain
+    return (w[:, :, None] * z).sum(0).astype(np.complex64)
 
 
 def load_model(a):
@@ -71,7 +87,10 @@ def main():
     src.add_argument("--onnx")
     src.add_argument("--ckpt")
     ap.add_argument("--name", required=True)
-    ap.add_argument("--groups", nargs="+", default=GROUPS, choices=GROUPS)
+    ap.add_argument("--groups", nargs="+", default=GROUPS, choices=GROUPS + ALL_GROUPS_EXTRA)
+    ap.add_argument("--combine", choices=("ant0", "power", "oracle"), default="ant0",
+                    help="diversity overs: antenna 1 only, the power sum (non-coherent), or the oracle maximal-ratio "
+                         "combining with the true channel gains (the ceiling of coherent combining)")
     ap.add_argument("--overs", type=int, default=30, help="overs a point (scaled per group as compare.py)")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--stitch", type=float, nargs=3, default=(1.0, 2.0, 3.0), metavar=("L", "G", "S"),
@@ -99,20 +118,23 @@ def main():
     t0 = time.time()
     pending = collections.defaultdict(list)
     left = collections.Counter(ci for ci, _ in jobs)
-    for ci, seed, S, N, pay, ref in pool.imap_unordered(render_job, jobs, chunksize=2):
-        pending[ci].append((S, N, pay, ref))
+    for ci, seed, S, N, pay, ref, G in pool.imap_unordered(render_job, jobs, chunksize=2):
+        pending[ci].append((S, N, pay, ref, G))
         left[ci] -= 1
         if left[ci]:
             continue
         c = CONDS[ci]
         mags, meta = [], []
-        for n_ov, (S, N, pay, ref) in enumerate(pending.pop(ci)):
-            rot = (np.exp(1j * np.random.default_rng([13000, ci, n_ov]).uniform(0, 2 * np.pi, (S.shape[0], 1)))
+        for n_ov, (S, N, pay, ref, G) in enumerate(pending.pop(ci)):
+            rot = (np.exp(1j * np.random.default_rng([13000, ci, n_ov]).uniform(0, 2 * np.pi, (S.shape[-2], 1)))
                    .astype(np.complex64) if a.scramble_phase else None)
             for snr in c.snrs:
                 z = (snr500_amplitude(snr) * S + N).astype(np.complex64)
                 if rot is not None:
                     z = z * rot
+                z = combine(z, G, a.combine)
+                if not np.iscomplexobj(z) and dec.wants_complex:
+                    raise SystemExit("--combine power gives magnitudes: not for a coherent model")
                 mags.append(z if dec.wants_complex else np.abs(z).astype(np.float32))
                 meta.append((snr, pay, ref))
         for hyp, (snr, pay, ref) in zip(dec.decode_many(mags, [c.fixed_bin] * len(mags)), meta):

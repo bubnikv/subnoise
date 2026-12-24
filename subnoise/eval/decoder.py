@@ -27,6 +27,7 @@ from ..decode import greedy_decode
 from ..features import complex_features, normalize, running_normalize
 from .stitch import PosteriorStitcher, StitchCfg, StreamState
 
+FPS_OUT = 3200 / 96   # output frames a second
 WIDE = FeatureConfig(min_freq_hz=737.5, max_freq_hz=862.5)   # 11 bins, centre bin 5 = 800 Hz
 assert WIDE.n_bins == 11
 
@@ -205,6 +206,44 @@ class Decoder:
                     st.add_window(0, lp[n], True, kp[n].cpu().numpy() if kp is not None else None)
                     st.take(True)
                     out[i] = st.transcript
+        return out
+
+    @torch.no_grad()
+    def decode_timed(self, mag: np.ndarray, fixed_p: int | None = None, step_s: float = 3.0):
+        """One long over -> [(seconds, text appended)] as a live decoder would commit it: e04's stitcher step by
+        step, or (stream) the one-pass output fed to the stitcher's decoding in step_s chunks."""
+        cfg = self.stitch if isinstance(self.stitch, StitchCfg) else StitchCfg()
+        with_key = cfg.gap_rule == "silence"
+        out = []
+        if self.stream:
+            from ..streaming import stream_features, stream_forward
+            f = stream_features(mag, TileMaker(mag, "running").running, self.fps, fixed_p=fixed_p)
+            r = stream_forward(self.model, torch.from_numpy(f[None]).to(self.device), return_aux=with_key)
+            lp = (r[0] if with_key else r)[0].float().cpu().numpy()
+            kp = torch.sigmoid(r[1][0].float()).cpu().numpy() if with_key else None
+            st = PosteriorStitcher(cfg)
+            step = max(1, round(step_s * FPS_OUT))
+            for a in range(0, len(lp), step):
+                b = min(len(lp), a + step)
+                st.add_window(a, lp[a:b], b >= len(lp), kp[a:b] if kp is not None else None)
+                t = st.take(b >= len(lp))
+                if t:
+                    out.append((b / FPS_OUT, t))
+            return out
+        state = StreamState((mag.shape[0] - 1) * 48, cfg)
+        maker = TileMaker(mag, self.norm, self.repr, fixed_p)
+        while not state.done:
+            start, end, final = state.next_window()
+            a = 2 * start
+            b = min(mag.shape[0], a + 1 + (end - start * 96) // 48)
+            r = self._run([maker(a, b)], with_key)[0]
+            before = len(state.st.transcript)
+            if with_key:
+                state.feed(start, r[0], final, r[1])
+            else:
+                state.feed(start, r, final)
+            if len(state.st.transcript) > before:
+                out.append((end / 3200, state.st.transcript[before:]))
         return out
 
     def _decode_stream(self, mags: list[np.ndarray], fixed_p: list[int | None] | None = None) -> list[str]:

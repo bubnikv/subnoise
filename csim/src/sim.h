@@ -126,6 +126,8 @@ void features(const float *audio, size_t n, const FeatureCfg &f, float *out);
 
 struct Tx {                                // TxImpairments
     double chirp_hz = 0.0, chirp_tau_ms = 20.0, drift_hz_s = 0.0, hum_depth = 0.0, phase_noise_hz = 0.0;
+    bool phase_reset = false;              // keyed oscillator: a random carrier phase at each key-down
+    double step_hz = 0.0, step_t = 0.0;    // a frequency step of step_hz from step_t (s) on (RIT, retune)
 };
 
 struct Station {
