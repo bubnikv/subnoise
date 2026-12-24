@@ -677,6 +677,19 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
             while (!text.empty() && text.back() == ' ') text.pop_back();
             k = key_text(text, st.style, fs, rng, lead, sc.duration_s);
         }
+        if (!std::isnan(st.end_margin_s) && !k.spans.empty()) {   // end-edge clip: shift the keying to the end
+            const int64_t shift = n - static_cast<int64_t>(std::lround(st.end_margin_s * fs)) - k.spans.back().b;
+            if (shift > 0) {
+                const size_t L = k.envelope.size(), sh = static_cast<size_t>(std::min<int64_t>(shift, static_cast<int64_t>(L)));
+                k.envelope.insert(k.envelope.begin(), sh, 0.0f);
+                k.envelope.resize(L);
+                k.gate.insert(k.gate.begin(), sh, 0);
+                k.gate.resize(L);
+                k.keydown_age.insert(k.keydown_age.begin(), sh, 1e9f);
+                k.keydown_age.resize(L);
+                for (auto &sp : k.spans) { sp.a += shift; sp.b += shift; }
+            }
+        }
     }
     // the label: characters wholly inside the window, with the text's word spacing
     std::vector<size_t> char_pos;

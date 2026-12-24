@@ -39,6 +39,7 @@ class Station:
     tx: TxImpairments = field(default_factory=TxImpairments)
     lead_s: float = 0.5  # start of keying relative to window start; negative = started earlier
     fit: bool = True  # trim text so the whole message fits in the window
+    end_margin_s: float | None = None  # set (fit only): shift the text so its last mark ends this long before the end
     # If fit is False the transmission may run across both window edges; only characters
     # completely inside the window are labelled (partial characters at the edges are not).
 
@@ -98,6 +99,14 @@ def render_station(st: Station, cfg: SceneConfig, rng: np.random.Generator) -> t
         while k.spans and k.spans[-1][2] > end_limit:
             text = text[: len(text) - 1].rstrip()
             k = key_text(text, st.style, fs, rng, lead_s=lead, total_s=cfg.duration_s)
+    if st.fit and st.end_margin_s is not None and k.spans:   # end-edge clip: shift the keying to the window end
+        shift = n - int(round(st.end_margin_s * fs)) - k.spans[-1][2]
+        if shift > 0:
+            L = len(k.envelope)
+            sh = lambda a, fill: np.concatenate([np.full(min(shift, L), fill, a.dtype), a[:L - min(shift, L)]])
+            k.envelope, k.gate = sh(k.envelope, 0), sh(k.gate, 0)
+            k.keydown_age = sh(k.keydown_age, 1e9)
+            k.spans = [(c, a + shift, b + shift) for c, a, b in k.spans]
     env, age = k.envelope[pre:pre + n], k.keydown_age[pre:pre + n]
     # Label: characters entirely inside the window, with the original word spacing.
     char_pos = [i for i, c in enumerate(text) if c != " "]
@@ -246,7 +255,8 @@ def _impairment_count(rng: np.random.Generator, d: float) -> int:
 def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, duration_s: float = 12.0,
                         n_ant: int = 1, center_hz: float = 800.0, snr_range=SNR500_RANGE,
                         p_empty: float = P_EMPTY, force: set[str] | None = None, p_agc: float = P_AGC,
-                        p_pauses: float = 0.0, p_short: float = 0.0, p_phase: float = 0.0) -> SceneConfig:
+                        p_pauses: float = 0.0, p_short: float = 0.0, p_phase: float = 0.0,
+                        p_edge: float = 0.0) -> SceneConfig:
     """force: impairments to apply regardless of the draw (tests and diagnostics); p_agc: the share of
     scenes whose receiver has an AGC."""
     d = float(np.clip(difficulty, 0.0, 1.0))
@@ -274,6 +284,11 @@ def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, durat
         target.text = short_message(rng)
         room = duration_s - estimate_duration(target.text, target.style) - 0.5
         target.lead_s = float(rng.uniform(0.05, max(0.1, room)))
+    if p_edge > 0 and rng.random() < p_edge:  # clips cut tight: first mark at the start, or last mark at the end
+        if rng.random() < 0.5:
+            target.lead_s = float(rng.uniform(0.0, 0.03))
+        else:
+            target.end_margin_s = float(rng.uniform(0.0, 0.03))
     if p_phase > 0 and rng.random() < p_phase:  # phase impairments: keyed oscillator, wander, a frequency step
         reset, wander, step = rng.random() < 0.35, rng.random() < 0.5, rng.random() < 0.3
         target.tx.phase_reset = bool(reset)

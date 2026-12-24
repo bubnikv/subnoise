@@ -27,6 +27,7 @@ struct SamplerCfg {
     double p_agc = 0.0;                     // scenes whose receiver has an AGC (scene.py P_AGC)
     double p_pauses = 0.0;                  // scenes whose target pauses 1-6 s at some word gaps (scene.py)
     double p_short = 0.0;                   // scenes whose target sends one short message, noise around it
+    double p_edge = 0.0;                    // scenes whose target text starts (or ends) right at the window edge
     double p_phase = 0.0;                   // scenes whose target has phase impairments (keyed oscillator,
                                             // oscillator wander, a frequency step): coherent input's robustness
     int feat_norm = 0;                      // FeatureCfg::norm

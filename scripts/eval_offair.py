@@ -1,0 +1,205 @@
+"""Decode real off-air CW clips (cw-morse1 Parquet splits) with several models; per-clip predictions + summary.
+
+    python -I scripts/eval_offair.py --split test --pad 0 --out runs/offair/test_cut
+    python -I scripts/eval_offair.py --split test --pad 1 --out runs/offair/test_pad1
+    python -I scripts/eval_offair.py --split train --stride 10 --out runs/offair/train10_cut
+    python -I scripts/eval_offair.py --summary runs/offair/test_cut/predictions.jsonl
+
+Clips are 8 kHz mono with reviewed text (cw-morse1, held out by recording in test/validation). Each clip is read
+through decode_wav's front end: the pitch found automatically in 400-1000 Hz (MorseDecode's comparison rule), moved
+to 800 Hz, resampled to 3200 Hz, the 11-bin STFT, e04's stitcher. --pad adds that many seconds of the clip's own
+noise (its quietest 20 % of 20 ms frames) on both sides: the clips are cropped at the first mark, which costs a
+decoder trained with noise before the text its first character.
+
+Scoring: CER = Levenshtein(reference, hypothesis) / reference characters, both normalised to our 42-character
+alphabet (prosigns <BT> etc. and = + ( & - removed, spaces collapsed); first-character errors; groups by pack
+(the Parquet file's prefix), SNR in 250 Hz and speed.
+"""
+from __future__ import annotations
+
+import os
+
+for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):   # before numpy: keep BLAS off the
+    os.environ.setdefault(_v, "2")                                         # training's simulator cores
+
+import argparse
+import collections
+import glob
+import io
+import json
+import os
+import re
+import sys
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+import decode_wav as dw  # noqa: E402
+from subnoise.config import CHARS  # noqa: E402
+from subnoise.eval.decoder import WIDE, Decoder  # noqa: E402
+from subnoise.eval.score import lev  # noqa: E402
+from subnoise.eval.stitch import StitchCfg  # noqa: E402
+from subnoise.features import stft_complex  # noqa: E402
+
+DATA = Path("/mnt/data/subnoise/cw-morse1/clips")
+OK = set(CHARS)
+DEFAULT_MODELS = ["e04=onnx:ref/deepcw-engine/model_narrow.onnx", "run5a=checkpoints/run5a/best.pt",
+                  "run7=checkpoints/run7/best.pt", "run8=checkpoints/run8/best.pt", "run9b=checkpoints/run9b/best.pt",
+                  "run12=checkpoints/run12/best.pt"]
+
+
+def norm(s: str) -> str:
+    s = re.sub(r"<[^>]+>", " ", (s or "").upper())
+    return " ".join("".join(ch for ch in s if ch in OK).split())
+
+
+def clips(split: str, limit: int | None, stride: int = 1):
+    import pyarrow.parquet as pq
+    cols = ["clip_id", "source_id", "recording", "text", "verified", "wav_bytes", "snr_250hz_db", "character_wpm",
+            "tone_hz"]
+    n = k = 0
+    for f in sorted(glob.glob(str(DATA / split / "*.parquet"))):
+        pack = Path(f).name.split("__")[0]
+        for batch in pq.ParquetFile(f).iter_batches(batch_size=64, columns=cols):
+            for r in batch.to_pylist():
+                if not r["verified"] or not norm(r["text"]):
+                    continue
+                k += 1
+                if (k - 1) % stride:
+                    continue
+                r["pack"] = pack
+                yield r
+                n += 1
+                if limit and n >= limit:
+                    return
+
+
+def read_wav(b: bytes) -> tuple[np.ndarray, int]:
+    with wave.open(io.BytesIO(b)) as w:
+        fs, ch, sw = w.getframerate(), w.getnchannels(), w.getsampwidth()
+        x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768.0
+    return x.reshape(-1, ch)[:, 0], fs
+
+
+def pad_noise(x: np.ndarray, fs: int, seconds: float, seed: int) -> np.ndarray:
+    if seconds <= 0:
+        return x
+    fr = x[: len(x) // (fs // 50) * (fs // 50)].reshape(-1, fs // 50)
+    lvl = float(np.sqrt(np.percentile((fr ** 2).mean(1), 20))) if len(fr) else 1e-3
+    rng = np.random.default_rng(seed)
+    n = int(seconds * fs)
+    return np.concatenate([rng.normal(0, lvl, n), x, rng.normal(0, lvl, n)]).astype(np.float32)
+
+
+def load_models(specs):
+    """name=checkpoint.pt | name=onnx:narrow.onnx (our tile decoder) | name=deepcw:model.onnx[:mode][:L,G,S] (an
+    external adapter, subnoise.eval.external: it reads the raw clip audio its own way)."""
+    from subnoise.eval.external import make
+    out = {}
+    for s in specs:
+        name, path = s.split("=", 1)
+        if path.startswith("deepcw:"):
+            out[name] = make(path)
+            continue
+        m = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)
+        out[name] = Decoder(m.eval(), device="cpu", stitch=StitchCfg())
+    return out
+
+
+def run(a):
+    import torch
+    torch.set_num_threads(a.threads)
+    os.makedirs(a.out, exist_ok=True)
+    decs = load_models(a.models)
+    done = set()
+    pred_path = Path(a.out) / "predictions.jsonl"
+    if pred_path.exists():                                   # resume
+        done = {json.loads(l)["clip_id"] for l in open(pred_path)}
+    t0 = time.time()
+    with open(pred_path, "a") as fo:
+        for i, r in enumerate(clips(a.split, a.limit, a.stride)):
+            if r["clip_id"] in done:
+                continue
+            x, fs = read_wav(r["wav_bytes"])
+            x = pad_noise(x, fs, a.pad, i)
+            pk = dw.spectrum_peaks(x, fs, 400, 1000, 1)
+            pitch = pk[0][0] if pk else 700.0
+            z = stft_complex(dw.to_tile_rate(x, fs, pitch), WIDE)
+            mag = np.abs(z).astype(np.float32)
+            hyp = {}
+            for name, d in decs.items():
+                if isinstance(d, Decoder):
+                    hyp[name] = "".join(t for _, t in d.decode_timed(z if d.wants_complex else mag))
+                else:
+                    hyp[name] = d.decode(x, fs, pitch)
+            fo.write(json.dumps({"clip_id": r["clip_id"], "pack": r["pack"], "recording": r["recording"],
+                                 "snr": r["snr_250hz_db"], "wpm": r["character_wpm"], "tone": r["tone_hz"],
+                                 "pitch": round(pitch, 1), "ref": r["text"], "hyp": hyp}) + "\n")
+            if (i + 1) % 200 == 0:
+                fo.flush()
+                print(f"{i + 1} clips, {time.time() - t0:.0f} s", flush=True)
+    summary(pred_path, Path(a.out) / "summary.md")
+
+
+def summary(pred_path, out_md=None):
+    rows = [json.loads(l) for l in open(pred_path)]
+    models = list(rows[0]["hyp"]) if rows else []
+
+    def bins(r):
+        s = r["snr"]
+        w = r["wpm"] or 0
+        return {"all": "all", "pack": r["pack"],
+                "snr": "SNR<10" if s is not None and s < 10 else "SNR10-20" if s is not None and s < 20 else "SNR>=20",
+                "wpm": "<20 WPM" if w < 20 else "20-30 WPM" if w < 30 else ">=30 WPM"}
+    tot = collections.defaultdict(lambda: [0, 0])
+    first = collections.Counter()
+    for r in rows:
+        ref = norm(r["ref"])
+        b = bins(r)
+        for m in models:
+            h = norm(r["hyp"][m])
+            e = lev(ref, h)
+            for k, v in b.items():
+                t = tot[(k, v, m)]
+                t[0] += len(ref)
+                t[1] += e
+            first[m] += int(not h or h[0] != ref[0])
+    lines = [f"# Off-air CER, {len(rows)} clips ({pred_path})\n",
+             "| group | chars | " + " | ".join(models) + " |", "|---|---|" + "---|" * len(models)]
+    keys = sorted({(k, v) for k, v, _ in tot}, key=lambda kv: (["all", "snr", "wpm", "pack"].index(kv[0]), kv[1]))
+    for k, v in keys:
+        n = tot[(k, v, models[0])][0]
+        lines.append(f"| {v} | {n} | " + " | ".join(f"{100 * tot[(k, v, m)][1] / max(1, tot[(k, v, m)][0]):.1f} %"
+                                                   for m in models) + " |")
+    lines.append("\nfirst character wrong or missing: " + ", ".join(f"{m} {100 * first[m] / max(1, len(rows)):.1f} %"
+                                                                     for m in models))
+    text = "\n".join(lines)
+    print(text)
+    if out_md:
+        Path(out_md).write_text(text + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--split", default="test", choices=("test", "validation", "train", "guard", "original_holdout"))
+    ap.add_argument("--pad", type=float, default=0.0, help="seconds of the clip's own noise on both sides")
+    ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS, help="name=checkpoint.pt or name=onnx:path")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--stride", type=int, default=1, help="every Nth verified clip (a deterministic subsample)")
+    ap.add_argument("--threads", type=int, default=3)
+    ap.add_argument("--out", default="runs/offair/test_cut")
+    ap.add_argument("--summary", help="only summarise an existing predictions.jsonl")
+    a = ap.parse_args()
+    if a.summary:
+        summary(a.summary)
+    else:
+        run(a)
+
+
+if __name__ == "__main__":
+    main()

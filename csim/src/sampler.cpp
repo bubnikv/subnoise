@@ -254,6 +254,10 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         const double room = cfg.duration_s - estimate_duration(t.text, t.style) - 0.5;
         t.lead_s = rng.uniform(0.05, std::max(0.1, room));
     }
+    if (cfg.p_edge > 0 && rng.uniform() < cfg.p_edge) {   // clips cut tight: the first mark at the start, or the
+        if (rng.uniform() < 0.5) t.lead_s = rng.uniform(0.0, 0.03);         // last mark at the end of the window
+        else t.end_margin_s = rng.uniform(0.0, 0.03);
+    }
     if (cfg.p_phase > 0 && rng.uniform() < cfg.p_phase) {   // phase impairments (scene.py)
         const bool reset = rng.uniform() < 0.35, wander = rng.uniform() < 0.5, step = rng.uniform() < 0.3;
         t.tx.phase_reset = reset;

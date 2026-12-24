@@ -33,6 +33,7 @@ CHANGES = {
     "width 128 (B)": ["run8", "run8b"],
     "B1 running norm (B)": ["run9", "run9b"],
     "short messages (A)": ["run12"],
+    "clips cut tight at an edge (A)": ["run15_edge"],
     "streaming, all pieces (B)": ["run13_s4"],
     "band attention 3 s / 0.5 s (B)": ["run13_s3"],
     "relative position bias (B)": ["run13_s2a"],

@@ -99,6 +99,7 @@ Station station_from(const nb::dict &t) {
     st.tx.hum_depth = get(tx, "hum_depth", 0.0);
     st.tx.phase_noise_hz = get(tx, "phase_noise_hz", 0.0);
     st.tx.phase_reset = get(tx, "phase_reset", false);
+    if (t.contains("end_margin_s") && !t["end_margin_s"].is_none()) st.end_margin_s = nb::cast<double>(t["end_margin_s"]);
     st.tx.step_hz = get(tx, "step_hz", 0.0);
     st.tx.step_t = get(tx, "step_t", 0.0);
     return st;
@@ -308,7 +309,7 @@ NB_MODULE(_csim, m) {
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
                             double p_agc, double p_pauses, int feat_norm, double p_short, int feat_repr,
-                            double p_phase) {
+                            double p_phase, double p_edge) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -322,12 +323,14 @@ NB_MODULE(_csim, m) {
             cfg.p_short = p_short;
             cfg.feat_repr = feat_repr;
             cfg.p_phase = p_phase;
+            cfg.p_edge = p_edge;
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
            nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0,
            nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0, nb::arg("p_short") = 0.0,
-           nb::arg("feat_repr") = 0, nb::arg("p_phase") = 0.0)
+           nb::arg("feat_repr") = 0, nb::arg("p_phase") = 0.0,
+           nb::arg("p_edge") = 0.0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

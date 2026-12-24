@@ -112,6 +112,34 @@ the mean. Verdicts use 0.2 dB.
   fine to +60 dB, and noise-level changes inside a window cost only the SNR they imply. **Low-level
   quantisation** (noise below 1–2 LSB of a fixed-point stream) fails for e04 and ours alike.
 
+## Off-air evaluation (real recordings)
+
+`scripts/eval_offair.py` decodes the reviewed off-air clips of the cw-morse1 dataset (Hugging Face
+parsimo2010/cw-morse1, 8 kHz mono, held out by recording) with each model: the pitch found automatically in 400-1000 Hz,
+our front end, e04's stitcher. CER = Levenshtein / reference characters, both normalised to our 42-character
+alphabet. None of these clips trained e04 or our models. "Padded" adds 1 s of each clip's own noise on both sides:
+the clips are cropped at the first and last mark.
+
+| CER | clips / chars | e04 narrow | run5a | run7 dropout 0 | run8 width 128 | run9b B1 | run12 short msgs |
+|---|---|---|---|---|---|---|---|
+| test (3 recordings), as cut | 5,556 / 38k | **7.9 %** | 12.7 | 15.6 | 16.4 | 10.5 | 16.1 |
+| test, padded | | 8.9 % | 8.4 | 7.8 | **7.5** | 9.3 | 7.7 |
+| validation (15 recordings), as cut | 5,198 / 30k | **8.0 %** | 13.2 | 15.5 | 16.4 | 10.4 | 17.4 |
+| validation, padded | | 9.4 % | 8.7 | 8.6 | **7.4** | 9.8 | 7.9 |
+| train split every 10th (~40 recordings), as cut | ~12.5k / 67k | **7.8 %** | 13.0 | 18.2 | 16.5 | 10.7 | 15.9 |
+| train split every 10th, padded | | 9.1 % | 9.2 | 8.7 | **7.8** | 11.8 | 8.1 |
+
+- **Padded, the simulator's ranking holds on real air**: width 128 is best (about 15-20 % fewer errors than e04),
+  short messages and dropout 0 help, B1 is the weakest of ours. Weak signals (SNR250 < 10 dB, test): run8 13.9 %
+  vs e04 16.4 %.
+- **As cut, ours lose**: they miss the first and the last character (validation, as cut: first character wrong
+  in 15-38 % of clips, last in 21-29 %, against 5 % for e04). Our training always had ≥ 50 ms of noise before the
+  first mark and ≥ 150 ms after the last; e04 evidently saw tight cuts. A skimmer channel that opens when a signal
+  appears starts exactly so. Fix under test: `--edge-prob` (run15_edge).
+- **e04's own DeepCW standard model** (model.onnx, 3.6 M parameters, 400-1200 Hz; the adapter in
+  `subnoise/eval/external.py` matches e04's decode_morse.py on 40/40 clips) is not better than narrow:
+  test as cut 8.5 %, padded 9.3 %.
+
 ## Deployment: our weights on the fused C kernel
 
 `python -m subnoise.export_blob <checkpoint> <out.dcwn>` writes a checkpoint of the DeepCW narrow shape as

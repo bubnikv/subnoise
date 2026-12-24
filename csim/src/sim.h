@@ -135,6 +135,8 @@ struct Station {
     bool random_trim = false;              // fit_text may drop words from the start (a random message)
     bool fit = true;
     double lead_s = 0.5, pitch_hz = 800.0, snr_db = 20.0;
+    double end_margin_s = kNaN;            // set (fit only): the text is shifted so its last mark ends this long
+                                           // before the window's end (a clip cut tight at its end)
     Style style;
     Channel channel;
     Tx tx;
