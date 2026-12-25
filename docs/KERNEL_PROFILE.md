@@ -1,0 +1,86 @@
+# Profiling the C kernels on real air (2026-12-25)
+
+All four CPU kernels on the same real-air input, timed by hardware counters, then the streaming kernel optimised
+until its instruction count per multiply-add matched e04's kernel.
+
+## Method
+
+- **Input** (`scripts/kernel_bench_data.py`): 120 of OK1HRA's CQ WW 2026 contest snippets (48 min of one-station
+  channels, real IQ rendered to 8 kHz). For e04: the exact tiles e04's stitcher feeds the window kernel, recorded
+  while e04's reference model decodes (1,080 tiles, mostly 400 frames = 6 s; **1.96 tile frames per audio frame**).
+  For the streaming kernels: the 3-bin magnitude stream at the station's line (they normalise it themselves).
+- **Harness** (`engine/kernel/bench/kbench.c`): loads a kernel library by path, runs the whole set, counts user-space
+  cycles and instructions with `perf_event_open` plus thread CPU time; best of N. `engine/kernel/bench/ab.sh`
+  interleaves two builds and checks their outputs against each other.
+- **Pin to the P-cores** (`taskset -c 0-11` on the i5-13400). The CPU is hybrid: generic hardware counters count on
+  the P-core PMU only, so a thread that migrates to an E-core (CPUs 12-15) is partly not counted. Unpinned runs
+  undercounted by a random fraction (same build: 2.82 vs 3.43 M instructions); pinned, instruction counts are
+  exact and repeatable.
+- **The machine was fully loaded** (training + evaluations, load ~20 on 16 threads). Instructions are exact and
+  load-independent; cycles vary ±10-15 % between runs of the same build and carry cache effects of the load; CPU
+  milliseconds below are at that load. Re-run `ab.sh` on a quiet machine before relying on cycle differences
+  under ~15 %.
+- **Weights:** e04's own blob (written by `engine/tools/deepcw_narrow_extract.py`, sha256 pin `253ffb73…` matches);
+  d64 streaming = run13_s4 (trained); d96 / d128 = random weights in the M1 shapes (the cost does not depend on the
+  values; no trained d96 / d128 streaming model exists yet).
+
+## Result (per second of audio on one channel, P-core, loaded machine)
+
+| kernel | multiply-adds | instructions | cycles | instructions per MAC | CPU ms (loaded) |
+|---|---|---|---|---|---|
+| **e04 window kernel** (SDRIAK, unchanged) | 17.6 M | **6.20 M** | **2.20-2.46 M** | 0.35 | 0.57-0.69 |
+| d64 streaming, before | 8.0 M | 5.85 M | 2.49-2.67 M | 0.73 | 0.68-0.82 |
+| **d64 streaming, now** | 8.0 M | **3.31 M** | **1.36-1.45 M** | 0.41 | 0.38-0.41 |
+| d96 streaming, before | 16.2 M | 8.77 M | 4.22-4.35 M | 0.54 | 1.07-1.20 |
+| **d96 streaming, now** | 16.2 M | **5.73 M** | **2.30-2.34 M** | 0.35 | 0.62-0.82 |
+| d128 streaming, before | 27.8 M | 12.59 M | 7.22-7.95 M | 0.45 | 1.95-2.22 |
+| **d128 streaming, now** | 27.8 M | **8.94 M** | **4.08-4.11 M** | 0.32 | 1.04-1.32 |
+
+Relative to e04 (cycles): **d64 ≈ 0.6x, d96 ≈ 1.0x, d128 ≈ 1.8x**. e04's ~0.6 ms per channel-second (IonoSpotter's
+own figure) is reproduced pinned. Outputs of the optimised kernel vs the previous build on all 96,120 real
+frames: top class identical everywhere; log-probs within 2.4e-4 (d64, trained weights) and 1.4e-6 (d96 / d128);
+the 8 parity tests against PyTorch pass for the optimised, portable and scalar builds.
+
+So: d96 streaming now costs about what e04 costs (within the noise), not less; d64 costs ~60 %. An earlier note
+that d96 was 15-30 % under e04 came from wall-clock timing on the loaded machine and is withdrawn.
+
+## What was slow, and what changed (streaming kernel, `engine/kernel/stream/dcws.c`)
+
+Profiles with `perf record` / `perf annotate` on debug-info builds of the same flags:
+
+| finding | share before | change |
+|---|---|---|
+| a pass's last GEMM rows (16 = 6 + 6 + 4) fell to a single-row loop with 2 FMA chains (~4 cycles per row and k vs ~1.25) | about half of GEMM time | micro-kernels for every row count 1-6, each with 8-12 FMA chains |
+| front-end convolutions: scalar per-tap loops with a 64-bit division per ring access | ~11 % (d64) | two im2col products with expanded weights (one GEMM each) |
+| ring index `t % cap` (integer division) everywhere | ~5 % | Lemire's fastmod |
+| attention: bias filled by a clipped scalar loop; 8-key tail with one FMA chain; every query reloading its keys | ~15 % | blocks of 3-6 queries of one head over their common key window, bias read in place, padded keys masked, values in registers |
+| running normalisation: two quickselects over 600 values every 8 frames (unpredictable branches) | 5-8 % | a sorted sliding window (exact: the same multiset), branchless binary search |
+| libmvec `expf` calls in SiLU / GLU / softmax | ~5 % | inline Cephes polynomial (as SDRIAK's kernel), rcp + Newton for the sigmoid |
+| keys written transposed with a stride of 2 K floats per frame | ~2 % | per dimension a run of the pass's frames |
+| GEMM k loop | — | unrolled 4x (fewer loop instructions) |
+
+Tried, no gain measurable on the loaded machine (kept off): weight panels outer in the GEMM (in, harmless), larger
+passes (MAXP 32, block 64: −1 % instructions), several channels per call (4 / 8: −2 % instructions, cycles within
+noise; channel state then exceeds L2). To re-check on a quiet machine: the d96 / d128 weights (1.9 / 3.3 MB) do not
+fit a P-core's 1.25 MB L2, so batching rows across channels may pay off there.
+
+## e04's window kernel (SDRIAK `deepcw_narrow_kernel.inc`)
+
+Already efficient: IPC 2.8, 0.35 instructions per MAC; 35 % attention (full over each 6 s window), 49 % GEMM in
+6x16 tiles with templated tails, 1.5 % front end. Its large cost is structural: the stitcher computes every frame
+1.96 times, and with full attention and window normalisation nothing can be reused between windows. Loop unrolling
+(`-funroll-loops`) cut its instructions 5 % with bit-identical output but no cycle gain (FMA-bound): not worth a
+change to SDRIAK. Its numerics are pinned (front end bit-exact to ONNX Runtime, encoder to rounding), so no
+reordering was attempted.
+
+## Reproduce
+
+```sh
+python -I scripts/kernel_bench_data.py --n 120 --out /mnt/data/subnoise/derived/kbench   # inputs (local data)
+python -I engine/tools/deepcw_narrow_extract.py ref/deepcw-engine/model_narrow.onnx /mnt/data/subnoise/derived/kbench/e04.fused
+engine/kernel/build.sh && engine/kernel/stream/build.sh
+cc -O2 -o engine/kernel/build/kbench engine/kernel/bench/kbench.c -ldl
+taskset -c 0-11 engine/kernel/build/kbench e04 engine/kernel/build/libdcwn.so <e04.fused> <tiles.bin> --reps 5
+taskset -c 0-11 engine/kernel/build/kbench stream engine/kernel/build/libdcws.so <d96.dcws> <mags.bin> --reps 5
+engine/kernel/bench/ab.sh stream <libA.so> <libB.so> <blob.dcws>      # A/B with output parity
+```

@@ -1,16 +1,19 @@
 /* Streaming kernel for a stream-ready narrow conformer (docs/STREAMING_KERNEL.md), optimised.
  *
  * Same results as the scalar reference dcws_ref.c (and one PyTorch pass over the whole stream), restructured for
- * throughput:
- *  - many channels per call (dcws_push_multi): every position-independent step (projections, FFNs, q/k/v, GLU,
- *    output head: ~80 % of the multiply-adds) runs as ONE GEMM over the ready frames of all channels;
- *  - GEMM micro-kernels 6 rows x 16 columns: AVX2+FMA, NEON, or portable C (chosen at compile time);
- *  - attention (per channel, over its key/value history) and the depthwise convolution vectorised over the
- *    head / channel dimension;
+ * throughput (profiled on real air: engine/kernel/bench/kbench.c, docs/KERNEL_PROFILE.md):
+ *  - many channels per call (dcws_push_multi): every position-independent step (front-end convolutions as im2col
+ *    products, projections, FFNs, q/k/v, GLU, output head) runs as ONE GEMM over the ready frames of all channels;
+ *  - GEMM micro-kernels for every row count 1..6, each with enough columns for 8-12 independent FMA chains
+ *    (AVX2+FMA; NEON 6x16; portable C), so a pass's last rows do not fall back to a latency-bound loop;
+ *  - attention in blocks of consecutive queries of one head over their common key window (keys transposed in a
+ *    doubled ring: contiguous, no modulo), the relative bias read in place, values accumulated in registers;
+ *  - the depthwise convolution vectorised over channels; exponentials by an inline Cephes polynomial (AVX2);
  *  - the running input normalisation in C (exactly features.running_normalize: q90 level and q20 floor of the
  *    trailing 3 s by selection, recomputed every 8 frames; the first second uses the first second);
- *  - bounded state: each stage takes at most MAXP frames per pass, so rings of fixed size suffice
- *    (key/value history: left + right + 2 MAXP + 4 frames; the rest: max(right, 2 k/2) + 2 MAXP + 4).
+ *  - ring indices by Lemire's fastmod (no division); bounded state: each stage takes at most MAXP frames per pass,
+ *    so rings of fixed size suffice (key/value history: left + right + 2 MAXP + 4 frames; the rest:
+ *    max(right, 2 k/2) + 2 MAXP + 4). Frame counters are 32-bit inside the rings: 2^32 frames (2 years) a stream.
  */
 #include <math.h>
 #include <stdint.h>
@@ -27,10 +30,14 @@
 #endif
 
 #define DCWS_API __attribute__((visibility("default")))
+#define INLINE static inline __attribute__((always_inline))
+#ifndef MAXP
 #define MAXP 16        /* frames per stage per pass */
-#define CHUNK 32       /* input frames per channel per push step */
+#endif
+#define CHUNK (2 * MAXP)   /* input frames per channel per push step (stride 2: MAXP output frames) */
 
 typedef struct { int k, n, np; float *wt, *b; } lin;   /* y = x W^T + b; wt [k][np] (transposed, zero padded) */
+typedef struct { uint32_t cap; uint64_t M; } ring_t;    /* capacity and its fastmod constant */
 
 typedef struct {
     const float *ln1g, *ln1b, *ln2g, *ln2b;            /* FFN1 norm, FFN2 norm */
@@ -41,10 +48,11 @@ typedef struct {
 
 typedef struct {
     int d, ff, heads, layers, k, left, right, rel_max, in_ch, c1, c2, ncls, has_key, nf, f1, f2;
-    int capK, capS, capI, capM, capC1;
+    ring_t rK, rS, rI, rM, rC1;
     int normW, normWarm, normU;
     double normRhi, normRlo, normQ, normQl, normMinRel, normMinAbs;
-    const float *wc1, *bc1, *wc2, *bc2, *lnig, *lnib, *lnog, *lnob;
+    const float *lnig, *lnib, *lnog, *lnob;
+    lin c1x, c2x;                                      /* front-end convolutions as im2col products */
     lin proj, cls;                                     /* cls: ncls (+ key) outputs */
     layer_w *L;
     float *raw;                                        /* the blob's floats */
@@ -63,6 +71,7 @@ typedef struct {
     const dcws_model *m;
     int mag_input;
     float *mag; long nm, nn; float level, gain;        /* normalisation: raw magnitudes ring [capM][nf] */
+    float *sorted; int ns; long slo, shi;              /* the window [slo, shi)'s magnitudes, sorted ascending */
     float *in; long nin;                               /* normalised features ring [capI][in_ch * nf] */
     float *c1; long nc1, nfe;                          /* conv1 ring [capC1][c1 * f1] */
     layer_s *S;
@@ -71,57 +80,132 @@ typedef struct {
     float *olp, *okey; long on, omax;                  /* output cursor of the current call */
 } dcws_chan;
 
-static inline float *RG(float *ring, int cap, int w, long t) { return ring + (size_t)(t % cap) * w; }
+static ring_t mkring(uint32_t cap) { ring_t r = {cap, UINT64_C(0xFFFFFFFFFFFFFFFF) / cap + 1}; return r; }
+INLINE uint32_t rmod(ring_t r, long t) { return (uint32_t)(((__uint128_t)(r.M * (uint32_t)t) * r.cap) >> 64); }
+INLINE float *RG(float *ring, ring_t r, int w, long t) { return ring + (size_t)rmod(r, t) * w; }
+
+/* ---------------- exp / sigmoid ---------------- */
+
+#if ISA_AVX2
+INLINE __m256 vexp8(__m256 x) {                          /* Cephes expf: ~1 ulp (as SDRIAK's window kernel) */
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
+    x = _mm256_max_ps(x, _mm256_set1_ps(-87.33654f));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    x = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
+    x = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), x);
+    __m256 y = _mm256_set1_ps(1.9875691500E-4f);
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.3981999507E-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(8.3334519073E-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(4.1665795894E-2f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.6666665459E-1f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(5.0000001201E-1f));
+    y = _mm256_fmadd_ps(y, _mm256_mul_ps(x, x), _mm256_add_ps(x, _mm256_set1_ps(1.0f)));
+    const __m256i e = _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23);
+    return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(y), e));
+}
+INLINE __m256 vsigm8(__m256 x) {                         /* 1 / (1 + e^-x), the division as rcp + Newton */
+    const __m256 d = _mm256_add_ps(_mm256_set1_ps(1.0f), vexp8(_mm256_sub_ps(_mm256_setzero_ps(), x)));
+    const __m256 r = _mm256_rcp_ps(d);
+    return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+}
+#endif
+
+static inline float silu(float x) { return x / (1.f + expf(-x)); }
+static inline float sigm(float x) { return 1.f / (1.f + expf(-x)); }
+
+static void silu_n(float *p, int n) {                   /* n a multiple of 8 on AVX2 */
+    int i = 0;
+#if ISA_AVX2
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(p + i);
+        _mm256_storeu_ps(p + i, _mm256_mul_ps(v, vsigm8(v)));
+    }
+#endif
+    for (; i < n; i++) p[i] = silu(p[i]);
+}
+
+/* g = a * sigmoid(b) over n */
+static void glu_n(const float *a, const float *b, float *g, int n) {
+    int i = 0;
+#if ISA_AVX2
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(g + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), vsigm8(_mm256_loadu_ps(b + i))));
+#endif
+    for (; i < n; i++) g[i] = a[i] * sigm(b[i]);
+}
+
+/* s[j] = exp(s[j] - mx) over [0, n); returns the sum */
+static float exp_sum(float *s, int n, float mx) {
+    int j = 0;
+    float z = 0.f;
+#if ISA_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    const __m256 m = _mm256_set1_ps(mx);
+    for (; j + 8 <= n; j += 8) {
+        const __m256 e = vexp8(_mm256_sub_ps(_mm256_loadu_ps(s + j), m));
+        _mm256_storeu_ps(s + j, e);
+        acc = _mm256_add_ps(acc, e);
+    }
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    h = _mm_add_ss(h, _mm_movehdup_ps(h));
+    z = _mm_cvtss_f32(h);
+#endif
+    for (; j < n; j++) z += (s[j] = expf(s[j] - mx));
+    return z;
+}
 
 /* ---------------- GEMM ---------------- */
+
+#if ISA_AVX2
+/* R rows x 16 NB columns from column j0: R * 2 NB accumulators */
+INLINE void mk_avx2(const int R, const int NB, const float *X, int ldx, int k, const float *W, int np, const float *B,
+                    float *Y, int ldy, int j0) {
+    __m256 acc[6][8];
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < 2 * NB; v++) acc[r][v] = _mm256_loadu_ps(B + j0 + 8 * v);
+    const float *w = W + j0;
+#pragma GCC unroll 4
+    for (int kk = 0; kk < k; kk++, w += np) {
+        __m256 wv[8];
+        for (int v = 0; v < 2 * NB; v++) wv[v] = _mm256_loadu_ps(w + 8 * v);
+        for (int r = 0; r < R; r++) {
+            const __m256 x = _mm256_broadcast_ss(X + (size_t)r * ldx + kk);
+            for (int v = 0; v < 2 * NB; v++) acc[r][v] = _mm256_fmadd_ps(x, wv[v], acc[r][v]);
+        }
+    }
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < 2 * NB; v++) _mm256_storeu_ps(Y + (size_t)r * ldy + j0 + 8 * v, acc[r][v]);
+}
+
+/* columns [j0, j1) of R rows */
+INLINE void rows_avx2(const int R, const int NB, const float *X, int ldx, int k, const float *W, int np,
+                      const float *B, float *Y, int ldy, int j0, int j1) {
+    for (; j0 + 16 * NB <= j1; j0 += 16 * NB) mk_avx2(R, NB, X, ldx, k, W, np, B, Y, ldy, j0);
+    for (; j0 < j1; j0 += 16) mk_avx2(R, 1, X, ldx, k, W, np, B, Y, ldy, j0);
+}
+
+#define ROWS_FN(R, NB) static void rows##R(const float *X, int ldx, int k, const float *W, int np, const float *B, \
+                                           float *Y, int ldy, int j0, int j1) { rows_avx2(R, NB, X, ldx, k, W, np, B, Y, ldy, j0, j1); }
+ROWS_FN(6, 1) ROWS_FN(5, 1) ROWS_FN(4, 1) ROWS_FN(3, 2) ROWS_FN(2, 2) ROWS_FN(1, 2)
+#ifndef GEMM_PANEL
+#define GEMM_PANEL 32      /* columns per weight panel: k x 32 floats stay in L1 across the row tiles */
+#endif
+#endif
 
 static void gemm(const lin *L, const float *X, int ldx, int rows, float *Y, int ldy) {
     const int k = L->k, np = L->np;
     const float *W = L->wt, *B = L->b;
     int r = 0;
 #if ISA_AVX2
-    for (; r + 6 <= rows; r += 6) {
-        const float *x0 = X + (size_t)r * ldx, *x1 = x0 + ldx, *x2 = x1 + ldx, *x3 = x2 + ldx, *x4 = x3 + ldx,
-                    *x5 = x4 + ldx;
-        float *y0 = Y + (size_t)r * ldy;
-        for (int j = 0; j < np; j += 16) {
-            __m256 b0 = _mm256_loadu_ps(B + j), b1 = _mm256_loadu_ps(B + j + 8);
-            __m256 a00 = b0, a01 = b1, a10 = b0, a11 = b1, a20 = b0, a21 = b1, a30 = b0, a31 = b1, a40 = b0,
-                   a41 = b1, a50 = b0, a51 = b1;
-            const float *w = W + j;
-            for (int kk = 0; kk < k; kk++, w += np) {
-                __m256 w0 = _mm256_loadu_ps(w), w1 = _mm256_loadu_ps(w + 8), x;
-                x = _mm256_broadcast_ss(x0 + kk); a00 = _mm256_fmadd_ps(x, w0, a00); a01 = _mm256_fmadd_ps(x, w1, a01);
-                x = _mm256_broadcast_ss(x1 + kk); a10 = _mm256_fmadd_ps(x, w0, a10); a11 = _mm256_fmadd_ps(x, w1, a11);
-                x = _mm256_broadcast_ss(x2 + kk); a20 = _mm256_fmadd_ps(x, w0, a20); a21 = _mm256_fmadd_ps(x, w1, a21);
-                x = _mm256_broadcast_ss(x3 + kk); a30 = _mm256_fmadd_ps(x, w0, a30); a31 = _mm256_fmadd_ps(x, w1, a31);
-                x = _mm256_broadcast_ss(x4 + kk); a40 = _mm256_fmadd_ps(x, w0, a40); a41 = _mm256_fmadd_ps(x, w1, a41);
-                x = _mm256_broadcast_ss(x5 + kk); a50 = _mm256_fmadd_ps(x, w0, a50); a51 = _mm256_fmadd_ps(x, w1, a51);
-            }
-            float *y = y0 + j;
-            _mm256_storeu_ps(y, a00); _mm256_storeu_ps(y + 8, a01); y += ldy;
-            _mm256_storeu_ps(y, a10); _mm256_storeu_ps(y + 8, a11); y += ldy;
-            _mm256_storeu_ps(y, a20); _mm256_storeu_ps(y + 8, a21); y += ldy;
-            _mm256_storeu_ps(y, a30); _mm256_storeu_ps(y + 8, a31); y += ldy;
-            _mm256_storeu_ps(y, a40); _mm256_storeu_ps(y + 8, a41); y += ldy;
-            _mm256_storeu_ps(y, a50); _mm256_storeu_ps(y + 8, a51);
-        }
+    typedef void (*rk)(const float *, int, int, const float *, int, const float *, float *, int, int, int);
+    static const rk tail[6] = {0, rows1, rows2, rows3, rows4, rows5};
+    for (int j0 = 0; j0 < np; j0 += GEMM_PANEL) {
+        const int j1 = j0 + GEMM_PANEL < np ? j0 + GEMM_PANEL : np;
+        for (r = 0; r + 6 <= rows; r += 6) rows6(X + (size_t)r * ldx, ldx, k, W, np, B, Y + (size_t)r * ldy, ldy, j0, j1);
+        if (r < rows) tail[rows - r](X + (size_t)r * ldx, ldx, k, W, np, B, Y + (size_t)r * ldy, ldy, j0, j1);
     }
-    for (; r < rows; r++) {
-        const float *x = X + (size_t)r * ldx;
-        float *y = Y + (size_t)r * ldy;
-        for (int j = 0; j < np; j += 16) {
-            __m256 a0 = _mm256_loadu_ps(B + j), a1 = _mm256_loadu_ps(B + j + 8);
-            const float *w = W + j;
-            for (int kk = 0; kk < k; kk++, w += np) {
-                __m256 xv = _mm256_broadcast_ss(x + kk);
-                a0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w), a0);
-                a1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w + 8), a1);
-            }
-            _mm256_storeu_ps(y + j, a0);
-            _mm256_storeu_ps(y + j + 8, a1);
-        }
-    }
+    return;
 #elif ISA_NEON
     for (; r + 6 <= rows; r += 6) {
         const float *xs[6];
@@ -155,80 +239,102 @@ static void gemm(const lin *L, const float *X, int ldx, int rows, float *Y, int 
     }
 }
 
-/* ---------------- small vector helpers ---------------- */
+/* ---------------- attention ---------------- */
 
-/* one head of one query: scores over n contiguous keys (kT rows of stride ks), softmax, values (rows of
- * stride ldv). sc: n floats, preset to the relative bias; q already scaled. */
+/* Portable: one head of one query over n contiguous keys (kT rows of stride ks; sc preset to the bias), softmax,
+ * values (rows of stride ldv). */
 static void attn_head(const float *q, const float *kT, int ks, const float *V, int ldv, int dh, int n, float *sc,
                       float *out) {
-    int j = 0;
-#if ISA_AVX2
-    for (; j + 32 <= n; j += 32) {
-        __m256 a0 = _mm256_loadu_ps(sc + j), a1 = _mm256_loadu_ps(sc + j + 8), a2 = _mm256_loadu_ps(sc + j + 16),
-               a3 = _mm256_loadu_ps(sc + j + 24);
-        for (int i = 0; i < dh; i++) {
-            const float *kr = kT + (size_t)i * ks + j;
-            __m256 qv = _mm256_broadcast_ss(q + i);
-            a0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kr), a0);
-            a1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kr + 8), a1);
-            a2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kr + 16), a2);
-            a3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kr + 24), a3);
-        }
-        _mm256_storeu_ps(sc + j, a0); _mm256_storeu_ps(sc + j + 8, a1);
-        _mm256_storeu_ps(sc + j + 16, a2); _mm256_storeu_ps(sc + j + 24, a3);
-    }
-    for (; j + 8 <= n; j += 8) {
-        __m256 a = _mm256_loadu_ps(sc + j);
-        for (int i = 0; i < dh; i++) a = _mm256_fmadd_ps(_mm256_broadcast_ss(q + i), _mm256_loadu_ps(kT + (size_t)i * ks + j), a);
-        _mm256_storeu_ps(sc + j, a);
-    }
-#endif
-    for (int i = 0; i < dh; i++) {                     /* the rest (all of it without AVX2: auto-vectorised) */
+    for (int i = 0; i < dh; i++) {
         const float qi = q[i], *kr = kT + (size_t)i * ks;
-        for (int jj = j; jj < n; jj++) sc[jj] += qi * kr[jj];
+        for (int j = 0; j < n; j++) sc[j] += qi * kr[j];
     }
     float mx = sc[0];
-    for (int jj = 1; jj < n; jj++) mx = sc[jj] > mx ? sc[jj] : mx;
-    float z = 0.f;
-    for (int jj = 0; jj < n; jj++) { sc[jj] = expf(sc[jj] - mx); z += sc[jj]; }
-    const float iz = 1.f / z;
-#if ISA_AVX2
-    if (dh == 16 || dh == 24 || dh == 32) {
-        __m256 o0 = _mm256_setzero_ps(), o1 = o0, o2 = o0, o3 = o0;
-        const float *v = V;
-        if (dh == 16)
-            for (int jj = 0; jj < n; jj++, v += ldv) {
-                __m256 p = _mm256_broadcast_ss(sc + jj);
-                o0 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v), o0); o1 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v + 8), o1);
-            }
-        else if (dh == 24)
-            for (int jj = 0; jj < n; jj++, v += ldv) {
-                __m256 p = _mm256_broadcast_ss(sc + jj);
-                o0 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v), o0); o1 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v + 8), o1);
-                o2 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v + 16), o2);
-            }
-        else
-            for (int jj = 0; jj < n; jj++, v += ldv) {
-                __m256 p = _mm256_broadcast_ss(sc + jj);
-                o0 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v), o0); o1 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v + 8), o1);
-                o2 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v + 16), o2); o3 = _mm256_fmadd_ps(p, _mm256_loadu_ps(v + 24), o3);
-            }
-        __m256 s8 = _mm256_set1_ps(iz);
-        _mm256_storeu_ps(out, _mm256_mul_ps(o0, s8));
-        _mm256_storeu_ps(out + 8, _mm256_mul_ps(o1, s8));
-        if (dh >= 24) _mm256_storeu_ps(out + 16, _mm256_mul_ps(o2, s8));
-        if (dh == 32) _mm256_storeu_ps(out + 24, _mm256_mul_ps(o3, s8));
-        return;
-    }
-#endif
+    for (int j = 1; j < n; j++) mx = sc[j] > mx ? sc[j] : mx;
+    const float iz = 1.f / exp_sum(sc, n, mx);
     float acc[256];
     for (int i = 0; i < dh; i++) acc[i] = 0.f;
-    for (int jj = 0; jj < n; jj++) {
-        const float p = sc[jj], *v = V + (size_t)jj * ldv;
+    for (int j = 0; j < n; j++) {
+        const float p = sc[j], *v = V + (size_t)j * ldv;
         for (int i = 0; i < dh; i++) acc[i] += p * v[i];
     }
     for (int i = 0; i < dh; i++) out[i] = acc[i] * iz;
 }
+
+#if ISA_AVX2
+/* R consecutive queries of one head (NV = head dim / 8) over their common window of nU keys (nUp = nU rounded
+ * up to 16; keys beyond nU are read but masked). Row r: valid keys [va[r], vb[r]), bias brow[r][j] there.
+ * qs [R][dh] scaled; sc [R][nUp] scratch; out rows of stride ldo. */
+INLINE void attn_blk(const int R, const int NV, const float *qs, const float *kT, int ks, const float *V, int ldv,
+                     int nU, int nUp, float *sc, const int *va, const int *vb, const float *const *brow, float *out,
+                     int ldo) {
+    const int dh = 8 * NV;
+    for (int jb = 0; jb < nUp; jb += 16) {
+        __m256 a0[6], a1[6];
+        for (int r = 0; r < R; r++) a0[r] = a1[r] = _mm256_setzero_ps();
+        for (int i = 0; i < dh; i++) {
+            const float *kr = kT + (size_t)i * ks + jb;
+            const __m256 k0 = _mm256_loadu_ps(kr), k1 = _mm256_loadu_ps(kr + 8);
+            for (int r = 0; r < R; r++) {
+                const __m256 q = _mm256_broadcast_ss(qs + r * dh + i);
+                a0[r] = _mm256_fmadd_ps(q, k0, a0[r]);
+                a1[r] = _mm256_fmadd_ps(q, k1, a1[r]);
+            }
+        }
+        for (int r = 0; r < R; r++) {
+            _mm256_storeu_ps(sc + (size_t)r * nUp + jb, a0[r]);
+            _mm256_storeu_ps(sc + (size_t)r * nUp + jb + 8, a1[r]);
+        }
+    }
+    float inv[6];
+    for (int r = 0; r < R; r++) {
+        float *s = sc + (size_t)r * nUp;
+        const float *b = brow[r];
+        const int a = va[r], e = vb[r];
+        float mx = -3e38f;
+        for (int j = a; j < e; j++) {
+            s[j] += b[j];
+            mx = s[j] > mx ? s[j] : mx;
+        }
+        inv[r] = 1.f / exp_sum(s + a, e - a, mx);
+        for (int j = 0; j < a; j++) s[j] = 0.f;
+        for (int j = e; j < nU; j++) s[j] = 0.f;
+    }
+    __m256 o[6][4];
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < NV; v++) o[r][v] = _mm256_setzero_ps();
+    const float *vp = V;
+    for (int j = 0; j < nU; j++, vp += ldv) {
+        __m256 vv[4];
+        for (int v = 0; v < NV; v++) vv[v] = _mm256_loadu_ps(vp + 8 * v);
+        for (int r = 0; r < R; r++) {
+            const __m256 p = _mm256_broadcast_ss(sc + (size_t)r * nUp + j);
+            for (int v = 0; v < NV; v++) o[r][v] = _mm256_fmadd_ps(p, vv[v], o[r][v]);
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        const __m256 s = _mm256_set1_ps(inv[r]);
+        for (int v = 0; v < NV; v++) _mm256_storeu_ps(out + (size_t)r * ldo + 8 * v, _mm256_mul_ps(o[r][v], s));
+    }
+}
+
+typedef void (*attn_fn)(const float *, const float *, int, const float *, int, int, int, float *, const int *,
+                        const int *, const float *const *, float *, int);
+#define ATTN_INST(R, NV) \
+    static void attn_##R##_##NV(const float *qs, const float *kT, int ks, const float *V, int ldv, int nU, int nUp, \
+                                float *sc, const int *va, const int *vb, const float *const *b, float *o, int ldo) { \
+        attn_blk(R, NV, qs, kT, ks, V, ldv, nU, nUp, sc, va, vb, b, o, ldo); }
+ATTN_INST(1, 2) ATTN_INST(2, 2) ATTN_INST(3, 2) ATTN_INST(4, 2) ATTN_INST(5, 2) ATTN_INST(6, 2)
+ATTN_INST(1, 3) ATTN_INST(2, 3) ATTN_INST(3, 3) ATTN_INST(4, 3)
+ATTN_INST(1, 4) ATTN_INST(2, 4) ATTN_INST(3, 4)
+static const attn_fn ATTN[5][7] = {
+    {0}, {0},
+    {0, attn_1_2, attn_2_2, attn_3_2, attn_4_2, attn_5_2, attn_6_2},
+    {0, attn_1_3, attn_2_3, attn_3_3, attn_4_3, 0, 0},
+    {0, attn_1_4, attn_2_4, attn_3_4, 0, 0, 0},
+};
+static const int ATTN_RMAX[5] = {0, 0, 6, 4, 3};
+#endif
 
 static void ln_rows(const float *X, int ldx, float *Y, int ldy, int rows, int n, const float *g, const float *b) {
     for (int r = 0; r < rows; r++) {
@@ -243,16 +349,13 @@ static void ln_rows(const float *X, int ldx, float *Y, int ldy, int rows, int n,
     }
 }
 
-static inline float silu(float x) { return x / (1.f + expf(-x)); }
-static inline float sigm(float x) { return 1.f / (1.f + expf(-x)); }
-
 /* ---------------- workspace ---------------- */
 
 typedef struct {
     int rows_max;
-    float *P, *P2, *X, *N, *H, *O, *A;               /* [rows][wide] */
+    float *P, *X, *N, *H, *O, *A;                    /* [rows][wide] */
     int wide;
-    float *sc;
+    float *sc, *qs, *btmp, *col, *coly;
     int *seg;                                          /* per channel: rows in this stage */
     long *tt;                                          /* per row: frame index */
     int *cc;                                           /* per row: channel */
@@ -263,47 +366,68 @@ static int work_init(work *w, const dcws_model *m, int nch) {
     int wide = 3 * m->d;
     if (m->ff > wide) wide = m->ff;
     if (m->cls.np > wide) wide = m->cls.np;
-    if (m->c2 * m->f2 > wide) wide = m->c2 * m->f2;
+    if (m->c2x.np > wide) wide = m->c2x.np;
     w->wide = wide;
     size_t sz = (size_t)w->rows_max * wide;
-    w->P = malloc(sz * sizeof(float)); w->P2 = malloc(sz * sizeof(float)); w->X = malloc(sz * sizeof(float));
-    w->N = malloc(sz * sizeof(float)); w->H = malloc(sz * sizeof(float)); w->O = malloc(sz * sizeof(float));
-    w->A = malloc(sz * sizeof(float));
-    w->sc = malloc((size_t)(m->left + m->right + 2) * sizeof(float));
+    w->P = malloc(sz * sizeof(float)); w->X = malloc(sz * sizeof(float)); w->N = malloc(sz * sizeof(float));
+    w->H = malloc(sz * sizeof(float)); w->O = malloc(sz * sizeof(float)); w->A = malloc(sz * sizeof(float));
+    w->sc = malloc((size_t)6 * (m->rK.cap + 32) * sizeof(float));
+    w->qs = malloc((size_t)6 * m->d * sizeof(float));
+    w->btmp = malloc((size_t)6 * (m->rK.cap + 32) * sizeof(float));
+    int kc = m->c1x.k > m->c2x.k ? m->c1x.k : m->c2x.k, nc = m->c1x.np > m->c2x.np ? m->c1x.np : m->c2x.np;
+    w->col = malloc((size_t)(MAXP + 8) * kc * sizeof(float));
+    w->coly = malloc((size_t)(MAXP + 8) * nc * sizeof(float));
     w->seg = malloc((size_t)nch * sizeof(int));
     w->tt = malloc((size_t)w->rows_max * sizeof(long));
     w->cc = malloc((size_t)w->rows_max * sizeof(int));
-    return w->P && w->P2 && w->X && w->N && w->H && w->O && w->A && w->sc && w->seg && w->tt && w->cc;
+    return w->P && w->X && w->N && w->H && w->O && w->A && w->sc && w->qs && w->btmp && w->col && w->coly &&
+           w->seg && w->tt && w->cc;
 }
 
 static void work_free(work *w) {
-    free(w->P); free(w->P2); free(w->X); free(w->N); free(w->H); free(w->O); free(w->A); free(w->sc);
-    free(w->seg); free(w->tt); free(w->cc);
+    free(w->P); free(w->X); free(w->N); free(w->H); free(w->O); free(w->A); free(w->sc); free(w->qs);
+    free(w->btmp); free(w->col); free(w->coly); free(w->seg); free(w->tt); free(w->cc);
 }
 
 /* ---------------- running normalisation ---------------- */
 
-static float kth(float *v, int n, int k) {           /* k-th smallest (0-based), partially reorders v */
-    int lo = 0, hi = n - 1;
-    while (lo < hi) {
-        float p = v[(lo + hi) >> 1];
-        int i = lo, j = hi;
-        while (i <= j) {
-            while (v[i] < p) i++;
-            while (v[j] > p) j--;
-            if (i <= j) { float t = v[i]; v[i] = v[j]; v[j] = t; i++; j--; }
-        }
-        if (k <= j) hi = j;
-        else if (k >= i) lo = i;
-        else return v[k];
+static int lower_bound(const float *v, int n, float x) {   /* branchless: the first index with v[i] >= x */
+    const float *b = v;
+    while (n > 1) {
+        const int half = n >> 1;
+        b = b[half - 1] < x ? b + half : b;
+        n -= half;
     }
-    return v[k];
+    return (int)(b - v) + (n == 1 && *b < x);
+}
+
+/* the sorted window follows [lo, hi) (both never decrease): insert the new frames' bins, erase the old ones' */
+static void window_to(dcws_chan *c, long lo, long hi) {
+    const dcws_model *m = c->m;
+    const int nf = m->nf;
+    if (lo >= c->shi) { c->ns = 0; c->slo = c->shi = lo; }
+    for (; c->slo < lo; c->slo++) {                    /* erase first: the window never exceeds hi - lo frames */
+        const float *x = RG(c->mag, m->rM, nf, c->slo);
+        for (int f = 0; f < nf; f++) {
+            const int i = lower_bound(c->sorted, c->ns, x[f]);   /* an equal value: any instance will do */
+            memmove(c->sorted + i, c->sorted + i + 1, sizeof(float) * (c->ns - i - 1));
+            c->ns--;
+        }
+    }
+    for (; c->shi < hi; c->shi++) {
+        const float *x = RG(c->mag, m->rM, nf, c->shi);
+        for (int f = 0; f < nf; f++) {
+            const int i = lower_bound(c->sorted, c->ns, x[f]);
+            memmove(c->sorted + i + 1, c->sorted + i, sizeof(float) * (c->ns - i));
+            c->sorted[i] = x[f];
+            c->ns++;
+        }
+    }
 }
 
 static void norm_step(dcws_chan *c) {
     const dcws_model *m = c->m;
     int nf = m->nf, wi = m->in_ch * nf;
-    float buf[4096];
     while (c->nn < c->nm) {
         long t = c->nn;
         if (!(c->nm >= (t + 1 > m->normWarm ? t + 1 : m->normWarm) || c->ended)) break;
@@ -311,15 +435,11 @@ static void norm_step(dcws_chan *c) {
             long hi = t + 1 > m->normWarm ? t + 1 : m->normWarm;
             if (hi > c->nm) hi = c->nm;                /* only when ended: hi = min(T, ...) */
             long lo = hi - m->normW > 0 ? hi - m->normW : 0;
-            int n = 0;
-            for (long u = lo; u < hi; u++) {
-                const float *x = RG(c->mag, m->capM, nf, u);
-                for (int f = 0; f < nf; f++) buf[n++] = x[f];
-            }
-            float vmax = buf[0];
-            for (int i = 1; i < n; i++) vmax = buf[i] > vmax ? buf[i] : vmax;
-            double vhi = kth(buf, n, (int)floor(m->normQ * (n - 1)));
-            double vlo = kth(buf, n, (int)floor(m->normQl * (n - 1)));
+            window_to(c, lo, hi);
+            const int n = c->ns;
+            const double vmax = c->sorted[n - 1];
+            double vhi = c->sorted[(int)floor(m->normQ * (n - 1))];
+            double vlo = c->sorted[(int)floor(m->normQl * (n - 1))];
             double lev = vhi / m->normRhi;
             if (vmax * m->normMinRel > lev) lev = vmax * m->normMinRel;
             if (m->normMinAbs > lev) lev = m->normMinAbs;
@@ -328,8 +448,8 @@ static void norm_step(dcws_chan *c) {
             c->level = (float)lev;
             c->gain = logf(c->level / (float)fl);
         }
-        const float *x = RG(c->mag, m->capM, nf, t);
-        float *o = RG(c->in, m->capI, wi, c->nin);
+        const float *x = RG(c->mag, m->rM, nf, t);
+        float *o = RG(c->in, m->rI, wi, c->nin);
         for (int f = 0; f < nf; f++) {
             o[f] = log1pf(x[f] / c->level);
             for (int ch = 1; ch < m->in_ch; ch++) o[ch * nf + f] = c->gain;
@@ -339,61 +459,60 @@ static void norm_step(dcws_chan *c) {
     }
 }
 
-/* ---------------- front end (scalar: ~1 % of the work) ---------------- */
+/* ---------------- front end: two im2col products ---------------- */
 
-static int front_step(dcws_chan *c, float *Z, int ldz) {
+static int front_step(dcws_chan *c, float *Z, int ldz, work *w) {
     const dcws_model *m = c->m;
-    int wi = m->in_ch * m->nf, w1 = m->c1 * m->f1, produced = 0;
-    for (;;) {
-        int prog = 0, all_in = c->ended && c->nin == c->nin_total;
-        long o = c->nc1;
-        if (o < c->nfe + MAXP + 2 && ((c->nin >= 2 * o + 2) || (all_in && o < c->total))) {
-            float *y = RG(c->c1, m->capC1, w1, o);
-            for (int oc = 0; oc < m->c1; oc++)
-                for (int fo = 0; fo < m->f1; fo++) {
-                    float a = m->bc1[oc];
-                    for (int ic = 0; ic < m->in_ch; ic++)
-                        for (int kt = 0; kt < 3; kt++) {
-                            long ti = 2 * o - 1 + kt;
-                            if (ti < 0 || ti >= c->nin) continue;
-                            const float *xi = RG(c->in, m->capI, wi, ti) + ic * m->nf;
-                            for (int kf = 0; kf < 3; kf++) {
-                                int fi = 2 * fo - 1 + kf;
-                                if (fi < 0 || fi >= m->nf) continue;
-                                a += m->wc1[((oc * m->in_ch + ic) * 3 + kt) * 3 + kf] * xi[fi];
-                            }
-                        }
-                    y[oc * m->f1 + fo] = a > 0.f ? a : 0.f;
-                }
-            c->nc1++;
-            prog = 1;
+    const int wi = m->in_ch * m->nf, w1 = m->c1 * m->f1, all_in = c->ended && c->nin == c->nin_total;
+    /* conv 1 (3x3, stride 2 in time and frequency): output frame o reads input frames 2o-1 .. 2o+1 */
+    int n1 = 0;
+    for (long o = c->nc1; o < c->nfe + MAXP + 2 && ((c->nin >= 2 * o + 2) || (all_in && o < c->total)); o++) n1++;
+    if (n1) {
+        const int k1 = m->c1x.k;
+        for (int r = 0; r < n1; r++) {
+            const long o = c->nc1 + r;
+            float *col = w->col + (size_t)r * k1;
+            for (int kt = 0; kt < 3; kt++) {
+                const long ti = 2 * o - 1 + kt;
+                const int in = ti >= 0 && ti < c->nin;
+                const float *x = in ? RG(c->in, m->rI, wi, ti) : NULL;
+                for (int ic = 0; ic < m->in_ch; ic++)
+                    for (int f = 0; f < m->nf; f++) col[(ic * 3 + kt) * m->nf + f] = in ? x[ic * m->nf + f] : 0.f;
+            }
         }
-        o = c->nfe;
-        if (produced < MAXP && o < c->nc1 && (c->nc1 >= o + 2 || (all_in && c->nc1 >= c->total))) {
-            float *z = Z + (size_t)produced * ldz;
-            for (int oc = 0; oc < m->c2; oc++)
-                for (int fo = 0; fo < m->f2; fo++) {
-                    float a = m->bc2[oc];
-                    for (int ic = 0; ic < m->c1; ic++)
-                        for (int kt = 0; kt < 3; kt++) {
-                            long tc = o - 1 + kt;
-                            if (tc < 0 || tc >= c->nc1) continue;
-                            const float *xi = RG(c->c1, m->capC1, w1, tc) + ic * m->f1;
-                            for (int kf = 0; kf < 3; kf++) {
-                                int fi = 2 * fo - 1 + kf;
-                                if (fi < 0 || fi >= m->f1) continue;
-                                a += m->wc2[((oc * m->c1 + ic) * 3 + kt) * 3 + kf] * xi[fi];
-                            }
-                        }
-                    z[oc * m->f2 + fo] = a > 0.f ? a : 0.f;
-                }
-            c->nfe++;
-            produced++;
-            prog = 1;
+        gemm(&m->c1x, w->col, k1, n1, w->coly, m->c1x.np);
+        for (int r = 0; r < n1; r++) {
+            const float *y = w->coly + (size_t)r * m->c1x.np;
+            float *dst = RG(c->c1, m->rC1, w1, c->nc1 + r);
+            for (int i = 0; i < w1; i++) dst[i] = y[i] > 0.f ? y[i] : 0.f;
         }
-        if (!prog) break;
+        c->nc1 += n1;
     }
-    return produced;
+    /* conv 2 (3x3, stride 1 in time, 2 in frequency): output frame o reads conv 1 frames o-1 .. o+1 */
+    int n2 = 0;
+    for (long o = c->nfe; n2 < MAXP && o < c->nc1 && (c->nc1 >= o + 2 || (all_in && c->nc1 >= c->total)); o++) n2++;
+    if (n2) {
+        const int k2 = m->c2x.k;
+        for (int r = 0; r < n2; r++) {
+            const long o = c->nfe + r;
+            float *col = w->col + (size_t)r * k2;
+            for (int kt = 0; kt < 3; kt++) {
+                const long tc = o - 1 + kt;
+                const int in = tc >= 0 && tc < c->nc1;
+                const float *x = in ? RG(c->c1, m->rC1, w1, tc) : NULL;
+                for (int ic = 0; ic < m->c1; ic++)
+                    for (int f = 0; f < m->f1; f++) col[(ic * 3 + kt) * m->f1 + f] = in ? x[ic * m->f1 + f] : 0.f;
+            }
+        }
+        gemm(&m->c2x, w->col, k2, n2, Z, ldz);
+        const int w2 = m->c2 * m->f2;
+        for (int r = 0; r < n2; r++) {
+            float *z = Z + (size_t)r * ldz;
+            for (int i = 0; i < w2; i++) z[i] = z[i] > 0.f ? z[i] : 0.f;
+        }
+        c->nfe += n2;
+    }
+    return n2;
 }
 
 /* x += 0.5 FFN(x) over rows (in place in X) */
@@ -402,10 +521,7 @@ static void ffn_half_rows(const dcws_model *m, work *w, float *X, int rows, cons
     int ld = w->wide;
     ln_rows(X, ld, w->N, ld, rows, m->d, g, b);
     gemm(fa, w->N, ld, rows, w->H, ld);
-    for (int r = 0; r < rows; r++) {
-        float *h = w->H + (size_t)r * ld;
-        for (int i = 0; i < m->ff; i++) h[i] = silu(h[i]);
-    }
+    for (int r = 0; r < rows; r++) silu_n(w->H + (size_t)r * ld, m->ff);
     gemm(fb, w->H, ld, rows, w->O, ld);
     for (int r = 0; r < rows; r++) {
         float *x = X + (size_t)r * ld;
@@ -414,15 +530,83 @@ static void ffn_half_rows(const dcws_model *m, work *w, float *X, int rows, cons
     }
 }
 
+/* attention of frames t0 .. t0 + cnt - 1 of one channel's layer -> rows of att (stride ld) */
+static void attention_frames(const dcws_model *m, const layer_w *L, layer_s *s, long t0, long cnt, float *att, int ld,
+                             work *w) {
+    const int d = m->d, dh = d / m->heads, K = (int)m->rK.cap;
+    const float scale = 1.f / sqrtf((float)dh);
+#if ISA_AVX2
+    const int NV = dh / 8;
+    if (dh % 8 == 0 && NV >= 2 && NV <= 4) {
+        const int Rm = ATTN_RMAX[NV];
+        const int bias_inplace = m->rel_max >= m->left && m->rel_max >= m->right;
+        for (long tb = t0; tb < t0 + cnt; tb += Rm) {
+            const int Rb = (int)(t0 + cnt - tb < Rm ? t0 + cnt - tb : Rm);
+            long lo[6], hi[6];
+            for (int r = 0; r < Rb; r++) {
+                const long t = tb + r;
+                lo[r] = t - m->left > 0 ? t - m->left : 0;
+                hi[r] = t + m->right < s->nA - 1 ? t + m->right : s->nA - 1;
+            }
+            const long LO = lo[0], HI = hi[Rb - 1];
+            const int nU = (int)(HI - LO + 1), nUp = (nU + 15) & ~15, base = (int)rmod(m->rK, LO);
+            int va[6], vb[6];
+            for (int r = 0; r < Rb; r++) { va[r] = (int)(lo[r] - LO); vb[r] = (int)(hi[r] - LO + 1); }
+            for (int h = 0; h < m->heads; h++) {
+                const float *rel = L->rel + h * (2 * m->rel_max + 1) + m->rel_max;
+                const float *brow[6];
+                for (int r = 0; r < Rb; r++) {
+                    const long t = tb + r;
+                    const float *q = RG(s->q, m->rS, d, t) + h * dh;
+                    for (int i = 0; i < dh; i++) w->qs[r * dh + i] = q[i] * scale;
+                    if (bias_inplace) {
+                        brow[r] = rel + (LO - t);              /* brow[r][j] = rel[(LO + j) - t] */
+                    } else {
+                        float *bt = w->btmp + (size_t)r * (K + 32);
+                        for (int j = va[r]; j < vb[r]; j++) {
+                            long off = LO + j - t;
+                            off = off > m->rel_max ? m->rel_max : off < -m->rel_max ? -m->rel_max : off;
+                            bt[j] = rel[off];
+                        }
+                        brow[r] = bt;
+                    }
+                }
+                ATTN[NV][Rb](w->qs, s->kT + (size_t)h * dh * 2 * K + base, 2 * K, s->v + (size_t)base * d + h * dh, d,
+                             nU, nUp, w->sc, va, vb, brow, att + (tb - t0) * (long)ld + h * dh, ld);
+            }
+        }
+        return;
+    }
+#endif
+    for (long t = t0; t < t0 + cnt; t++) {
+        const long lo = t - m->left > 0 ? t - m->left : 0;
+        const long hi = t + m->right < s->nA - 1 ? t + m->right : s->nA - 1;
+        const int base = (int)rmod(m->rK, lo), nk = (int)(hi - lo + 1);
+        const float *q = RG(s->q, m->rS, d, t);
+        float *o = att + (t - t0) * (long)ld;
+        for (int h = 0; h < m->heads; h++) {
+            const float *rel = L->rel + h * (2 * m->rel_max + 1) + m->rel_max;
+            for (int j = 0; j < nk; j++) {
+                long off = lo + j - t;
+                off = off > m->rel_max ? m->rel_max : off < -m->rel_max ? -m->rel_max : off;
+                w->sc[j] = rel[off];
+            }
+            for (int i = 0; i < dh; i++) w->qs[i] = q[h * dh + i] * scale;
+            attn_head(w->qs, s->kT + (size_t)h * dh * 2 * K + base, 2 * K, s->v + (size_t)base * d + h * dh, d, dh,
+                      nk, w->sc, o + h * dh);
+        }
+    }
+}
+
 /* one pass over all channels: returns 1 if anything was computed */
 static int pass(dcws_chan **ch, int n, work *w) {
     const dcws_model *m = ch[0]->m;
-    const int d = m->d, ld = w->wide, dh = d / m->heads, K2 = m->k / 2;
+    const int d = m->d, ld = w->wide, K2 = m->k / 2;
     int prog = 0, rows = 0;
     /* normalisation + front end -> P rows (layer 0 input) */
     for (int c = 0; c < n; c++) {
         if (ch[c]->mag_input) norm_step(ch[c]);
-        int k = front_step(ch[c], w->X + (size_t)rows * ld, ld);
+        int k = front_step(ch[c], w->X + (size_t)rows * ld, ld, w);
         w->seg[c] = k;
         rows += k;
     }
@@ -440,19 +624,28 @@ static int pass(dcws_chan **ch, int n, work *w) {
             ln_rows(w->A, ld, w->N, ld, rows, d, L->lnag, L->lnab);
             gemm(&L->qkv, w->N, ld, rows, w->H, ld);
             int r = 0;
+            const int K = (int)m->rK.cap;
             for (int c = 0; c < n; c++) {
                 layer_s *s = &ch[c]->S[l];
-                for (int i = 0; i < w->seg[c]; i++, r++) {
-                    long t = s->nA++;
-                    const float *qkv = w->H + (size_t)r * ld;
-                    memcpy(RG(s->x1, m->capS, d, t), w->A + (size_t)r * ld, d * sizeof(float));
-                    memcpy(RG(s->q, m->capS, d, t), qkv, d * sizeof(float));
-                    const int K = m->capK, idx = (int)(t % K);
-                    for (int i = 0; i < d; i++)
-                        s->kT[(size_t)i * 2 * K + idx] = s->kT[(size_t)i * 2 * K + idx + K] = qkv[d + i];
-                    memcpy(s->v + (size_t)idx * d, qkv + 2 * d, d * sizeof(float));
-                    memcpy(s->v + (size_t)(idx + K) * d, qkv + 2 * d, d * sizeof(float));
+                const int cnt = w->seg[c];
+                int idx[MAXP];
+                for (int i = 0; i < cnt; i++) {
+                    const long t = s->nA + i;
+                    const float *qkv = w->H + (size_t)(r + i) * ld;
+                    memcpy(RG(s->x1, m->rS, d, t), w->A + (size_t)(r + i) * ld, d * sizeof(float));
+                    memcpy(RG(s->q, m->rS, d, t), qkv, d * sizeof(float));
+                    idx[i] = (int)rmod(m->rK, t);
+                    memcpy(s->v + (size_t)idx[i] * d, qkv + 2 * d, d * sizeof(float));
+                    memcpy(s->v + (size_t)(idx[i] + K) * d, qkv + 2 * d, d * sizeof(float));
                 }
+                /* keys transposed: per dimension a run of the segment's frames (contiguous but for one wrap) */
+                for (int i2 = 0; i2 < d; i2++) {
+                    float *row = s->kT + (size_t)i2 * 2 * K;
+                    const float *src = w->H + (size_t)r * ld + d + i2;
+                    for (int i = 0; i < cnt; i++, src += ld) row[idx[i]] = row[idx[i] + K] = *src;
+                }
+                s->nA += cnt;
+                r += cnt;
             }
         }
         /* B: banded attention with relative bias; x2 = x1 + attention; GLU of LN(x2) */
@@ -463,38 +656,20 @@ static int pass(dcws_chan **ch, int n, work *w) {
             long lim = (cc->ended && s->nA >= cc->total) ? cc->total : s->nA - m->right;
             long cnt = lim - s->nB;
             if (cnt > MAXP) cnt = MAXP;
+            if (cnt <= 0) continue;
+            attention_frames(m, L, s, s->nB, cnt, w->A + (size_t)rb * ld, ld, w);
             for (long i = 0; i < cnt; i++, rb++) {
-                long t = s->nB + i;
-                long lo = t - m->left > 0 ? t - m->left : 0;
-                long hi = t + m->right < s->nA - 1 ? t + m->right : s->nA - 1;
-                const float *q = RG(s->q, m->capS, d, t);
-                float *att = w->A + (size_t)rb * ld;
-                const float scale = 1.f / sqrtf((float)dh);
-                const int K = m->capK, base = (int)(lo % K), nk = (int)(hi - lo + 1);
-                float qs[256];
-                for (int h = 0; h < m->heads; h++) {
-                    const float *rel = L->rel + h * (2 * m->rel_max + 1) + m->rel_max;
-                    for (int j = 0; j < nk; j++) {
-                        long off = lo + j - t;
-                        if (off > m->rel_max) off = m->rel_max;
-                        if (off < -m->rel_max) off = -m->rel_max;
-                        w->sc[j] = rel[off];
-                    }
-                    for (int i = 0; i < dh; i++) qs[i] = q[h * dh + i] * scale;
-                    attn_head(qs, s->kT + (size_t)h * dh * 2 * K + base, 2 * K, s->v + (size_t)base * d + h * dh, d,
-                              dh, nk, w->sc, att + h * dh);
-                }
                 w->cc[rb] = c;
-                w->tt[rb] = t;
+                w->tt[rb] = s->nB + i;
             }
-            s->nB += cnt > 0 ? cnt : 0;
+            s->nB += cnt;
         }
         if (rb) {
             prog = 1;
             gemm(&L->wo, w->A, ld, rb, w->O, ld);
             for (int r = 0; r < rb; r++) {
                 layer_s *s = &ch[w->cc[r]]->S[l];
-                const float *x1 = RG(s->x1, m->capS, d, w->tt[r]);
+                const float *x1 = RG(s->x1, m->rS, d, w->tt[r]);
                 float *x2 = w->X + (size_t)r * ld;
                 const float *o = w->O + (size_t)r * ld;
                 for (int i = 0; i < d; i++) x2[i] = x1[i] + o[i];
@@ -504,10 +679,9 @@ static int pass(dcws_chan **ch, int n, work *w) {
             for (int r = 0; r < rb; r++) {
                 layer_s *s = &ch[w->cc[r]]->S[l];
                 long t = w->tt[r];
-                memcpy(RG(s->x2, m->capS, d, t), w->X + (size_t)r * ld, d * sizeof(float));
-                float *g = RG(s->g, m->capS, d, t);
+                memcpy(RG(s->x2, m->rS, d, t), w->X + (size_t)r * ld, d * sizeof(float));
                 const float *p = w->H + (size_t)r * ld;
-                for (int i = 0; i < d; i++) g[i] = p[i] * sigm(p[d + i]);
+                glu_n(p, p + d, RG(s->g, m->rS, d, t), d);
             }
         }
         /* C: depthwise conv + SiLU, pointwise, + x2; FFN2 / 2; final LN -> next P */
@@ -526,10 +700,10 @@ static int pass(dcws_chan **ch, int n, work *w) {
                 for (int j = 0; j < m->k; j++) {
                     long u = t - K2 + j;
                     if (u < 0 || u >= s->nB) continue;
-                    const float *g = RG(s->g, m->capS, d, u), *wj = L->wdw_t + (size_t)j * d;
+                    const float *g = RG(s->g, m->rS, d, u), *wj = L->wdw_t + (size_t)j * d;
                     for (int i2 = 0; i2 < d; i2++) y[i2] += wj[i2] * g[i2];
                 }
-                for (int i2 = 0; i2 < d; i2++) y[i2] = silu(y[i2]);
+                silu_n(y, d);
                 w->cc[rc] = c;
                 w->tt[rc] = t;
             }
@@ -541,7 +715,7 @@ static int pass(dcws_chan **ch, int n, work *w) {
             prog = 1;
             gemm(&L->po, w->A, ld, rc, w->O, ld);
             for (int r = 0; r < rc; r++) {
-                const float *x2 = RG(ch[w->cc[r]]->S[l].x2, m->capS, d, w->tt[r]);
+                const float *x2 = RG(ch[w->cc[r]]->S[l].x2, m->rS, d, w->tt[r]);
                 float *x = w->X + (size_t)r * ld;
                 const float *o = w->O + (size_t)r * ld;
                 for (int i = 0; i < d; i++) x[i] = x2[i] + o[i];
@@ -596,6 +770,27 @@ static void make_lin(dcws_model *m, lin *L, const float *w, const float *b, int 
     }
 }
 
+/* A 3x3 convolution (stride 2 in frequency, zero padding 1) on the rows [cin][3 time taps][fin] -> [cout][fout]
+ * as one product: W [cout * fout][cin * 3 * fin], bias per output channel. */
+static void make_conv_lin(dcws_model *m, lin *L, const float *w, const float *b, int cout, int cin, int fin, int fout) {
+    const int k = cin * 3 * fin, n = cout * fout;
+    float *W = calloc((size_t)n * k, sizeof(float)), *B = calloc(n, sizeof(float));
+    for (int oc = 0; oc < cout; oc++)
+        for (int fo = 0; fo < fout; fo++) {
+            B[oc * fout + fo] = b[oc];
+            for (int ic = 0; ic < cin; ic++)
+                for (int kt = 0; kt < 3; kt++)
+                    for (int fi = 0; fi < fin; fi++) {
+                        const int kf = fi - 2 * fo + 1;
+                        if (kf < 0 || kf > 2) continue;
+                        W[(size_t)(oc * fout + fo) * k + (ic * 3 + kt) * fin + fi] = w[((oc * cin + ic) * 3 + kt) * 3 + kf];
+                    }
+        }
+    make_lin(m, L, W, B, n, k, 16);
+    free(W);
+    free(B);
+}
+
 DCWS_API void dcws_free(dcws_model *m) {
     if (!m) return;
     for (int i = 0; i < m->nallocs; i++) free(m->allocs[i]);
@@ -637,10 +832,10 @@ DCWS_API dcws_model *dcws_load(const char *path) {
         if (bad || n_ != (cnt) || p + 4 * (size_t)n_ > end) { bad = 1; (ptr) = NULL; } \
         else { memcpy(dst, p, 4 * (size_t)n_); (ptr) = dst; dst += n_; p += 4 * (size_t)n_; } } while (0)
     int d = m->d, ff = m->ff, R2 = 2 * m->rel_max + 1;
-    const float *wp, *bp, *wcls, *bcls, *wkey = NULL, *bkey = NULL, *nrm = NULL;
+    const float *wc1, *bc1, *wc2, *bc2, *wp, *bp, *wcls, *bcls, *wkey = NULL, *bkey = NULL, *nrm = NULL;
     m->L = calloc(m->layers, sizeof(layer_w));
-    TAKE(m->wc1, m->c1 * m->in_ch * 9); TAKE(m->bc1, m->c1);
-    TAKE(m->wc2, m->c2 * m->c1 * 9); TAKE(m->bc2, m->c2);
+    TAKE(wc1, m->c1 * m->in_ch * 9); TAKE(bc1, m->c1);
+    TAKE(wc2, m->c2 * m->c1 * 9); TAKE(bc2, m->c2);
     TAKE(wp, d * m->c2 * m->f2); TAKE(bp, d); TAKE(m->lnig, d); TAKE(m->lnib, d);
     struct { const float *f1g, *f1b, *f1w1, *f1b1, *f1w2, *f1b2, *ag, *ab, *wqkv, *bqkv, *wo, *bo, *rel,
              *cg, *cb, *wpi, *bpi, *wdw, *bdw, *wpo, *bpo, *f2g, *f2b, *f2w1, *f2b1, *f2w2, *f2b2, *fg, *fb; } t;
@@ -672,6 +867,8 @@ DCWS_API dcws_model *dcws_load(const char *path) {
 #undef TAKE
     free(raw);
     if (bad || p != end) { dcws_free(m); return NULL; }
+    make_conv_lin(m, &m->c1x, wc1, bc1, m->c1, m->in_ch, m->nf, m->f1);
+    make_conv_lin(m, &m->c2x, wc2, bc2, m->c2, m->c1, m->f1, m->f2);
     make_lin(m, &m->proj, wp, bp, d, m->c2 * m->f2, 16);
     {   /* classifier with the key-down logit as column ncls */
         int no = m->ncls + (m->has_key ? 1 : 0);
@@ -695,24 +892,25 @@ DCWS_API dcws_model *dcws_load(const char *path) {
     m->normRlo = sqrt(-2.0 * log(1.0 - m->normQl));
     if (m->normW * m->nf > 4096 || m->normU < 1) { dcws_free(m); return NULL; }
     int big = m->right > 2 * (m->k / 2) ? m->right : 2 * (m->k / 2);
-    m->capK = m->left + m->right + 2 * MAXP + 4;   /* producer may lead by right + 2 MAXP within a pass */
-    m->capS = big + 2 * MAXP + 4;
-    m->capM = m->normW + m->normWarm + CHUNK + 8;
-    m->capI = m->normWarm + CHUNK + 2 * MAXP + 16;
-    m->capC1 = MAXP + 8;
+    /* the producer may lead by right + 2 MAXP within a pass; an attention block reads up to 6 + 15 keys more */
+    m->rK = mkring((uint32_t)(m->left + m->right + 2 * MAXP + 4 + 22));
+    m->rS = mkring((uint32_t)(big + 2 * MAXP + 4));
+    m->rM = mkring((uint32_t)(m->normW + m->normWarm + CHUNK + 8));
+    m->rI = mkring((uint32_t)(m->normWarm + CHUNK + 2 * MAXP + 16));
+    m->rC1 = mkring((uint32_t)(MAXP + 8));
     return m;
 }
 
 DCWS_API void dcws_info(const dcws_model *m, int *out) {
-    int v[8] = {m->d, m->layers, m->left, m->right, m->k, m->ncls, m->has_key, m->capK};
+    int v[8] = {m->d, m->layers, m->left, m->right, m->k, m->ncls, m->has_key, (int)m->rK.cap};
     memcpy(out, v, sizeof v);
 }
 
 /* bytes of state per channel */
 DCWS_API long dcws_state_bytes(const dcws_model *m) {
-    long per_layer = (long)m->capK * 4 * m->d + (long)m->capS * 4 * m->d;
-    return 4 * (per_layer * m->layers + (long)m->capM * m->nf + (long)m->capI * m->in_ch * m->nf +
-                (long)m->capC1 * m->c1 * m->f1);
+    long per_layer = (long)m->rK.cap * 4 * m->d + (long)m->rS.cap * 4 * m->d;
+    return 4 * (per_layer * m->layers + (long)m->rM.cap * m->nf + (long)m->rI.cap * m->in_ch * m->nf +
+                (long)m->rC1.cap * m->c1 * m->f1);
 }
 
 DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
@@ -720,17 +918,18 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
     c->m = m;
     c->mag_input = mag_input;
     c->level = 1.f;
-    c->mag = calloc((size_t)m->capM * m->nf, sizeof(float));
-    c->in = calloc((size_t)m->capI * m->in_ch * m->nf, sizeof(float));
-    c->c1 = calloc((size_t)m->capC1 * m->c1 * m->f1, sizeof(float));
+    c->mag = calloc((size_t)m->rM.cap * m->nf, sizeof(float));
+    c->sorted = calloc((size_t)m->normW * m->nf + 8, sizeof(float));
+    c->in = calloc((size_t)m->rI.cap * m->in_ch * m->nf, sizeof(float));
+    c->c1 = calloc((size_t)m->rC1.cap * m->c1 * m->f1, sizeof(float));
     c->S = calloc(m->layers, sizeof(layer_s));
     for (int l = 0; l < m->layers; l++) {
-        c->S[l].kT = calloc((size_t)m->capK * 2 * m->d, sizeof(float));
-        c->S[l].v = calloc((size_t)m->capK * 2 * m->d, sizeof(float));
-        c->S[l].x1 = calloc((size_t)m->capS * m->d, sizeof(float));
-        c->S[l].q = calloc((size_t)m->capS * m->d, sizeof(float));
-        c->S[l].x2 = calloc((size_t)m->capS * m->d, sizeof(float));
-        c->S[l].g = calloc((size_t)m->capS * m->d, sizeof(float));
+        c->S[l].kT = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
+        c->S[l].v = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
+        c->S[l].x1 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
+        c->S[l].q = calloc((size_t)m->rS.cap * m->d, sizeof(float));
+        c->S[l].x2 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
+        c->S[l].g = calloc((size_t)m->rS.cap * m->d, sizeof(float));
     }
     return c;
 }
@@ -740,7 +939,7 @@ DCWS_API void dcws_close(dcws_chan *c) {
     for (int l = 0; l < c->m->layers; l++) {
         free(c->S[l].kT); free(c->S[l].v); free(c->S[l].x1); free(c->S[l].q); free(c->S[l].x2); free(c->S[l].g);
     }
-    free(c->S); free(c->mag); free(c->in); free(c->c1);
+    free(c->S); free(c->mag); free(c->sorted); free(c->in); free(c->c1);
     free(c);
 }
 
@@ -771,11 +970,11 @@ DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, con
             long b = a + CHUNK < frames[c] ? a + CHUNK : frames[c];
             for (long i = a; i < b; i++) {
                 if (cc->mag_input) {
-                    memcpy(RG(cc->mag, m->capM, m->nf, cc->nm), in[c] + i * m->nf, sizeof(float) * m->nf);
+                    memcpy(RG(cc->mag, m->rM, m->nf, cc->nm), in[c] + i * m->nf, sizeof(float) * m->nf);
                     cc->nm++;
                 } else {
                     int wi = m->in_ch * m->nf;
-                    memcpy(RG(cc->in, m->capI, wi, cc->nin), in[c] + i * wi, sizeof(float) * wi);
+                    memcpy(RG(cc->in, m->rI, wi, cc->nin), in[c] + i * wi, sizeof(float) * wi);
                     cc->nin++;
                 }
             }

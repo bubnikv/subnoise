@@ -104,18 +104,10 @@ Steps 1-3 done (first cut):
   run13_s4; magnitude input equal to `running_normalize` + PyTorch (warm-up, short streams, a keyed stretch);
   7 channels of different lengths batched = each alone (1e-5).
 
-Speed, ms per keyed channel-second, one i5-13400 core while the machine ran training and evaluations (load ~22;
-e04's own window kernel measured 1.54 here vs ~0.6 quiet, so divide by ~2.5 for a quiet machine):
-
-| model | scalar ref | portable | AVX2 1 ch | AVX2 32 ch | state / ch |
-|---|---|---|---|---|---|
-| e04 window kernel (d64, 6 s windows every 3 s) | | | 1.54 | | |
-| d64 streaming (run13_s4) | 7.2 | 2.4-2.7 | **0.89** | 0.93 | 0.64 MB |
-| d96 streaming (M1 candidate) | 19.3 | 4.2 | **1.10** | 1.30 | 0.96 MB |
-| d128 streaming | 42.0 | 5.8-6.9 | 2.81 | 1.82 | 1.28 MB |
-
-So M1's d96 streaming model fits e04's budget with ~15-30 % to spare; d64 costs ~60 % of e04. Batching channels
-does not help yet at d64/d96 (16 frames per channel already fill the GEMM tiles; 32 channels' state exceeds L2).
+Speed: profiled and optimised on real air, see `docs/KERNEL_PROFILE.md` (cycles counted on the P-cores; the
+earlier wall-clock table here was distorted by the loaded machine and is withdrawn). Per channel-second:
+e04 window kernel 2.2-2.5 M cycles; d64 streaming 1.4 M (~0.6x e04); **d96 streaming 2.3 M (~1.0x e04: at budget,
+not under it)**; d128 4.1 M (~1.8x). Instructions per multiply-add now equal e04's kernel (0.35).
 Next: quiet-machine numbers; halve the state (values need no doubled ring; float16 K/V); NEON test on ARM;
 runtime ISA dispatch; per-ISA parity in CI; IonoSpotter integration (step 5).
 
