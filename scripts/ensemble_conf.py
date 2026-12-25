@@ -86,40 +86,27 @@ def main():
                 print(f"{i + 1} clips", flush=True)
     rows = [json.loads(l) for l in open(path)]
     norm = eo.norm
-
-    def stats(c):
-        c = np.array(c) if c else np.array([0.0])
-        return [c.mean(), c.min(), (c < 0.6).mean()]
-    X, err = [], []
-    for r in rows:
-        ref, Rt, Ct, Et = norm(r["ref"]), norm(r["R"]), norm(r["C"]), norm(r["E"])
-        L = max(1, len(Rt), len(Ct))
-        X.append(stats(r["Rc"]) + stats(r["Cc"]) + [lev(Rt, Ct) / L, lev(Rt, Et) / L, lev(Ct, Et) / L,
-                                                    (len(Rt) - len(Ct)) / L, 1.0])
-        err.append((lev(ref, Rt), lev(ref, Ct), len(ref)))
-    X, err = np.array(X), np.array(err, float)
+    from subnoise.ensemble import Selector, features
+    X = np.array([features(r["R"], r["Rc"], r["C"], r["Cc"], r["E"]) for r in rows])
+    err = np.array([(lev(norm(r["ref"]), norm(r["R"])), lev(norm(r["ref"]), norm(r["C"])), len(norm(r["ref"])))
+                    for r in rows], float)
     cal = np.array([zlib.crc32(r["clip_id"].encode()) % 2 == 0 for r in rows])
     y = np.where(err[:, 1] < err[:, 0], 1.0, np.where(err[:, 0] < err[:, 1], 0.0, 0.5))
 
-    def fit(cols):
-        Xc = X[:, cols]
-        mu, sd = Xc[cal].mean(0), Xc[cal].std(0) + 1e-9
-        Z = (Xc - mu) / sd
-        Z[:, -1] = 1.0
-        w = np.zeros(Z.shape[1])
-        for _ in range(4000):
-            p = 1 / (1 + np.exp(-Z[cal] @ w))
-            w -= 0.3 * Z[cal].T @ (p - y[cal]) / cal.sum()
-        p = 1 / (1 + np.exp(-Z[~cal] @ w))
-        e = np.where(p > 0.5, err[~cal, 1], err[~cal, 0])
+    def fit(cols, save=None):
+        sel = Selector.fit(X[cal], y[cal], cols)
+        if save:
+            sel.save(save)
+        e = np.where(sel.p_second(X[~cal]) > 0.5, err[~cal, 1], err[~cal, 0])
         return 100 * e.sum() / err[~cal, 2].sum()
     n = err[~cal, 2].sum()
     lines = [f"# Ensemble with confidences ({len(rows)} padded test clips; report half {int((~cal).sum())})\n",
              "| system | CER |", "|---|---|",
              f"| {Path(a.ckpt).parent.name} | {100 * err[~cal, 0].sum() / n:.2f} % |", f"| CWformer | {100 * err[~cal, 1].sum() / n:.2f} % |",
              f"| selector, text agreement only | {fit([6, 7, 8, 9, 10]):.2f} % |",
-             f"| selector, confidences + agreement | **{fit(list(range(11))):.2f} %** |",
-             f"| oracle per clip | {100 * err[~cal, :2].min(1).sum() / n:.2f} % |"]
+             f"| selector, confidences + agreement | **{fit(list(range(11)), str(Path(a.out) / 'selector.json')):.2f} %** |",
+             f"| oracle per clip | {100 * err[~cal, :2].min(1).sum() / n:.2f} % |",
+             "", "selector.json: subnoise.ensemble.Selector (fit on the calibration half)"]
     text = "\n".join(lines)
     print(text)
     (Path(a.out) / "summary.md").write_text(text + "\n")
