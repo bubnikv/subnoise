@@ -5,6 +5,8 @@
 - streaming kernel (engine/kernel/stream, libdcws): stream-ready conformers, each tile run as one stream (equal to a
   PyTorch pass over that tile), so the windowed evaluation's numbers stay comparable.
 Anything else (d128 windowed, TCN, GRU) raises: no silent fallback. 10-50x faster than the PyTorch path on a CPU.
+onepass=True (stream kernel only): each over as ONE stream through libdcws and libdcwt (subnoise.stream_text), the
+whole live decoder in C: the same text as Decoder(stream=True) up to the kernel's float rounding.
 """
 from __future__ import annotations
 
@@ -18,7 +20,8 @@ from .stitch import StitchCfg
 
 
 class KernelDecoder(Decoder):
-    def __init__(self, model=None, blob: str | None = None, stitch=None, kind: str | None = None):
+    def __init__(self, model=None, blob: str | None = None, stitch=None, kind: str | None = None,
+                 onepass: bool = False):
         """model: a NarrowConformer (exported to a temporary blob), or blob: a window-kernel blob (e04's)."""
         self.stitch = stitch if stitch is not None else StitchCfg()
         self.fps = 3200 / 48
@@ -38,6 +41,9 @@ class KernelDecoder(Decoder):
         if kind is None:
             kind = "stream" if getattr(model, "stream_ready", False) and cfg.encoder == "conformer" else "window"
         self.kind = kind
+        if onepass and kind != "stream":
+            raise ValueError("onepass needs the streaming kernel (a stream-ready conformer)")
+        self.onepass = onepass
         fd, self._tmp = tempfile.mkstemp(suffix=".blob")
         os.close(fd)
         if kind == "stream":
@@ -54,6 +60,25 @@ class KernelDecoder(Decoder):
     def __del__(self):
         if getattr(self, "_tmp", None) and os.path.exists(self._tmp):
             os.unlink(self._tmp)
+
+    def decode_many(self, mags, fixed_p=None):
+        if not getattr(self, "onepass", False):
+            return super().decode_many(mags, fixed_p)
+        from ..streaming import stream_features
+        from ..stream_text import CStreamText
+        from .decoder import TileMaker
+        c = self.stitch
+        if c.key_gate > 0 or c.char_gate > 0:
+            raise ValueError("libdcwt implements the word gap rules and the word gate only")
+        kw = dict(gap_rule=c.gap_rule, word_gap_s=c.word_gap_s, silence_s=c.silence_s, word_gate=c.word_gate,
+                  word_gate_ctx_s=c.word_gate_ctx_s)
+        out = []
+        for m, fp in zip(mags, fixed_p or [None] * len(mags)):
+            f = stream_features(m, TileMaker(m, "running").running, self.fps, fixed_p=fp)      # [2, T, 3]
+            lp, kl = self.k.run(np.ascontiguousarray(f.transpose(1, 0, 2)), block=64)
+            st = CStreamText(**kw)
+            out.append(st.push(lp, kl) + st.flush())
+        return out
 
     def _run(self, tiles, with_key: bool = False):
         if with_key and not self.k.has_key:      # the PyTorch path raises too (no aux heads): no invented keys

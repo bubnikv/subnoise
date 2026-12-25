@@ -1,0 +1,54 @@
+"""Stream-native text decoding: the Python reference equals the evaluation's stitcher on one window, libdcwt equals
+the reference, and pushes of any size give the same text."""
+import numpy as np
+import pytest
+
+from subnoise.config import BLANK_INDEX, NUM_CLASSES, SPACE_INDEX
+from subnoise.eval.stitch import PosteriorStitcher, StitchCfg
+from subnoise.stream_text import decode
+
+SETTINGS = [{}, dict(word_gate=0.5, word_gate_ctx_s=3.0), dict(gap_rule="silence", word_gate=0.5, word_gate_ctx_s=3.0),
+            dict(gap_rule="silence", silence_s=0.25, word_gate=0.97, word_gate_ctx_s=0.5),
+            dict(word_gap_s=0.3, word_gate=0.97), dict(word_gap_s=float("inf"))]
+
+
+def fake_stream(seed, n=1500):
+    """CTC-like posteriors: blank most of the time, character runs of 1-4 frames of varying confidence, spaces now
+    and then, key-down logits loosely following the characters; long noise stretches."""
+    rng = np.random.default_rng(seed)
+    logits = rng.normal(0, 1, (n, NUM_CLASSES))
+    logits[:, BLANK_INDEX] += 6
+    key = rng.normal(-2, 1.5, n)
+    t = 0
+    while t < n:
+        t += int(rng.integers(1, 60))
+        if t >= n:
+            break
+        c = SPACE_INDEX if rng.random() < 0.08 else int(rng.integers(0, 40))
+        ln = int(rng.integers(1, 5))
+        logits[t:t + ln, c] += rng.uniform(3, 12)
+        key[max(0, t - 8):t + ln] += rng.uniform(1, 5)
+        t += ln
+    lp = logits - np.log(np.exp(logits).sum(1, keepdims=True))
+    return lp.astype(np.float32), key.astype(np.float32)
+
+
+@pytest.mark.parametrize("kw", SETTINGS)
+def test_reference_equals_stitcher(kw):
+    for seed in range(6):
+        lp, kl = fake_stream(seed)
+        st = PosteriorStitcher(StitchCfg(**kw))
+        st.add_window(0, lp, True, 1 / (1 + np.exp(-kl)))
+        st.take(True)
+        assert decode(lp, kl, **kw) == st.transcript
+
+
+@pytest.mark.parametrize("kw", SETTINGS)
+def test_c_equals_reference_any_chunking(kw):
+    pytest.importorskip("ctypes")
+    for seed in range(12):
+        lp, kl = fake_stream(100 + seed, 3000)
+        ref = decode(lp, kl, **kw)
+        for chunk in (0, 1, 7, 64):
+            assert decode(lp, kl, chunk=chunk, **kw) == ref
+            assert decode(lp, kl, chunk=chunk, c=True, **kw) == ref

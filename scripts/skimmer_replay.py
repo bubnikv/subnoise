@@ -88,6 +88,24 @@ def find_transmissions(P: np.ndarray, rate: float, min_db=12.0, active=0.2, gap_
     return sorted(out)
 
 
+UNGLUE = False      # --unglue (with --rescore): calls inside tokens whose word spaces were lost
+
+
+def unglue(tok: str, known):
+    """Pieces of a glued token ('TU4L5O', 'AD4ESRK3GI', 'EA4RKCEA4RKC') that are calls the same decoder also
+    decoded as clean tokens near this frequency (known): every occurrence, longest first, non-overlapping."""
+    out, i = [], 0
+    while i < len(tok) - 2:
+        for b in range(min(len(tok), i + 8), i + 2, -1):
+            if tok[i:b] in known:
+                out.append(tok[i:b])
+                i = b
+                break
+        else:
+            i += 1
+    return out
+
+
 def spots_of(text: str, f_hz: float, t_s: float, despace: bool = True):
     """Call-shaped tokens; despace: also runs of 3-8 single-character tokens joined (a slow or Farnsworth sender's
     'O K 1 A B C', as SDRIAK's call extractor's despace option), the longest valid join per run start."""
@@ -129,8 +147,11 @@ def main():
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--rescore", action="store_true", help="score an existing decodes.jsonl in --out (spot time = "
                                                                     "the transmission's start)")
+    ap.add_argument("--unglue", action="store_true", help="also call-shaped pieces of glued tokens (see unglue)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    global UNGLUE
+    UNGLUE = a.unglue
     import torch
     torch.set_num_threads(a.threads)
     import decode_wav as dw
@@ -152,6 +173,22 @@ def main():
         for rec in tx:
             for m, h in rec["hyp"].items():
                 spots[m] += spots_of(h, rec["khz"] * 1e3, rec["t0"])
+        if UNGLUE:
+            from eval_offair import norm
+            for m in list(spots):
+                clean = collections.defaultdict(set)
+                for c_, f_, _ in spots[m]:
+                    for d in (-1, 0, 1):
+                        clean[round(f_ / 1e3) + d].add(c_)
+                extra = []
+                for rec in tx:
+                    if m not in rec["hyp"]:
+                        continue
+                    kn = clean[round(rec["khz"])]
+                    for tok in norm(rec["hyp"][m]).split():
+                        if len(tok) > 4 and tok not in kn:
+                            extra += [(c_, rec["khz"] * 1e3, rec["t0"]) for c_ in unglue(tok, kn)]
+                spots[m] += extra
     t = time.time()
     if not a.rescore:
         P = spectrogram(iq)

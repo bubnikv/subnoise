@@ -33,6 +33,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--stride", type=int, default=4)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--ckpt", default="checkpoints/run16_real/last.pt", help="our system R")
+    ap.add_argument("--kernel", action="store_true", help="run R through the C kernels (KernelDecoder)")
+    ap.add_argument("--reuse", default=None,
+                    help="rows.jsonl of an earlier run with the same --stride: CWformer and e04 copied, not rerun")
     a = ap.parse_args()
     import torch
     torch.set_num_threads(1)
@@ -48,12 +52,16 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     path = Path(a.out) / "rows.jsonl"
     done = {json.loads(l)["clip_id"] for l in open(path)} if path.exists() else set()
-    R = Decoder(dw.load_model("checkpoints/run16_real/last.pt", None).eval(), device="cpu")
-    C = CWformerWeb(threads=1)
-    E = KernelDecoder(blob="/mnt/data/subnoise/derived/kbench/e04.fused")
+    m = dw.load_model(a.ckpt, None).eval()
+    R = KernelDecoder(m) if a.kernel else Decoder(m, device="cpu")
+    old = {}
+    if a.reuse:
+        old = {o["clip_id"]: o for o in map(json.loads, open(a.reuse))}
+    C = None if a.reuse else CWformerWeb(threads=1)
+    E = None if a.reuse else KernelDecoder(blob="/mnt/data/subnoise/derived/kbench/e04.fused")
     with open(path, "a") as fo:
         for i, r in enumerate(eo.clips("test", None, a.stride)):
-            if r["clip_id"] in done:
+            if r["clip_id"] in done or (a.reuse and r["clip_id"] not in old):
                 continue
             x, fs = eo.read_wav(r["wav_bytes"])
             x = eo.pad_noise(x, fs, 1.0, i, shaped=True)
@@ -64,10 +72,15 @@ def main():
             sp = spans_of(lp)
             rtext = " ".join("".join(CHARS[s[0]] for s in sp).split())
             rconf = [float(np.exp(lp[s[1]:s[2] + 1, s[0]].max())) for s in sp if CHARS[s[0]] != " "]
-            ctext, cconf = C.decode_conf(x, fs, pitch)
-            etext = "".join(t for _, t in E.decode_timed(mag))
+            if a.reuse:
+                o = old[r["clip_id"]]
+                ctext, cc, etext = o["C"], o["Cc"], o["E"]
+            else:
+                ctext, cconf = C.decode_conf(x, fs, pitch)
+                cc = [c for c, t in zip(cconf, ctext) if t.strip()]
+                etext = "".join(t for _, t in E.decode_timed(mag))
             fo.write(json.dumps({"clip_id": r["clip_id"], "ref": r["text"], "R": rtext, "Rc": rconf, "C": ctext,
-                                 "Cc": [c for c, t in zip(cconf, ctext) if t.strip()], "E": etext}) + "\n")
+                                 "Cc": cc, "E": etext}) + "\n")
             if (i + 1) % 100 == 0:
                 fo.flush()
                 print(f"{i + 1} clips", flush=True)
@@ -103,7 +116,7 @@ def main():
     n = err[~cal, 2].sum()
     lines = [f"# Ensemble with confidences ({len(rows)} padded test clips; report half {int((~cal).sum())})\n",
              "| system | CER |", "|---|---|",
-             f"| run16_real | {100 * err[~cal, 0].sum() / n:.2f} % |", f"| CWformer | {100 * err[~cal, 1].sum() / n:.2f} % |",
+             f"| {Path(a.ckpt).parent.name} | {100 * err[~cal, 0].sum() / n:.2f} % |", f"| CWformer | {100 * err[~cal, 1].sum() / n:.2f} % |",
              f"| selector, text agreement only | {fit([6, 7, 8, 9, 10]):.2f} % |",
              f"| selector, confidences + agreement | **{fit(list(range(11))):.2f} %** |",
              f"| oracle per clip | {100 * err[~cal, :2].min(1).sum() / n:.2f} % |"]
