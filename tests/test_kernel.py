@@ -67,3 +67,15 @@ def test_rejects_other_shapes():
     from subnoise.model import NarrowConformer
     with pytest.raises(ValueError):
         blob_tensors(NarrowConformer(ModelConfig(d_model=128, ff_dim=256)))
+
+
+def test_rejects_options_the_window_kernel_does_not_implement():
+    import pytest
+    from subnoise.config import ModelConfig
+    from subnoise.export_blob import blob_tensors
+    from subnoise.model import NarrowConformer
+    for kw in (dict(frontend_norm="batch"), dict(pos_enc="rel"), dict(attn_left=100, attn_right=17),
+               dict(edge_taper=10), dict(conv_kernel=31)):
+        with pytest.raises(ValueError):
+            blob_tensors(NarrowConformer(ModelConfig(**kw)).eval())
+    blob_tensors(NarrowConformer(ModelConfig()).eval())        # e04's graph still exports

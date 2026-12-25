@@ -48,6 +48,14 @@ def blob_tensors(m: NarrowConformer) -> list[tuple[str, np.ndarray]]:
             raise ValueError(f"the fused kernel is fixed to {k}={v}; this model has {getattr(cfg, k)}")
     if cfg.in_channels != 1:
         raise ValueError("the fused kernel takes one antenna")
+    # The window kernel runs e04's graph only: refuse every option it does not implement (CODEX review
+    # 2026-12-24: BatchNorm was written as a GroupNorm affine, relative bias / band / taper silently dropped).
+    contract = dict(input_norm="window", input_repr="mag", frontend_norm="group", pos_enc="abs", attn_left=0,
+                    attn_right=0, edge_taper=0, conv_kernel=15, coh_bank=0, n_freq_bins=3, output_time_stride=2)
+    for k, v in contract.items():
+        if getattr(cfg, k, v) != v:
+            raise ValueError(f"the window kernel implements {k}={v!r}; this model has {getattr(cfg, k)!r} "
+                             "(a stream-ready model needs the streaming kernel, docs/STREAMING_KERNEL.md)")
     sd = {k: v.detach().float().numpy() for k, v in m.state_dict().items()}
     out: list[tuple[str, np.ndarray]] = []
 
