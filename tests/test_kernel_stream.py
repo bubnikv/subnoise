@@ -34,12 +34,12 @@ def _model(**kw):
     return m.eval()
 
 
-def _check(m, tmp_path, T=333, blocks=(1, 7, 16, 64)):
+def _check(m, tmp_path, T=333, blocks=(1, 7, 16, 64), lib="opt"):
     from subnoise.export_stream import export
     from subnoise.kernel_stream import StreamKernel
     blob = tmp_path / "m.dcws"
     export(m, str(blob))
-    k = StreamKernel(str(blob))
+    k = StreamKernel(str(blob), lib)
     x = np.abs(np.random.default_rng(1).normal(size=(2, T, 3))).astype(np.float32)
     with torch.no_grad():
         lp_ref, key_ref, _ = m(torch.from_numpy(x)[None], return_aux=True)
@@ -51,8 +51,9 @@ def _check(m, tmp_path, T=333, blocks=(1, 7, 16, 64)):
         assert np.abs(key - key_ref).max() < 1e-3, blk
 
 
-def test_matches_pytorch_d64(tmp_path):
-    _check(_model(), tmp_path)
+@pytest.mark.parametrize("lib", ["opt", "generic", "ref"])
+def test_matches_pytorch_d64(tmp_path, lib):
+    _check(_model(), tmp_path, lib=lib)
 
 
 def test_matches_pytorch_d96(tmp_path):
@@ -71,3 +72,38 @@ def test_run13_s4(tmp_path):
         pytest.skip("no run13_s4")
     from subnoise.export_stream import load_ckpt
     _check(load_ckpt(str(ck)), tmp_path, T=1200, blocks=(16,))
+
+
+def test_magnitude_input_matches_running_normalize(tmp_path):
+    """The kernel's own running normalisation (q90 / q20 by selection, every 8 frames, warm-up) = features'."""
+    from subnoise.config import FeatureConfig
+    from subnoise.export_stream import export
+    from subnoise.features import running_normalize
+    from subnoise.kernel_stream import StreamKernel
+    m = _model()
+    export(m, str(tmp_path / "m.dcws"))
+    k = StreamKernel(str(tmp_path / "m.dcws"))
+    rng = np.random.default_rng(3)
+    for T in (40, 67, 500, 1501):
+        mag = np.abs(rng.normal(size=(T, 3)) + 1j * rng.normal(size=(T, 3))).astype(np.float32)
+        mag[T // 3:T // 2, 1] *= 30.0                       # a keyed stretch: the level must follow
+        feats = running_normalize(mag, FeatureConfig(normalization="running"))
+        with torch.no_grad():
+            lp_ref, key_ref, _ = m(torch.from_numpy(feats)[None], return_aux=True)
+        lp, key = k.run(mag, block=13, mag=True)
+        assert np.abs(lp - lp_ref[0].numpy()).max() < 2e-3, T
+        assert np.abs(key - key_ref[0].numpy()).max() < 2e-3, T
+
+
+def test_many_channels_equal_one_at_a_time(tmp_path):
+    from subnoise.export_stream import export
+    from subnoise.kernel_stream import StreamKernel
+    m = _model()
+    export(m, str(tmp_path / "m.dcws"))
+    k = StreamKernel(str(tmp_path / "m.dcws"))
+    rng = np.random.default_rng(4)
+    xs = [np.abs(rng.normal(size=(T, 2, 3))).astype(np.float32) for T in (5, 100, 333, 640, 1, 77, 400)]
+    multi = k.run_multi(xs, block=16)
+    for x, (lp, key) in zip(xs, multi):
+        lp1, key1 = k.run(x, block=16)
+        assert lp.shape == lp1.shape and np.abs(lp - lp1).max() < 1e-5 and np.abs(key - key1).max() < 1e-5

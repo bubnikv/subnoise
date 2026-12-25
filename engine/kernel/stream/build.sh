@@ -1,9 +1,21 @@
 #!/bin/sh
-# Build libdcws.so (the streaming kernel, scalar reference) into engine/kernel/build/; install by rename.
+# Build the streaming kernel into engine/kernel/build/ (install by rename):
+#   libdcws.so          optimised, AVX2+FMA (x86-64-v3) or NEON on ARM
+#   libdcws_generic.so  optimised code, portable C GEMM (no SIMD flags)
+#   libdcws_ref.so      the scalar reference (parity tests)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="$HERE/../build"
 mkdir -p "$OUT"
-cc -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra -o "$OUT/libdcws.so.tmp" "$HERE/dcws.c" -lm
-mv "$OUT/libdcws.so.tmp" "$OUT/libdcws.so"
-echo "built $OUT/libdcws.so"
+CC=${CC:-cc}
+F="-fPIC -shared -fvisibility=hidden -Wall -Wextra"
+case "$(uname -m)" in
+  x86_64) ISA="-march=x86-64-v3" ;;
+  aarch64|arm64) ISA="-march=armv8-a" ;;
+  *) ISA="" ;;
+esac
+$CC -O3 $ISA -ffast-math $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws.c" -lm
+$CC -O3 -ffast-math $F -o "$OUT/libdcws_generic.so.tmp" "$HERE/dcws.c" -lm
+$CC -O2 $F -o "$OUT/libdcws_ref.so.tmp" "$HERE/dcws_ref.c" -lm
+for l in libdcws libdcws_generic libdcws_ref; do mv "$OUT/$l.so.tmp" "$OUT/$l.so"; done
+echo "built $OUT/libdcws.so libdcws_generic.so libdcws_ref.so"

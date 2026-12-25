@@ -43,7 +43,8 @@ options silently; the whitelist is part of this work):
 | per layer: the layer's input frames not yet complete (right context `attn_right` + conv k/2) | 3 × 24 × 96 floats | ring buffer |
 | per layer: depthwise-conv history (14 frames) | 3 × 14 × 96 floats | ring buffer |
 
-About 0.3 MB per channel at d96 (0.2 MB at d64): 2,000 channels ≈ 0.6 GB, fine on a PC.
+Measured (first cut, doubled K/V rings): 0.96 MB per channel at d96, 0.64 MB at d64: 2,000 channels ≈ 2 GB;
+halving it is on the list.
 
 ## Processing
 
@@ -89,12 +90,34 @@ void dcws_close(dcws_chan *ch);
 
 ## Status (2026-12-25)
 
-Steps 1-2 done: `subnoise/export_stream.py` (blob v2, BatchNorm folded, contract check), `engine/kernel/stream/dcws.c`
-(scalar reference, one channel, rings of 256 frames, input = normalised features), `subnoise/kernel_stream.py`
-(ctypes), `tests/test_kernel_stream.py`: equal to one PyTorch pass over the whole stream at d64 and d96, block sizes
-1 / 7 / 16 / 64, streams of 1-51 frames, and run13_s4 (60 s: log-probs within 1.3e-5, key within 4.4e-6, argmax
-identical on every frame). Scalar speed 5.7 ms per keyed channel-second (loaded CPU; e04's fused AVX2 window kernel
-~0.6 ms): SIMD and cross-channel batching (step 3) must bring ~10x. The running normalisation is still the caller's.
+Steps 1-3 done (first cut):
+- `subnoise/export_stream.py`: blob v2 (BatchNorm folded, relative bias, band, contract check).
+- `engine/kernel/stream/dcws_ref.c` → `libdcws_ref.so`: scalar reference, one channel, features input.
+- `engine/kernel/stream/dcws.c` → `libdcws.so` (AVX2+FMA on x86-64-v3, NEON on ARM) and `libdcws_generic.so`
+  (portable C): many channels per call (`dcws_push_multi` / `dcws_flush_multi`), GEMMs 6x16 over the ready frames
+  of all channels, attention over contiguous transposed keys (doubled rings: no modulo in the inner loops),
+  values accumulated in registers, depthwise conv vectorised over channels, **running normalisation in C**
+  (q90 / q20 by selection every 8 frames, warm-up as `running_normalize`), at most 16 frames per stage per pass so
+  rings stay fixed.
+- `subnoise/kernel_stream.py` (ctypes: `run`, `run(mag=True)`, `run_multi`), `tests/test_kernel_stream.py`
+  (8 tests): all three libraries equal one PyTorch pass at d64 / d96, block sizes 1-64, streams of 1-51 frames,
+  run13_s4; magnitude input equal to `running_normalize` + PyTorch (warm-up, short streams, a keyed stretch);
+  7 channels of different lengths batched = each alone (1e-5).
+
+Speed, ms per keyed channel-second, one i5-13400 core while the machine ran training and evaluations (load ~22;
+e04's own window kernel measured 1.54 here vs ~0.6 quiet, so divide by ~2.5 for a quiet machine):
+
+| model | scalar ref | portable | AVX2 1 ch | AVX2 32 ch | state / ch |
+|---|---|---|---|---|---|
+| e04 window kernel (d64, 6 s windows every 3 s) | | | 1.54 | | |
+| d64 streaming (run13_s4) | 7.2 | 2.4-2.7 | **0.89** | 0.93 | 0.64 MB |
+| d96 streaming (M1 candidate) | 19.3 | 4.2 | **1.10** | 1.30 | 0.96 MB |
+| d128 streaming | 42.0 | 5.8-6.9 | 2.81 | 1.82 | 1.28 MB |
+
+So M1's d96 streaming model fits e04's budget with ~15-30 % to spare; d64 costs ~60 % of e04. Batching channels
+does not help yet at d64/d96 (16 frames per channel already fill the GEMM tiles; 32 channels' state exceeds L2).
+Next: quiet-machine numbers; halve the state (values need no doubled ring; float16 K/V); NEON test on ARM;
+runtime ISA dispatch; per-ISA parity in CI; IonoSpotter integration (step 5).
 
 ## Work plan (about 2-3 days)
 
