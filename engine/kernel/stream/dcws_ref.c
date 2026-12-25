@@ -12,6 +12,9 @@
  *   output: LayerNorm, classifier, log-softmax, key-down logit.
  * Frames outside the stream are zero padding (convolutions) or absent (attention keys), exactly as one forward
  * pass of NarrowConformer over the whole stream (equal to subnoise.streaming.stream_forward).
+ * Multirate models (header slot 15; ModelConfig.layer_rates): a rate-2 layer merges input frame pairs (2i, 2i+1)
+ * by its pair projection (a last odd frame pairs with zeros), runs A-C on the merged frames with its band halved
+ * (ceil), and adds its change y_i - z_i to both full-rate frames of the pair.
  */
 #include <math.h>
 #include <stdint.h>
@@ -30,6 +33,8 @@ typedef struct {
     const float *lnag, *lnab, *wqkv, *bqkv, *wo, *bo, *rel;
     const float *lncg, *lncb, *wpi, *bpi, *wdw, *bdw, *wpo, *bpo;
     const float *lnfg, *lnfb;
+    int rate, left, right;             /* multirate: frame period (1, 2) and band in the layer's own frames */
+    const float *wdn, *bdn;            /* rate 2: pair projection [d][2d], [d] */
 } layer_w;
 
 typedef struct {
@@ -43,6 +48,8 @@ typedef struct {
 typedef struct {
     float *x1, *qkv, *x2, *g;          /* rings [cap][d], [cap][3d], [cap][d], [cap][d] */
     long nin, nA, nB, nC;              /* frames received (input = previous stage's output), done by A, B, C */
+    float *xf, *z;                     /* rate 2: full-rate input ring [cap][d], merged frames [cap][d] */
+    long nfull, npair;                 /* rate 2: full-rate frames received, pairs merged */
 } layer_s;
 
 typedef struct {
@@ -114,6 +121,25 @@ static void emit(dcws_chan *c, const float *x) {
 
 /* a new input frame x for layer l (or the output when l == layers) */
 static void feed(dcws_chan *c, int l, const float *x);
+static void feed_inner(dcws_chan *c, int l, const float *x);
+
+/* frames of the whole stream in layer l's own frames (known once ended) */
+static long total_l(const dcws_chan *c, int l) { return c->m->L[l].rate == 2 ? (c->total + 1) / 2 : c->total; }
+
+/* rate 2: merge the pair (2i, 2i+1) of full-rate frames (b == NULL: the last odd frame with zeros) */
+static void merge(dcws_chan *c, int l, const float *a, const float *b) {
+    const dcws_model *m = c->m;
+    layer_s *s = &c->S[l];
+    int d = m->d;
+    float cat[1024], *z = R(s->z, m->cap, d, s->npair);
+    memcpy(cat, a, sizeof(float) * d);
+    if (b) memcpy(cat + d, b, sizeof(float) * d); else memset(cat + d, 0, sizeof(float) * d);
+    linear(cat, z, m->L[l].wdn, m->L[l].bdn, 2 * d, d);
+    s->npair++;
+    float buf[512];
+    memcpy(buf, z, sizeof(float) * d);
+    feed_inner(c, l, buf);
+}
 
 static int layer_step(dcws_chan *c, int l) {
     const dcws_model *m = c->m;
@@ -121,12 +147,17 @@ static int layer_step(dcws_chan *c, int l) {
     const layer_w *w = &m->L[l];
     int d = m->d, cap = m->cap, dh = d / m->heads, K2 = m->k / 2;
     int prog = 0;
+    const long tot = total_l(c, l);
+    if (w->rate == 2 && c->ended && s->nfull == c->total && (c->total & 1) && s->npair * 2 < s->nfull) {
+        merge(c, l, R(s->xf, cap, d, s->nfull - 1), NULL);       /* the last odd frame pairs with zeros */
+        prog = 1;
+    }
     /* B: attention for frame nB */
-    while (s->nB < s->nA && (s->nA >= s->nB + m->right + 1 || (c->ended && s->nA >= c->total))) {
+    while (s->nB < s->nA && (s->nA >= s->nB + w->right + 1 || (c->ended && s->nA >= tot))) {
         long t = s->nB;
-        long lo = t - m->left > 0 ? t - m->left : 0;
-        long hi = t + m->right < s->nA - 1 ? t + m->right : s->nA - 1;
-        float *att = c->tmp, *sc = c->tmp + d, *o = sc + (m->left + m->right + 1);
+        long lo = t - w->left > 0 ? t - w->left : 0;
+        long hi = t + w->right < s->nA - 1 ? t + w->right : s->nA - 1;
+        float *att = c->tmp, *sc = c->tmp + d, *o = sc + (w->left + w->right + 1);
         const float *q = R(s->qkv, cap, 3 * d, t);
         float scale = 1.f / sqrtf((float)dh);
         for (int h = 0; h < m->heads; h++) {
@@ -164,7 +195,7 @@ static int layer_step(dcws_chan *c, int l) {
         prog = 1;
     }
     /* C: conv module rest, FFN2, final LN -> next layer */
-    while (s->nC < s->nB && (s->nB >= s->nC + K2 + 1 || (c->ended && s->nB >= c->total))) {
+    while (s->nC < s->nB && (s->nB >= s->nC + K2 + 1 || (c->ended && s->nB >= tot))) {
         long t = s->nC;
         float *y = c->tmp, *o = y + d, *x = o + d, *ft = x + d;
         for (int i = 0; i < d; i++) {
@@ -186,7 +217,18 @@ static int layer_step(dcws_chan *c, int l) {
         prog = 1;
         float buf[512];
         memcpy(buf, out, sizeof(float) * d);
-        feed(c, l + 1, buf);
+        if (w->rate == 1) {
+            feed(c, l + 1, buf);
+            continue;
+        }
+        const float *z = R(s->z, cap, d, t);                 /* the change, added to both frames of the pair */
+        for (int i = 0; i < d; i++) buf[i] -= z[i];
+        for (long u = 2 * t; u < 2 * t + 2 && u < s->nfull; u++) {
+            float o2[512];
+            const float *xf = R(s->xf, cap, d, u);
+            for (int i = 0; i < d; i++) o2[i] = xf[i] + buf[i];
+            feed(c, l + 1, o2);
+        }
     }
     return prog;
 }
@@ -197,6 +239,19 @@ static void feed(dcws_chan *c, int l, const float *x) {
         emit(c, x);
         return;
     }
+    if (m->L[l].rate == 2) {
+        layer_s *s = &c->S[l];
+        memcpy(R(s->xf, m->cap, m->d, s->nfull), x, sizeof(float) * m->d);
+        s->nfull++;
+        if (!(s->nfull & 1))
+            merge(c, l, R(s->xf, m->cap, m->d, s->nfull - 2), R(s->xf, m->cap, m->d, s->nfull - 1));
+        return;
+    }
+    feed_inner(c, l, x);
+}
+
+static void feed_inner(dcws_chan *c, int l, const float *x) {
+    const dcws_model *m = c->m;
     layer_s *s = &c->S[l];
     const layer_w *w = &m->L[l];
     int d = m->d, cap = m->cap;
@@ -323,6 +378,17 @@ DCWS_API dcws_model *dcws_load(const char *path) {
         m->L = calloc(m->layers, sizeof(layer_w));
         for (int l = 0; l < m->layers && !bad; l++) {
             layer_w *w = &m->L[l];
+            w->rate = 1;
+            if (h[15]) {                                   /* multirate: the layer's rate (+ pair projection) */
+                const float *r_;
+                TAKE(r_, 1);
+                if (bad) break;
+                w->rate = (int)r_[0];
+                if (w->rate != 1 && w->rate != 2) { bad = 1; break; }
+                if (w->rate == 2) { TAKE(w->wdn, 2 * d * d); TAKE(w->bdn, d); }
+            }
+            w->left = (m->left + w->rate - 1) / w->rate;
+            w->right = (m->right + w->rate - 1) / w->rate;
             TAKE(w->f1.ln1g, d); TAKE(w->f1.ln1b, d); TAKE(w->f1.w1, ff * d); TAKE(w->f1.b1, ff);
             TAKE(w->f1.w2, d * ff); TAKE(w->f1.b2, d);
             TAKE(w->lnag, d); TAKE(w->lnab, d); TAKE(w->wqkv, 3 * d * d); TAKE(w->bqkv, 3 * d);
@@ -367,6 +433,10 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m) {
         c->S[l].qkv = calloc((size_t)m->cap * 3 * m->d, sizeof(float));
         c->S[l].x2 = calloc((size_t)m->cap * m->d, sizeof(float));
         c->S[l].g = calloc((size_t)m->cap * m->d, sizeof(float));
+        if (m->L[l].rate == 2) {
+            c->S[l].xf = calloc((size_t)m->cap * m->d, sizeof(float));
+            c->S[l].z = calloc((size_t)m->cap * m->d, sizeof(float));
+        }
     }
     c->tmp = calloc(8192 + 8 * (size_t)(m->d + m->ff) + m->left + m->right, sizeof(float));
     return c;
@@ -376,6 +446,7 @@ DCWS_API void dcws_close(dcws_chan *c) {
     if (!c) return;
     for (int l = 0; l < c->m->layers; l++) {
         free(c->S[l].x1); free(c->S[l].qkv); free(c->S[l].x2); free(c->S[l].g);
+        free(c->S[l].xf); free(c->S[l].z);
     }
     free(c->S); free(c->in); free(c->c1); free(c->tmp);
     free(c);

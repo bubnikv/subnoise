@@ -21,7 +21,7 @@ MAGIC, VERSION = b"DCWS", 2
 
 def check_contract(m: NarrowConformer) -> None:
     c = m.cfg
-    need = dict(layer_rates="", encoder="conformer", input_norm="running", input_repr="mag", frontend_norm="batch", edge_taper=0, coh_bank=0,
+    need = dict(encoder="conformer", input_norm="running", input_repr="mag", frontend_norm="batch", edge_taper=0, coh_bank=0,
                 n_freq_bins=3, output_time_stride=2)
     for k, v in need.items():
         if getattr(c, k, v) != v:
@@ -46,9 +46,18 @@ def tensors(m: NarrowConformer) -> list[np.ndarray]:
         put(sd[f"frontend.{bn}.bias"] - sd[f"frontend.{bn}.running_mean"] * s)
     for k in ("input_projection.weight", "input_projection.bias", "input_norm.weight", "input_norm.bias"):
         put(sd[k])
-    rel = hasattr(m.encoder[0], "rel_bias")
+    rel = m.cfg.pos_enc == "rel"
+    from .model import layer_rates
+    rates = layer_rates(m.cfg)
+    multirate = any(r != 1 for r in rates)
     for i in range(m.cfg.n_layers):
         p = f"encoder.{i}."
+        if multirate:                    # header slot 15 set: per layer its rate (+ the pair projection)
+            put(np.array([float(rates[i])]))
+            if rates[i] != 1:
+                put(sd[p + "down.weight"])
+                put(sd[p + "down.bias"])
+                p += "block."
         for f in ("ffn1",):
             for k in ("norm.weight", "norm.bias", "linear1.weight", "linear1.bias", "linear2.weight", "linear2.bias"):
                 put(sd[p + f + "." + k])
@@ -72,12 +81,13 @@ def tensors(m: NarrowConformer) -> list[np.ndarray]:
 
 
 def export(m: NarrowConformer, path: str) -> None:
+    from .model import layer_rates
     m = m.eval()
     c = m.cfg
     c1, c2 = c.frontend_channels
     hdr = [c.d_model, c.ff_dim, c.n_heads, c.n_layers, c.conv_kernel, c.attn_left, c.attn_right,
            c.rel_max if c.pos_enc == "rel" else 0, c.in_channels, c1, c2, c.num_classes, int(bool(c.aux_heads)),
-           c.n_freq_bins, 0, 0]
+           c.n_freq_bins, 0, int(any(r != 1 for r in layer_rates(c)))]
     with open(path, "wb") as f:
         f.write(MAGIC + struct.pack("<i", VERSION) + struct.pack("<16i", *hdr))
         for t in tensors(m):

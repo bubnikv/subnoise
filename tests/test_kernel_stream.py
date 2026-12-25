@@ -29,8 +29,12 @@ def _model(**kw):
                 mod.running_var.uniform_(0.5, 2.0)
                 mod.weight.uniform_(0.5, 1.5)
                 mod.bias.uniform_(-0.2, 0.2)
-        for b in m.encoder:
-            b.rel_bias.normal_(0, 0.5)
+        for b in m.modules():
+            if hasattr(b, "rel_bias"):
+                b.rel_bias.normal_(0, 0.5)
+            if hasattr(b, "down"):        # multirate: a pair projection away from the plain average
+                b.down.weight.add_(torch.randn_like(b.down.weight) * 0.1)
+                b.down.bias.uniform_(-0.2, 0.2)
     return m.eval()
 
 
@@ -95,10 +99,11 @@ def test_magnitude_input_matches_running_normalize(tmp_path):
         assert np.abs(key - key_ref[0].numpy()).max() < 2e-3, T
 
 
-def test_many_channels_equal_one_at_a_time(tmp_path):
+@pytest.mark.parametrize("kw", [{}, dict(n_layers=4, layer_rates="1,2,2,1")])
+def test_many_channels_equal_one_at_a_time(tmp_path, kw):
     from subnoise.export_stream import export
     from subnoise.kernel_stream import StreamKernel
-    m = _model()
+    m = _model(**kw)
     export(m, str(tmp_path / "m.dcws"))
     k = StreamKernel(str(tmp_path / "m.dcws"))
     rng = np.random.default_rng(4)
@@ -146,3 +151,15 @@ def test_binding_runs_under_python_O(tmp_path):
             "print(k.run_multi([x], block=32)[0][0].shape[0], k.run(x)[0].shape[0])") % (str(ROOT), str(tmp_path / "m.dcws"))
     out = subprocess.run([sys.executable, "-O", "-c", code], capture_output=True, text=True, check=True).stdout.split()
     assert out == ["600", "600"]
+
+
+@pytest.mark.parametrize("lib", ["ref", "opt", "generic"])
+@pytest.mark.parametrize("T", [333, 334, 401, 1203])
+def test_matches_pytorch_multirate(tmp_path, lib, T):
+    m = _model(n_layers=4, layer_rates="1,2,2,1")
+    _check(m, tmp_path, T=T, lib=lib)
+
+
+def test_multirate_d96_rate2_first_and_last(tmp_path):
+    m = _model(n_layers=3, layer_rates="2,1,2", d_model=96, ff_dim=192, n_heads=4)
+    _check(m, tmp_path, T=777)

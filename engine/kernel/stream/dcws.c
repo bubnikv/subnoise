@@ -50,11 +50,13 @@ typedef struct {
     lin f1a, f1b, f2a, f2b, qkv, wo, pi, po;
     const float *lnag, *lnab, *lncg, *lncb, *lnfg, *lnfb, *rel;
     float *wdw_t, *bdw;                                /* depthwise [k][d] (transposed), bias [d] */
+    int rate, left, right;                             /* multirate: frame period 1 / 2, band in its own frames */
+    lin dn;                                            /* rate 2: pair projection [2d] -> [d] */
 } layer_w;
 
 typedef struct {
     int d, ff, heads, layers, k, left, right, rel_max, in_ch, c1, c2, ncls, has_key, nf, f1, f2;
-    ring_t rK, rS, rI, rM, rC1;
+    ring_t rK, rS, rI, rM, rC1, rX;                    /* rX: rate-2 layers' full-rate inputs and merged frames */
     int normW, normWarm, normU;
     double normRhi, normRlo, normQ, normQl, normMinRel, normMinAbs;
     const float *lnig, *lnib, *lnog, *lnob;
@@ -71,6 +73,8 @@ typedef struct {
                                                           rings, so any window of <= capK keys is contiguous */
     float *x1, *q, *x2, *g;                            /* [capS][d] */
     long nA, nB, nC;
+    float *xf, *z;                                     /* rate 2: full-rate inputs, merged frames [capX][d] */
+    long nfull, npair;
 } layer_s;
 
 typedef struct {
@@ -576,14 +580,14 @@ static void attention_frames(const dcws_model *m, const layer_w *L, layer_s *s, 
     const int NV = dh / 8;
     if (dh % 8 == 0 && NV >= 2 && NV <= 4) {
         const int Rm = ATTN_RMAX[NV];
-        const int bias_inplace = m->rel_max >= m->left && m->rel_max >= m->right;
+        const int bias_inplace = m->rel_max >= L->left && m->rel_max >= L->right;
         for (long tb = t0; tb < t0 + cnt; tb += Rm) {
             const int Rb = (int)(t0 + cnt - tb < Rm ? t0 + cnt - tb : Rm);
             long lo[6], hi[6];
             for (int r = 0; r < Rb; r++) {
                 const long t = tb + r;
-                lo[r] = t - m->left > 0 ? t - m->left : 0;
-                hi[r] = t + m->right < s->nA - 1 ? t + m->right : s->nA - 1;
+                lo[r] = t - L->left > 0 ? t - L->left : 0;
+                hi[r] = t + L->right < s->nA - 1 ? t + L->right : s->nA - 1;
             }
             const long LO = lo[0], HI = hi[Rb - 1];
             const int nU = (int)(HI - LO + 1), nUp = (nU + 15) & ~15, base = (int)rmod(m->rK, LO);
@@ -616,8 +620,8 @@ static void attention_frames(const dcws_model *m, const layer_w *L, layer_s *s, 
     }
 #endif
     for (long t = t0; t < t0 + cnt; t++) {
-        const long lo = t - m->left > 0 ? t - m->left : 0;
-        const long hi = t + m->right < s->nA - 1 ? t + m->right : s->nA - 1;
+        const long lo = t - L->left > 0 ? t - L->left : 0;
+        const long hi = t + L->right < s->nA - 1 ? t + L->right : s->nA - 1;
         const int base = (int)rmod(m->rK, lo), nk = (int)(hi - lo + 1);
         const float *q = RG(s->q, m->rS, d, t);
         float *o = att + (t - t0) * (long)ld;
@@ -654,6 +658,45 @@ static int pass(dcws_chan **ch, int n, work *w) {
     }
     for (int l = 0; l < m->layers; l++) {
         const layer_w *L = &m->L[l];
+        if (L->rate == 2) {     /* full-rate rows -> merged pairs (a last odd frame pairs with zeros) */
+            int r = 0, mr = 0;
+            for (int c = 0; c < n; c++) {
+                dcws_chan *cc = ch[c];
+                layer_s *s = &cc->S[l];
+                const int cnt = w->seg[c];
+                int np = 0;
+                for (int i = 0; i < cnt; i++, r++) {
+                    memcpy(RG(s->xf, m->rX, d, s->nfull), w->P + (size_t)r * ld, d * sizeof(float));
+                    s->nfull++;
+                    if (s->nfull & 1) continue;
+                    float *cat = w->X + (size_t)(mr + np) * ld;
+                    memcpy(cat, RG(s->xf, m->rX, d, s->nfull - 2), d * sizeof(float));
+                    memcpy(cat + d, RG(s->xf, m->rX, d, s->nfull - 1), d * sizeof(float));
+                    np++;
+                }
+                if (cc->ended && s->nfull == cc->total && (s->nfull & 1) && (s->npair + np) * 2 < s->nfull) {
+                    float *cat = w->X + (size_t)(mr + np) * ld;
+                    memcpy(cat, RG(s->xf, m->rX, d, s->nfull - 1), d * sizeof(float));
+                    memset(cat + d, 0, d * sizeof(float));
+                    np++;
+                }
+                w->seg[c] = np;
+                mr += np;
+            }
+            rows = mr;
+            if (rows) {
+                prog = 1;
+                gemm(&L->dn, w->X, ld, rows, w->P, ld);
+                int q = 0;
+                for (int c = 0; c < n; c++) {
+                    layer_s *s = &ch[c]->S[l];
+                    for (int i = 0; i < w->seg[c]; i++, q++)
+                        memcpy(RG(s->z, m->rX, d, s->npair + i), w->P + (size_t)q * ld, d * sizeof(float));
+                    s->npair += w->seg[c];
+                }
+            }
+        }
+        const long right = L->right;
         /* A: x1 = x + FFN1 / 2; q, k, v of LN(x1) */
         if (rows) {
             memcpy(w->A, w->P, (size_t)rows * ld * sizeof(float));
@@ -690,7 +733,8 @@ static int pass(dcws_chan **ch, int n, work *w) {
         for (int c = 0; c < n; c++) {
             dcws_chan *cc = ch[c];
             layer_s *s = &cc->S[l];
-            long lim = (cc->ended && s->nA >= cc->total) ? cc->total : s->nA - m->right;
+            const long tot = L->rate == 2 ? (cc->total + 1) / 2 : cc->total;
+            long lim = (cc->ended && s->nA >= tot) ? tot : s->nA - right;
             long cnt = lim - s->nB;
             if (cnt > MAXP) cnt = MAXP;
             if (cnt <= 0) continue;
@@ -726,9 +770,10 @@ static int pass(dcws_chan **ch, int n, work *w) {
         for (int c = 0; c < n; c++) {
             dcws_chan *cc = ch[c];
             layer_s *s = &cc->S[l];
-            long lim = (cc->ended && s->nB >= cc->total) ? cc->total : s->nB - K2;
+            const long tot = L->rate == 2 ? (cc->total + 1) / 2 : cc->total;
+            long lim = (cc->ended && s->nB >= tot) ? tot : s->nB - K2;
             long cnt = lim - s->nC;
-            if (cnt > MAXP) cnt = MAXP;
+            if (cnt > MAXP / L->rate) cnt = MAXP / L->rate;  /* rate 2: at most MAXP full-rate rows out */
             if (cnt < 0) cnt = 0;
             for (long i = 0; i < cnt; i++, rc++) {
                 long t = s->nC + i;
@@ -759,6 +804,23 @@ static int pass(dcws_chan **ch, int n, work *w) {
             }
             ffn_half_rows(m, w, w->X, rc, L->ln2g, L->ln2b, &L->f2a, &L->f2b);
             ln_rows(w->X, ld, w->P, ld, rc, d, L->lnfg, L->lnfb);
+            if (L->rate == 2) {     /* the change y - z added to both full-rate frames of each pair */
+                int o = 0;
+                for (int c = 0; c < n; c++) w->seg[c] = 0;
+                for (int r = 0; r < rc; r++) {
+                    layer_s *s = &ch[w->cc[r]]->S[l];
+                    const long t = w->tt[r];
+                    const float *y = w->P + (size_t)r * ld, *z = RG(s->z, m->rX, d, t);
+                    for (long u = 2 * t; u < 2 * t + 2 && u < s->nfull; u++, o++) {
+                        const float *xf = RG(s->xf, m->rX, d, u);
+                        float *x = w->X + (size_t)o * ld;
+                        for (int i = 0; i < d; i++) x[i] = xf[i] + (y[i] - z[i]);
+                        w->seg[w->cc[r]]++;
+                    }
+                }
+                for (int r = 0; r < o; r++) memcpy(w->P + (size_t)r * ld, w->X + (size_t)r * ld, d * sizeof(float));
+                rows = o;
+            }
         }
     }
     /* output head */
@@ -878,6 +940,15 @@ DCWS_API dcws_model *dcws_load(const char *path) {
     struct { const float *f1g, *f1b, *f1w1, *f1b1, *f1w2, *f1b2, *ag, *ab, *wqkv, *bqkv, *wo, *bo, *rel,
              *cg, *cb, *wpi, *bpi, *wdw, *bdw, *wpo, *bpo, *f2g, *f2b, *f2w1, *f2b1, *f2w2, *f2b2, *fg, *fb; } t;
     for (int l = 0; l < m->layers; l++) {
+        const float *rt = NULL, *wdn = NULL, *bdn = NULL;
+        int rate = 1;
+        if (h[15]) {                                       /* multirate: the layer's rate (+ pair projection) */
+            TAKE(rt, 1);
+            if (bad) break;
+            rate = (int)rt[0];
+            if (rate != 1 && rate != 2) { bad = 1; break; }
+            if (rate == 2) { TAKE(wdn, 2 * d * d); TAKE(bdn, d); }
+        }
         TAKE(t.f1g, d); TAKE(t.f1b, d); TAKE(t.f1w1, ff * d); TAKE(t.f1b1, ff); TAKE(t.f1w2, d * ff); TAKE(t.f1b2, d);
         TAKE(t.ag, d); TAKE(t.ab, d); TAKE(t.wqkv, 3 * d * d); TAKE(t.bqkv, 3 * d); TAKE(t.wo, d * d); TAKE(t.bo, d);
         TAKE(t.rel, m->heads * R2);
@@ -887,6 +958,10 @@ DCWS_API dcws_model *dcws_load(const char *path) {
         TAKE(t.fg, d); TAKE(t.fb, d);
         if (bad) break;
         layer_w *L = &m->L[l];
+        L->rate = rate;
+        L->left = (m->left + rate - 1) / rate;
+        L->right = (m->right + rate - 1) / rate;
+        if (rate == 2) make_lin(m, &L->dn, wdn, bdn, d, 2 * d, 16);
         L->ln1g = t.f1g; L->ln1b = t.f1b; L->ln2g = t.f2g; L->ln2b = t.f2b;
         make_lin(m, &L->f1a, t.f1w1, t.f1b1, ff, d, 16); make_lin(m, &L->f1b, t.f1w2, t.f1b2, d, ff, 16);
         make_lin(m, &L->f2a, t.f2w1, t.f2b1, ff, d, 16); make_lin(m, &L->f2b, t.f2w2, t.f2b2, d, ff, 16);
@@ -936,6 +1011,7 @@ DCWS_API dcws_model *dcws_load(const char *path) {
     m->rM = mkring((uint32_t)(m->normW + m->normWarm + CHUNK + 8));
     m->rI = mkring((uint32_t)(m->normWarm + CHUNK + 2 * MAXP + 16));
     m->rC1 = mkring((uint32_t)(MAXP + 8));
+    m->rX = mkring((uint32_t)(2 * (big + 2 * MAXP + 4) + 8));
     return m;
 }
 
@@ -946,8 +1022,9 @@ DCWS_API void dcws_info(const dcws_model *m, int *out) {
 
 /* bytes of state per channel */
 DCWS_API long dcws_state_bytes(const dcws_model *m) {
-    long per_layer = (long)m->rK.cap * 4 * m->d + (long)m->rS.cap * 4 * m->d;
-    return 4 * (per_layer * m->layers + (long)m->rM.cap * m->nf + (long)m->rI.cap * m->in_ch * m->nf +
+    long per_layer = (long)m->rK.cap * 4 * m->d + (long)m->rS.cap * 4 * m->d, mr = 0;
+    for (int l = 0; l < m->layers; l++) mr += m->L[l].rate == 2 ? (long)m->rX.cap * 2 * m->d : 0;
+    return 4 * (per_layer * m->layers + mr + (long)m->rM.cap * m->nf + (long)m->rI.cap * m->in_ch * m->nf +
                 (long)m->rC1.cap * m->c1 * m->f1);
 }
 
@@ -971,10 +1048,15 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
         c->S[l].q = calloc((size_t)m->rS.cap * m->d, sizeof(float));
         c->S[l].x2 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
         c->S[l].g = calloc((size_t)m->rS.cap * m->d, sizeof(float));
+        if (m->L[l].rate == 2) {
+            c->S[l].xf = calloc((size_t)m->rX.cap * m->d, sizeof(float));
+            c->S[l].z = calloc((size_t)m->rX.cap * m->d, sizeof(float));
+        }
     }
     int ok = c->mag && c->sorted && c->in && c->c1 && c->S;
     for (int l = 0; ok && l < m->layers; l++)
-        ok = c->S[l].kT && c->S[l].v && c->S[l].x1 && c->S[l].q && c->S[l].x2 && c->S[l].g;
+        ok = c->S[l].kT && c->S[l].v && c->S[l].x1 && c->S[l].q && c->S[l].x2 && c->S[l].g &&
+             (m->L[l].rate == 1 || (c->S[l].xf && c->S[l].z));
     if (!ok) { dcws_close(c); return NULL; }
     return c;
 }
@@ -983,6 +1065,7 @@ DCWS_API void dcws_close(dcws_chan *c) {
     if (!c) return;
     for (int l = 0; c->S && l < c->m->layers; l++) {
         free(c->S[l].kT); free(c->S[l].v); free(c->S[l].x1); free(c->S[l].q); free(c->S[l].x2); free(c->S[l].g);
+        free(c->S[l].xf); free(c->S[l].z);
     }
     free(c->S); free(c->mag); free(c->sorted); free(c->in); free(c->c1);
     free(c);
