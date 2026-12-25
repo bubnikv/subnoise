@@ -137,5 +137,66 @@
     "licence": "MIT",
     "adapter": "cwnet:[dir][:int8|fp32] (deploy/inference_onnx.py: 16 kHz log-mel, 8 s windows / 4 s stride, greedy CTC, word-overlap merge)",
     "gate": "clean keyed text exact at 20-25 WPM incl. window merging; int8 vs fp32 same text on 24/40 real clips; ARRL 11.5 % (slow speeds fail in its merging); 2026-12-24"
+  },
+  "encse": {
+    "upstream": "github:encse/morse-decoder",
+    "ref": "main",
+    "commit": "b4244d0b2635652eaefb21a7f421e96889636e73",
+    "watch": "main",
+    "files": {
+      "models/final.pt": "d71258ed1b7c60ca7279df429c00e00014109de9f58c4628dc2d591f5c479b2c"
+    },
+    "licence": "MIT",
+    "adapter": "encse:[ckpt] (audio_inference.decode_wav: 8 kHz, raw power STFT 160/160 bins 0-64, 4 dense + one-way LSTM 256, element CTC, prosigns)",
+    "gate": "clean keyed text exact (20/25/15 WPM); its reference.wav (US5WAF-DF3WV QSO) decodes coherently; 2026-12-25"
+  },
+  "gocw": {
+    "upstream": "github:bigsk05/cw-train",
+    "ref": "main",
+    "commit": "7d7c974a72c13d828261b3d217dbd7452974ac85",
+    "watch": "main",
+    "files": {
+      "artifacts/model.bin": "ce0de1d2a5636619965c18faaa3a0f8a1dcb06e039e89ccaab02b6d089912ed7",
+      "artifacts/golden.bin": "eb4f29e62e7953b59b8e9929695c226f32904cfd86e0bec9b140c58a9add06a2"
+    },
+    "licence": "Apache-2.0",
+    "adapter": "gocw:[model.bin] (feat.py + npdec.py forward + decode.py decode_runs; 95k CNN + bidirectional GRU key state, duration rules; finds its own tone)",
+    "gate": "golden.bin 6/6 clips: features within 6e-8, probabilities within 7e-7, decoded text identical; 2026-12-25"
+  },
+  "takahashi": {
+    "upstream": "github:Takahashi-Kenji/cw-decoder",
+    "ref": "main",
+    "commit": "f7beef8c4ee5407bdde4008db382a639302f7bb6",
+    "watch": "main",
+    "files": {
+      "models/full/best_infer.pt": "e70eb583cc78d640c745f590135514c47fcb8ec305c64073dbdaee263a13e55b"
+    },
+    "licence": "MIT",
+    "adapter": "takahashi:[repo] (log-mel 64 HTK + CNN + BiLSTM 2x256, CTC over Morse-pattern tokens, Latin word-break bias -1.0; <= 30 s one pass, longer 30 s / 20 s windows)",
+    "gate": "web/tests/fixtures golden (oubun, wabun): token ids identical, confidences within 7e-7, Latin text identical; 2026-12-25"
+  },
+  "cho45": {
+    "upstream": "github:cho45/morse-decoder-2026",
+    "ref": "main",
+    "commit": "be6e74509e72ec3ed83aacaaeec51f4ed4491ee1",
+    "watch": "main",
+    "files": {
+      "demo/cw_decoder_quantized.onnx": "fbf4fcca9b68c3eb9f0fdf091b5f30ae32d40a0351615099b6562df82f96e7a9"
+    },
+    "licence": "none (all rights reserved): local evaluation only; adapter outside git (/mnt/data/subnoise/models/local_adapters/cho45.py)",
+    "adapter": "local:cho45:Cho45 (streaming conformer 6 x d128 with PCEN; 16 kHz power bins 594-797 Hz after tuning to 700 Hz; 40-frame chunks; greedy CTC incl. prosign tokens)",
+    "gate": "approximate: clean keyed text exact (15-25 WPM); its fixture has logits of an older vocabulary only; 2026-12-25"
+  },
+  "elmr": {
+    "upstream": "github:elmr-dev/morse",
+    "ref": "main",
+    "commit": "cd42e1ce1e0725801ae4edbbc2abccc8dc3acb29",
+    "watch": "main",
+    "files": {
+      "apps/web/public/model/cw_model_full.onnx": "63ce08c8b04ee70733e0b651d112197bdfe4d9732dbb3a5aed6bedb9f931a31c"
+    },
+    "licence": "files declare AGPL-3.0-or-later (no LICENSE file): local evaluation only; adapter outside git (/mnt/data/subnoise/models/local_adapters/elmr.py)",
+    "adapter": "local:elmr:ELMR (4-channel DSP envelope at 500 Hz, CNN-TCN-BiGRU, 16 s fixed window, entropy and blank-ratio gates, 41 characters, NO space output)",
+    "gate": "fixtures/dsp: envelope identical (max |d| 0 on 4 channels x 10 clips), decodes match the texts without spaces; 2026-12-25"
   }
 }

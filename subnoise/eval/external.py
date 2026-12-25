@@ -137,6 +137,19 @@ def make(spec: str):
     """'deepcw:<onnx>[:native|tuned][:L,G,S]' (engine reference) | 'deepcwapp:<onnx>[:width][:pitch]' (the web
     app's normal mode) -> an adapter."""
     kind, _, rest = spec.partition(":")
+    if kind == "local":          # local:<module>:<class>[:arg]: an adapter kept outside git (unlicensed upstreams)
+        import importlib.util
+        mod, cls, *arg = rest.split(":")
+        spec = importlib.util.spec_from_file_location(f"local_{mod}", f"/mnt/data/subnoise/models/local_adapters/{mod}.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return getattr(m, cls)(*arg)
+    if kind == "takahashi":
+        return TakahashiCW(rest or "/mnt/data/subnoise/models/repos/takahashi-cw-decoder")
+    if kind == "gocw":
+        return GoCW(rest or "/mnt/data/subnoise/models/repos/bigsk05-cw-train/artifacts/model.bin")
+    if kind == "encse":
+        return EncseLSTM(rest or "/mnt/data/subnoise/models/repos/encse-morse-decoder/models/final.pt")
     if kind == "cwnet":
         parts = rest.split(":")
         return CWNetV1(parts[0] or "/mnt/data/subnoise/models/cwnet-v1/deploy",
@@ -714,3 +727,414 @@ class CWNetV1:
             if t:
                 res = cwnet_merge_two(res, t)
         return res.strip()
+
+
+# ---- encse/morse-decoder (MIT): a causal LSTM emitting Morse elements (CTC: blank, dit, dah, end char, end word) ----
+# Pinned: github.com/encse/morse-decoder b4244d0b2635652eaefb21a7f421e96889636e73, models/final.pt (sha256 d71258ed…).
+# Ported from src/morse_timing/{audio_model (sequence_model "lstm"), spectrogram, audio_inference.decode_wav,
+# audio_tokens, morse}.py: resample to 8 kHz (PyTorch antialiased interpolation), 0.7 s of trailing zeros, STFT 160 /
+# hop 160 (Hann, no centring), magnitude / coherent gain, power, bins 0-64 (0-3.2 kHz), raw power as input (no log,
+# no normalisation: level-dependent); 4 x (Linear 256 + ReLU), one-way LSTM 256, Linear 5; greedy CTC; leading and
+# duplicate boundaries dropped; element groups -> characters with prosigns (<AR> etc.); invalid groups dropped.
+ENCSE_TABLE = {".-": "A", "-...": "B", "-.-.": "C", "-..": "D", ".": "E", "..-.": "F", "--.": "G", "....": "H",
+               "..": "I", ".---": "J", "-.-": "K", ".-..": "L", "--": "M", "-.": "N", "---": "O", ".--.": "P",
+               "--.-": "Q", ".-.": "R", "...": "S", "-": "T", "..-": "U", "...-": "V", ".--": "W", "-..-": "X",
+               "-.--": "Y", "--..": "Z", "-----": "0", ".----": "1", "..---": "2", "...--": "3", "....-": "4",
+               ".....": "5", "-....": "6", "--...": "7", "---..": "8", "----.": "9", ".-.-.-": ".", "--..--": ",",
+               "..--..": "?", ".----.": "'", "-.-.--": "!", "-..-.": "/", "-.--.": "(", "-.--.-": ")", ".-...": "&",
+               "---...": ":", "-.-.-.": ";", "-...-": "=", ".-.-.": "+", "-....-": "-", "..--.-": "_",
+               ".-..-.": '"', "...-..-": "$", ".--.-.": "@"}
+ENCSE_PROSIGNS = {".-.-": "<AA>", ".-.-.": "<AR>", ".-...": "<AS>", "-...-.-": "<BK>", "-...-": "<BT>",
+                  "-.-.-": "<KA>", "......": "<HH>", "..-.-": "¿", "-.--.": "<KN>", "-..---": "<NJ>",
+                  "...-.-": "<SK>"}
+
+
+class EncseLSTM:
+    def __init__(self, ckpt: str | Path = "/mnt/data/subnoise/models/repos/encse-morse-decoder/models/final.pt",
+                 threads: int = 2):
+        import torch
+        from torch import nn
+        torch.set_num_threads(threads)
+        ck = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+        mc = ck["model_config"]
+        if mc.get("sequence_model") != "lstm":
+            raise ValueError("only the released 'lstm' variant is ported")
+        p, h, nb = mc["projection_size"], mc["hidden_size"], mc["frequency_bins"]
+
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                layers, i = [], nb
+                for _ in range(mc["dense_layers"]):
+                    layers += [nn.Linear(i, p), nn.ReLU()]
+                    i = p
+                self.frame_projection = nn.Sequential(*layers)
+                self.sequence_encoder = nn.LSTM(p, h, num_layers=mc["num_lstm_layers"], batch_first=True)
+                self.classifier = nn.Linear(h, 5)
+
+            def forward(self, x):
+                return self.classifier(self.sequence_encoder(self.frame_projection(x))[0])
+        self.net = Net()
+        sd = {k: v for k, v in ck["model_state"].items() if not k.startswith(("tone_", "frequency_head"))}
+        self.net.load_state_dict(sd)
+        self.net.eval()
+        sc = ck["dataset_config"]["spectrogram"]
+        self.n_fft, self.hop, self.bins = sc["n_fft"], sc["hop_length"], sc["frequency_bins"]
+        self.trail = float(ck["dataset_config"].get("trailing_silence_seconds", 0.7))
+        if sc["scale"] != "power":
+            raise ValueError("only the power scale is ported")
+
+    def decode(self, audio: np.ndarray, fs: int, pitch: float | None = None) -> str:
+        import torch
+        import torch.nn.functional as F
+        x = torch.from_numpy(np.asarray(audio, np.float32))
+        if fs != 8000:
+            n = max(1, round(x.numel() * 8000 / fs))
+            x = F.interpolate(x.reshape(1, 1, 1, -1), size=(1, n), mode="bilinear", align_corners=False,
+                              antialias=True).reshape(-1)
+        x = F.pad(x, (0, round(self.trail * 8000)))
+        if x.numel() < self.n_fft:
+            x = F.pad(x, (0, self.n_fft - x.numel()))
+        w = torch.hann_window(self.n_fft, periodic=True)
+        st = torch.stft(x, n_fft=self.n_fft, hop_length=self.hop, win_length=self.n_fft, window=w, center=False,
+                        return_complex=True)
+        feats = ((st.abs() / (w.sum() / 2.0)) ** 2)[: self.bins].clamp_min(0.0).T.contiguous()      # [T, 65]
+        with torch.no_grad():
+            idx = self.net(feats[None])[0].argmax(-1).tolist()
+        toks, prev = [], None
+        for t in idx:
+            if t != prev and t != 0:
+                toks.append(t)
+            prev = t
+        norm_ = []
+        for t in toks:                                   # normalize_audio_tokens
+            if not norm_ and t in (3, 4):
+                continue
+            if norm_ and t == norm_[-1] and t in (3, 4):
+                continue
+            if t == 3 and norm_ and norm_[-1] == 4:
+                continue
+            norm_.append(t)
+        words, cur, sym = [], [], ""
+        for t in norm_:                                  # tokens -> Morse groups / words -> text
+            if t == 1:
+                sym += "."
+            elif t == 2:
+                sym += "-"
+            elif t == 3:
+                if sym:
+                    cur.append(sym)
+                sym = ""
+            else:
+                if sym:
+                    cur.append(sym)
+                    sym = ""
+                if cur:
+                    words.append(cur)
+                cur = []
+        if sym:
+            cur.append(sym)
+        if cur:
+            words.append(cur)
+        table = ENCSE_TABLE | ENCSE_PROSIGNS
+        return " ".join("".join(table.get(c, "") for c in w) for w in words)
+
+
+# ---- bigsk05 cw-train / gocw (Apache-2.0): a 95k CNN + bidirectional GRU key-state model, duration rules --------
+# Pinned: github.com/bigsk05/cw-train 7d7c974a72c13d828261b3d217dbd7452974ac85 (artifacts/model.bin, golden.bin;
+# identical copies in gocw 333c8c0). Ported from feat.py (tone by FFT peak 350-1700 Hz in the first 1.5 s, complex
+# down-conversion, 200 Hz frames: I, Q, |env|, normalised log-envelope and its 3/9-frame averages), npdec.py (the
+# float64 forward pass) and decode.py decode_runs (Otsu threshold, smoothing, morphology, a scored dit estimate,
+# run lengths -> Morse table). Offline (bidirectional GRU over the whole clip).
+GOCW_MORSE = {'a': '.-', 'b': '-...', 'c': '-.-.', 'd': '-..', 'e': '.', 'f': '..-.', 'g': '--.', 'h': '....',
+              'i': '..', 'j': '.---', 'k': '-.-', 'l': '.-..', 'm': '--', 'n': '-.', 'o': '---', 'p': '.--.',
+              'q': '--.-', 'r': '.-.', 's': '...', 't': '-', 'u': '..-', 'v': '...-', 'w': '.--', 'x': '-..-',
+              'y': '-.--', 'z': '--..', '0': '-----', '1': '.----', '2': '..---', '3': '...--', '4': '....-',
+              '5': '.....', '6': '-....', '7': '--...', '8': '---..', '9': '----.', '.': '.-.-.-', ',': '--..--',
+              '/': '-..-.', '?': '..--..', '=': '-...-', '+': '.-.-.', '-': '-....-', ':': '---...',
+              ';': '-.-.-.', '!': '-.-.--'}
+
+
+def gocw_load(path):
+    import struct
+    raw = open(path, "rb").read()
+    assert raw[:4] == b"CWM1", "bad magic"
+    n = struct.unpack("<q", raw[4:12])[0]
+    pos, ts = 12, {}
+    for _ in range(n):
+        ns = struct.unpack("<i", raw[pos:pos + 4])[0]
+        pos += 4
+        name = raw[pos:pos + ns].decode()
+        pos += ns
+        el = struct.unpack("<q", raw[pos:pos + 8])[0]
+        pos += 8
+        ts[name] = np.frombuffer(raw[pos:pos + 4 * el], dtype=np.float32).astype(np.float64)
+        pos += 4 * el
+    return ts
+
+
+def gocw_features(x, sr, f0=None):
+    def tone(x):
+        seg = x[: int(1.5 * sr)]
+        if len(seg) < 1024:
+            seg = x
+        S = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
+        f = np.fft.rfftfreq(len(seg), 1.0 / sr)
+        m = (f >= 350) & (f <= 1700)
+        return 700.0 if m.sum() == 0 else float(f[m][int(np.argmax(S[m]))])
+    f0 = tone(x) if f0 is None else f0
+    n = len(x)
+    y = x * np.exp(-2j * np.pi * f0 * np.arange(n) / sr)
+    block = max(1, int(round(sr / 200)))
+    k = n // block
+    y = y[: k * block].reshape(k, block)
+    I, Q, env = y.real.mean(1), y.imag.mean(1), np.abs(y).mean(1)
+    e = np.log1p(np.maximum(env, 0.0))
+    med, hi = np.median(e), np.quantile(e, 0.985)
+    den = (hi - med) + 1e-9
+    if den < 1e-6:
+        den = np.std(e) + 1e-9
+    le = (e - med) / den
+    F = np.stack([I / (np.quantile(np.abs(I), 0.985) + 1e-9), Q / (np.quantile(np.abs(Q), 0.985) + 1e-9),
+                  env / (np.quantile(env, 0.985) + 1e-9), le, np.convolve(le, np.ones(3) / 3, mode="same"),
+                  np.convolve(le, np.ones(9) / 9, mode="same")], axis=-1)
+    return F.astype(np.float32), f0
+
+
+def gocw_forward(ts, F, H=64):
+    x = F.astype(np.float64)
+
+    def conv(x, w, b):
+        T = x.shape[0]
+        O, inC, K = w.shape
+        xp = np.pad(x, ((K // 2, K // 2), (0, 0)))
+        y = np.zeros((T, O))
+        for j in range(K):
+            y += xp[j:j + T] @ w[:, :, j].T
+        return y + b
+
+    def bnr(x, p):
+        return np.maximum((x - ts[p + ".running_mean"]) / np.sqrt(ts[p + ".running_var"] + 1e-5) * ts[p + ".weight"]
+                          + ts[p + ".bias"], 0)
+
+    def gru(x, sfx):
+        ih, hh = ts["gru.weight_ih_l0" + sfx].reshape(3 * H, -1), ts["gru.weight_hh_l0" + sfx].reshape(3 * H, H)
+        bih, bhh = ts["gru.bias_ih_l0" + sfx], ts["gru.bias_hh_l0" + sfx]
+        xi = x @ ih.T + bih
+        h, out = np.zeros(H), np.empty((len(x), H))
+        for t in range(len(x)):
+            hp = h @ hh.T + bhh
+            r = 1 / (1 + np.exp(-(xi[t, :H] + hp[:H])))
+            z = 1 / (1 + np.exp(-(xi[t, H:2 * H] + hp[H:2 * H])))
+            nn_ = np.tanh(xi[t, 2 * H:] + r * hp[2 * H:])
+            h = (1 - z) * nn_ + z * h
+            out[t] = h
+        return out
+    h1 = bnr(conv(x, ts["conv.0.weight"].reshape(32, 6, 9), ts["conv.0.bias"]), "conv.1")
+    h2 = bnr(conv(h1, ts["conv.3.weight"].reshape(64, 32, 7), ts["conv.3.bias"]), "conv.4")
+    h3 = bnr(conv(h2, ts["conv.6.weight"].reshape(64, 64, 5), ts["conv.6.bias"]), "conv.7")
+    hi = np.concatenate([gru(h3, ""), gru(h3[::-1], "_reverse")[::-1]], axis=1)
+    yy = np.maximum(hi @ ts["head.0.weight"].reshape(64, 128).T + ts["head.0.bias"], 0)
+    return 1 / (1 + np.exp(-(yy @ ts["head.2.weight"].reshape(-1) + ts["head.2.bias"][0])))
+
+
+def gocw_decode_runs(probs, smooth=2, morph=2):
+    p = np.asarray(probs, np.float32)
+    if p.min() >= p.max():
+        thr = 0.5
+    else:                                                # Otsu
+        hist, edges = np.histogram(p, bins=64, range=(0.0, 1.0))
+        c = (edges[:-1] + edges[1:]) / 2
+        tot = hist.sum()
+        w0 = np.cumsum(hist)
+        w1 = tot - w0
+        m0 = np.cumsum(hist * c) / (w0 + 1e-9)
+        m1 = (np.sum(hist * c) - np.cumsum(hist * c)) / (w1 + 1e-9)
+        thr = float(np.clip(c[int(np.argmax(w0 * w1 * (m0 - m1) ** 2))], 0.1, 0.9))
+    if smooth > 1:
+        p = np.convolve(p, np.ones(smooth) / smooth, mode="same")
+    on = p >= thr
+
+    def morphf(b, k, mode):
+        if k <= 1 or len(b) <= 2 * k:
+            return b
+        cc = np.convolve(b.astype(np.float32), np.ones(k), mode="same")
+        if mode == "open":
+            return np.convolve((cc >= k).astype(np.float32), np.ones(k), mode="same") >= 1
+        return np.convolve((cc >= 1).astype(np.float32), np.ones(k), mode="same") >= k
+    on = morphf(morphf(on, morph, "open"), morph, "close")
+    b = on.astype(np.int8)
+    d = np.diff(np.concatenate(([0], b, [0])))
+    runs, prev, curv = [], 0, 0
+    for i in np.flatnonzero(d != 0):
+        if i > prev:
+            runs.append((prev, i, curv))
+        curv = b[i] if i < len(b) else curv
+        prev = i
+    if prev < len(b):
+        runs.append((prev, len(b), curv))
+    marks = np.array([e - s for s, e, v in runs if v == 1 and e - s >= 3.0], np.float32)
+    gaps = np.array([e - s for s, e, v in runs if v == 0], np.float32)
+    if len(marks) < 3:
+        dit = 10.0 if len(marks) == 0 else float(np.median(marks))
+    else:
+        def score(arr, mults, dit):
+            if len(arr) == 0:
+                return 0.0
+            return (np.abs(arr[:, None] / dit / mults[None, :] - 1) <= 0.35).any(axis=1).mean()
+        best_s, best = -1.0, 10.0
+        for dit in np.unique(np.clip(marks, 3.0, 60.0)):
+            sc = score(marks, np.array([1.0, 3.0]), dit) + (0.7 * score(gaps, np.array([1.0, 3.0, 7.0]), dit)
+                                                            if len(gaps) else 0.0)
+            if sc > best_s * 0.99 and (sc > best_s or dit < best):
+                best_s, best = sc, float(dit)
+        dit = max(best, 2.5)
+    rev = {v: k for k, v in GOCW_MORSE.items()}
+    min_mark = max(3.0, 0.55 * dit)
+    code, out, started = "", [], False
+    for s, e, v in runs:
+        if v == 1:
+            if e - s < min_mark:
+                continue
+            code += "." if e - s < 2.0 * dit else "-"
+        else:
+            if not started:
+                continue
+            g = e - s
+            if g < 2.2 * dit:
+                continue
+            if code:
+                out.append(rev.get(code, "?"))
+            if g >= 4.6 * dit and out:
+                out.append(" ")
+            code = ""
+        started = True
+    if code:
+        out.append(rev.get(code, "?"))
+    return "".join(out)
+
+
+class GoCW:
+    def __init__(self, model: str | Path = "/mnt/data/subnoise/models/repos/bigsk05-cw-train/artifacts/model.bin"):
+        self.ts = gocw_load(model)
+
+    def probs(self, audio, fs, f0=None):
+        F, f0 = gocw_features(np.asarray(audio, np.float64), fs, f0)
+        return gocw_forward(self.ts, F), F, f0
+
+    def decode(self, audio: np.ndarray, fs: int, pitch: float | None = None) -> str:
+        # their pipeline finds the tone itself (first 1.5 s); the evaluators' pitch is not used
+        return gocw_decode_runs(self.probs(audio, fs)[0]).upper()
+
+
+# ---- Takahashi-Kenji/cw-decoder (MIT): CNN + 2-layer BiLSTM CTC over Morse-pattern tokens --------------------------
+# Pinned: github.com/Takahashi-Kenji/cw-decoder f7beef8c4ee5407bdde4008db382a639302f7bb6, models/full/best_infer.pt.
+# Ported from src/train/{model,onnx_mel}.py, src/infer/{mel_params,ctc,engine}.py, src/tokens/morse_tokens.py:
+# 8 kHz, log-mel (n_fft 256, Hann 200 centred in it, hop 80, reflect pad, 64 HTK mels 50-4000 Hz, power, dB with
+# an 80 dB floor below the maximum, standardised over the window), CNN (3 x conv 3x3 + BatchNorm + ReLU, frequency
+# strides 2, 2, 1) + BiLSTM 256 x 2 + Linear; greedy CTC with the Latin word-break bias (-1.0); the token set is
+# every distinct pattern of their Latin and Japanese tables sorted by (length, pattern) + a word-break token, read
+# from their source with ast (data only, nothing executed); Latin table for text. Clips up to 30 s in one pass (their
+# window); longer audio in 30 s windows every 20 s, each window's middle kept (an approximation of their commit lag).
+class TakahashiCW:
+    def __init__(self, root: str | Path = "/mnt/data/subnoise/models/repos/takahashi-cw-decoder", threads: int = 2):
+        import ast
+        import torch
+        from torch import nn
+        torch.set_num_threads(threads)
+        root = Path(root)
+        tree = ast.parse((root / "src/tokens/morse_tokens.py").read_text(encoding="utf-8"))
+        tables = {}
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and \
+                    node.target.id in ("EUROPEAN_TABLE", "JAPANESE_TABLE"):
+                tables[node.target.id] = ast.literal_eval(node.value)
+        codes = sorted(set(tables["EUROPEAN_TABLE"]) | set(tables["JAPANESE_TABLE"]), key=lambda c: (len(c), c))
+        self.id2code = {i + 1: c for i, c in enumerate(codes)}
+        self.wb_id = len(codes) + 1
+        self.latin = tables["EUROPEAN_TABLE"]
+        ck = torch.load(str(root / "models/full/best_infer.pt"), map_location="cpu", weights_only=True)
+        mc = ck["model_config"]
+        if mc["vocab_size"] != len(codes) + 2:
+            raise ValueError(f"vocabulary mismatch: model {mc['vocab_size']}, tables {len(codes) + 2}")
+
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                layers, cin, f = [], 1, mc["n_mels"]
+                for ch, s in zip(mc["cnn_channels"], mc["cnn_freq_stride"]):
+                    layers += [nn.Conv2d(cin, ch, 3, stride=(s, 1), padding=1), nn.BatchNorm2d(ch), nn.ReLU()]
+                    cin, f = ch, (f + s - 1) // s
+                self.cnn = nn.Sequential(*layers)
+                self.lstm = nn.LSTM(cin * f, mc["lstm_hidden"], num_layers=mc["lstm_layers"], bidirectional=True,
+                                    batch_first=True)
+                self.classifier = nn.Linear(2 * mc["lstm_hidden"], mc["vocab_size"])
+
+            def forward(self, mel):
+                x = self.cnn(mel.unsqueeze(1))
+                b, ch, f, t = x.shape
+                return self.classifier(self.lstm(x.permute(0, 3, 1, 2).reshape(b, t, ch * f))[0])
+        self.net = Net()
+        self.net.load_state_dict(ck["model_state"])
+        self.net.eval()
+        # the mel front end (onnx_mel.ConvMelExtractor; torchaudio melscale_fbanks HTK, norm None)
+        n_fft, win, self.hop = 256, 200, 80
+        w = np.zeros(n_fft)
+        w[(n_fft - win) // 2:(n_fft - win) // 2 + win] = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(win) / win)
+        self.window, self.n_fft = w, n_fft
+        hz2mel = lambda f: 2595.0 * np.log10(1.0 + f / 700.0)                         # noqa: E731
+        mel2hz = lambda m: 700.0 * (10.0 ** (m / 2595.0) - 1.0)                       # noqa: E731
+        all_f = np.linspace(0, 8000 // 2, n_fft // 2 + 1)
+        f_pts = mel2hz(np.linspace(hz2mel(50.0), hz2mel(4000.0), mc["n_mels"] + 2))
+        f_diff = f_pts[1:] - f_pts[:-1]
+        slopes = f_pts[None, :] - all_f[:, None]
+        fb = np.maximum(0.0, np.minimum(-slopes[:, :-2] / f_diff[:-1], slopes[:, 2:] / f_diff[1:]))
+        self.mel_fb = fb.T                                                             # [n_mels, n_bins]
+
+    def _mel(self, x):
+        pad = self.n_fft // 2
+        xp = np.pad(x.astype(np.float64), (pad, pad), mode="reflect")
+        n = (len(xp) - self.n_fft) // self.hop + 1
+        fr = np.lib.stride_tricks.sliding_window_view(xp, self.n_fft)[::self.hop][:n]
+        pw = np.abs(np.fft.rfft(fr * self.window, axis=1)) ** 2
+        db = 10.0 * np.log10(np.clip(pw @ self.mel_fb.T, 1e-10, None))               # [T, n_mels]
+        db = np.maximum(db, db.max() - 80.0)
+        db = (db - db.mean()) / max(db.std(ddof=1), 1e-5)                              # torch .std is unbiased
+        return db.T.astype(np.float32)
+
+    def _tokens(self, x):
+        import torch
+        with torch.no_grad():
+            lp = torch.log_softmax(self.net(torch.from_numpy(self._mel(x))[None]).float(), -1)[0].numpy()
+        lp[:, self.wb_id] += -1.0                                                     # Latin word-break bias
+        am = lp.argmax(-1)
+        out, prev, start = [], -1, 0
+        for j, t in enumerate(am.tolist() + [-2]):
+            if t != prev:
+                if prev not in (-1, 0):
+                    out.append((prev, start))
+                prev, start = t, j
+        return out                                                                     # [(token id, first frame)]
+
+    def _text(self, toks):
+        s = []
+        for t, _ in toks:
+            s.append(" " if t == self.wb_id else self.latin.get(self.id2code.get(t, ""), ""))
+        return " ".join("".join(s).split())
+
+    def decode(self, audio: np.ndarray, fs: int, pitch: float | None = None) -> str:
+        x = resample_fft(np.asarray(audio, np.float32), fs, 8000) if fs != 8000 else np.asarray(audio, np.float32)
+        W, S, M = 30 * 8000, 20 * 8000, 5 * 8000
+        if len(x) <= W:
+            return self._text(self._tokens(x))
+        keep, pos = [], 0
+        while True:
+            seg = x[pos:pos + W]
+            last = pos + W >= len(x)
+            lo = 0 if pos == 0 else M
+            hi = len(seg) if last else W - M
+            keep += [t for t in self._tokens(seg) if lo <= t[1] * self.hop < hi]
+            if last:
+                break
+            pos += S
+        return self._text(keep)

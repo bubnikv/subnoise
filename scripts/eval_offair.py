@@ -112,7 +112,7 @@ def load_models(specs):
     out = {}
     for s in specs:
         name, path = s.split("=", 1)
-        if path.startswith(("deepcw:", "deepcwapp:", "cwformer:", "deepfist:", "morseformer:", "cwnet:")):
+        if path.startswith(("deepcw:", "deepcwapp:", "cwformer:", "deepfist:", "morseformer:", "cwnet:", "encse:", "gocw:", "takahashi:", "local:")):
             out[name] = make(path)
             continue
         path, _, opts = path.partition("@")                  # @gate=0.5,silence (aux_heads models)

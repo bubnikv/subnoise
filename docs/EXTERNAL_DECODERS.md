@@ -19,6 +19,11 @@ file sha256s: `subnoise/eval/external_versions.json`; `scripts/check_external_up
 | `cwformer:[dir]` | CWformer field v5 web int8 receiver | held-out "confirmation" set: 46 edits vs 53 published |
 | `deepfist::live\|offline` | DeepFist exp27 (tci_decode live loop / eval_real_session offline) | ARRL practice 4.6 % vs README ~7 % |
 | `cwnet:[dir][:int8\|fp32]` | CW-Former v1 (parsimo2010/CWNet afdee4e, MIT; CWformer's synthetic-only predecessor): 16 kHz log-mel, 8 s windows every 4 s, greedy CTC, word-overlap merging | clean keyed text exact at 20-25 WPM; int8 vs fp32 same text on 24/40 real clips |
+| `encse:[ckpt]` | encse/morse-decoder (MIT): 4 dense layers + one-way LSTM 256 on the raw 8 kHz power spectrum, element CTC (dit, dah, end of character, end of word) → Morse table with prosigns | clean keyed text exact; its reference QSO coherent |
+| `gocw:[model.bin]` | bigsk05 cw-train / gocw (Apache): 95k CNN + bidirectional GRU key-state probability, Otsu threshold + dit estimate + duration rules | golden.bin: 6/6 clips identical text, probabilities within 7e-7 |
+| `takahashi:[repo]` | Takahashi-Kenji/cw-decoder (MIT): 64-band log-mel + CNN + BiLSTM 2 x 256, CTC over Morse-pattern tokens (Latin and Wabun tables), word-break bias −1.0 | web golden: token ids identical, confidences within 7e-7 |
+| `local:cho45:Cho45` | cho45/morse-decoder-2026 (no licence: adapter outside git): streaming conformer 6 x d128 with PCEN, 14 bins 594-797 Hz at 16 kHz, prosign tokens | approximate: clean keyed text exact |
+| `local:elmr:ELMR` | elmr-dev/morse (files AGPL; adapter outside git): 4-channel DSP envelope (band-pass Hilbert, TKEO, 48/200 ms matched filters), CNN-TCN-BiGRU, 16 s window, entropy gate; **no space output** | DSP fixtures: envelopes identical (10 clips); decodes match |
 | `morseformer:[ckpt][:live\|contest\|contest064\|conservative\|raw]` | morseformer v0.6.4 RNN-T (port: `subnoise/eval/morseformer_port.py`) | its bench texts 0.3-1.0 % vs published 0.9-1.7 % |
 
 ## CWformer vs DeepCW v2 narrow
