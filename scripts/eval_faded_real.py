@@ -91,7 +91,10 @@ def separate(x, f0, marks_s, fs=FS):
 
 
 def render(x, f0, marks_s, channel, snr_db, rng):
-    """-> (audio, achieved SNR250) or None when the clip is already noisier than snr_db."""
+    """-> (audio, achieved SNR250) or None when the clip is already noisier than snr_db. The noise is set from the
+    clip's key-down power before the channel (snr_db is the requested, nominal SNR); "achieved" is measured after
+    it: the faded clean component's key-down power over the 250 Hz noise (CODEX follow-up: it used to echo
+    snr_db)."""
     n = len(x)
     t = np.arange(n) / FS
     s, r, g = separate(x, f0, marks_s)
@@ -105,15 +108,16 @@ def render(x, f0, marks_s, channel, snr_db, rng):
         return r.astype(np.float32), float("nan")
     sf = apply_channel(s.astype(np.complex64), FS, channel, 1, rng)[0]
     y = r + 2 * np.real(sf * np.exp(2j * np.pi * f0 * t))
+    p_after = 2 * np.mean(np.abs(sf[on]) ** 2)                     # key-down power after the channel
     if snr_db is None:
-        return y.astype(np.float32), 10 * np.log10(p_sig / p_noise)
+        return y.astype(np.float32), 10 * np.log10(p_after / p_noise)
     need = p_sig / 10 ** (snr_db / 10) - p_noise
     if need < 0:
         return None
     w = shaped_noise(r[off].astype(np.float32), n, rng)
     pw = np.mean(band(w, f0, 125.0) ** 2)
     y = y + w * np.sqrt(need / max(pw, 1e-20))
-    return y.astype(np.float32), float(snr_db)
+    return y.astype(np.float32), float(snr_db + 10 * np.log10(max(p_after, 1e-30) / p_sig))
 
 
 def donors(n, min_snr, seed):

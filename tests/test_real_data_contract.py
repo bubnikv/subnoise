@@ -50,3 +50,29 @@ def test_mixed_shards_refused(tmp_path):
     _shard(tmp_path / "b.npz", "running")
     with pytest.raises(ValueError):
         RealPool(tmp_path)
+
+
+def test_key_targets_on_the_simulator_grid():
+    """Frame t covers t x 30 ms +- 15 ms (csim render_scene); frames holding a mark edge are masked."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from prep_real_clips import key_share
+    k, m = key_share([(0, 60_000)], 0.0)                  # key down 0 .. 60 ms
+    assert np.allclose(k[:4], [0.5, 1.0, 0.5, 0.0], atol=1e-5)
+    assert list(m[:4]) == [0.0, 1.0, 0.0, 1.0]
+    k, m = key_share([(1_000_000, 1_090_000)], 2.0)       # 3.00 .. 3.09 s: frames 100 .. 103
+    assert np.allclose(k[99:105], [0.0, 0.5, 1.0, 1.0, 0.5, 0.0], atol=1e-4)
+
+
+def test_per_frame_key_mask_reaches_the_batch(tmp_path):
+    n = 4
+    km = np.ones((n, 401), np.float16)
+    km[:, 10] = 0
+    np.savez(tmp_path / "a.npz", feats=np.ones((n, 801, 3), np.float16), key=np.zeros((n, 401), np.float16),
+             key_mask=km, has_key=np.ones(n, bool), targets=np.array([1, 2] * n, np.int8),
+             offsets=np.arange(0, 2 * n + 1, 2, dtype=np.int64), snr=np.zeros(n, np.float32),
+             clip_id=np.array(["c"] * n), norm=np.array("window"))
+    out = mix_batch(_batch(1), RealPool(tmp_path), 2, True)
+    mask = out[-1]
+    assert mask[:4].min() == 1 and mask[4:, 10].max() == 0 and mask[4:, 11].min() == 1

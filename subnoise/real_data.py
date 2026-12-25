@@ -19,12 +19,13 @@ class RealPool:
         files = sorted(glob.glob(str(Path(directory) / "*.npz")))
         if not files:
             raise FileNotFoundError(f"no .npz shards in {directory}")
-        feats, keys, has, tg, lens, norms = [], [], [], [], [], set()
+        feats, keys, kms, has, tg, lens, norms = [], [], [], [], [], [], set()
         for f in files:
             z = np.load(f)
             norms.add(str(z["norm"]) if "norm" in z.files else "window")
             feats.append(z["feats"])
             keys.append(z["key"])
+            kms.append(z["key_mask"] if "key_mask" in z.files else np.ones_like(z["key"]))   # per-frame mask
             has.append(z["has_key"])
             o = z["offsets"]
             tg.append(z["targets"].astype(np.int64))
@@ -37,6 +38,7 @@ class RealPool:
         if (self.norm == "window") != (self.channels == 1):
             raise ValueError(f"{directory}: {self.norm} shards with {self.channels} channels")
         self.key = np.concatenate(keys)
+        self.key_mask = np.concatenate(kms)
         self.has_key = np.concatenate(has)
         self.targets = np.concatenate(tg)
         self.lens = np.concatenate(lens)
@@ -60,7 +62,8 @@ class RealPool:
         if f.ndim == 3:
             f = f[:, None]                                                      # [n, C, 801, 3]
         t = [torch.from_numpy(self.targets[self.offsets[i]:self.offsets[i + 1]]) for i in idx]
-        return f, t, torch.from_numpy(self.key[idx].astype(np.float32)), torch.from_numpy(self.has_key[idx])
+        return (f, t, torch.from_numpy(self.key[idx].astype(np.float32)), torch.from_numpy(self.has_key[idx]),
+                torch.from_numpy(self.key_mask[idx].astype(np.float32)))
 
 
 def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool):
@@ -72,7 +75,7 @@ def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool):
     if n_real <= 0:
         return tuple(batch) + (key_mask,)
     keep = B - n_real
-    f, t, k, hk = pool.sample(n_real)
+    f, t, k, hk, km = pool.sample(n_real)
     if f.shape[1:] != feats.shape[1:]:          # no silent broadcast of one channel into several
         raise ValueError(f"real windows {tuple(f.shape[1:])} do not match the batch's {tuple(feats.shape[1:])}")
     feats = feats.clone()
@@ -87,6 +90,6 @@ def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool):
         key_t, snr_t = batch[4].clone(), batch[5].clone()
         key_t[keep:] = k
         snr_t[keep:] = float("nan")
-        key_mask[keep:] = (hk.float()[:, None] if real_key else 0.0)
+        key_mask[keep:] = (hk.float()[:, None] * km if real_key else 0.0)   # frames at mark edges masked
         out += [key_t, snr_t]
     return tuple(out) + (key_mask,)

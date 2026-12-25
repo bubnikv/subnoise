@@ -80,16 +80,26 @@ def window(x: np.ndarray, rng, edge_prob: float) -> tuple[np.ndarray, int]:
     return y, lead
 
 
-def key_share(marks, lead_s: float) -> np.ndarray:
-    """Key-down share of each 30 ms output frame from (start_us, end_us) marks relative to the clip start."""
+FRAME_S = 2 * 48 / 3200          # output frame t covers [t FRAME_S - FRAME_S / 2, t FRAME_S + FRAME_S / 2): csim's grid
+
+
+def key_share(marks, lead_s: float) -> tuple[np.ndarray, np.ndarray]:
+    """(key-down share of each output frame, mask) from (start_us, end_us) marks relative to the clip start, on the
+    simulator's grid (render_scene: frame t centred on t x 30 ms). Mask 0 on frames holding a mark edge: hand
+    marks are not exact to a frame there (CODEX follow-up: one window-wide mask, and a 12 s / 401 grid)."""
     k = np.zeros(N_OUT, np.float32)
-    dt = WIN_S / N_OUT
+    mask = np.ones(N_OUT, np.float32)
+    h = FRAME_S / 2
     for s_us, e_us in marks:
         a, b = lead_s + s_us * 1e-6, lead_s + e_us * 1e-6
-        i0, i1 = int(a // dt), int(b // dt)
+        i0, i1 = int(np.floor((a + h) / FRAME_S)), int(np.floor((b + h) / FRAME_S))
         for i in range(max(0, i0), min(N_OUT, i1 + 1)):
-            k[i] += max(0.0, min(b, (i + 1) * dt) - max(a, i * dt)) / dt
-    return np.clip(k, 0, 1)
+            lo, hi = i * FRAME_S - h, i * FRAME_S + h
+            k[i] += max(0.0, min(b, hi) - max(a, lo)) / FRAME_S
+        for e in (i0, i1):
+            if 0 <= e < N_OUT:
+                mask[e] = 0.0
+    return np.clip(k, 0, 1), mask
 
 
 def process(job):
@@ -97,7 +107,7 @@ def process(job):
     import pyarrow.parquet as pq
     db = sqlite3.connect(f"file:{CW / 'annotations.sqlite'}?mode=ro", uri=True)
     cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz"]
-    feats, keys, has, tg, off, snrs, ids = [], [], [], [], [0], [], []
+    feats, keys, kmasks, has, tg, off, snrs, nominal, ids = [], [], [], [], [], [0], [], [], []
     for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=cols):
         for r in batch.to_pylist():
             t = norm(r["text"])
@@ -122,6 +132,7 @@ def process(job):
                 rng = np.random.default_rng([seed, zlib.crc32(r["clip_id"].encode()), c])
                 y, lead = window(x, rng, edge_prob)
                 snr_out = r["snr_250hz_db"]
+                target = np.nan
                 if aug:                                     # real fist, simulated channel and noise (Stage A3)
                     from eval_faded_real import render as fade_render
                     from subnoise.sim.channel import random_channel
@@ -136,15 +147,19 @@ def process(job):
                 if tile.shape[-2:] != (N_IN, 3):
                     continue
                 feats.append(tile.astype(np.float16))
-                keys.append(key_share(marks, lead / FS).astype(np.float16))
+                ks, km = key_share(marks, lead / FS)
+                keys.append(ks.astype(np.float16))
+                kmasks.append(km.astype(np.float16))
                 has.append(bool(marks))
                 tg.extend(IDX[ch_] for ch_ in t)
                 off.append(len(tg))
-                snrs.append(np.float32(snr_out if snr_out is not None else np.nan))
+                snrs.append(np.float32(snr_out if snr_out is not None else np.nan))   # measured (A3: after the channel)
+                nominal.append(np.float32(target))                                    # A3: the requested SNR
                 ids.append(r["clip_id"])
     name = Path(out) / (Path(path).stem + ".npz")
     if feats:
-        np.savez(name, feats=np.stack(feats), key=np.stack(keys), has_key=np.array(has),
+        np.savez(name, feats=np.stack(feats), key=np.stack(keys), key_mask=np.stack(kmasks), has_key=np.array(has),
+                 snr_nominal=np.array(nominal),
                  targets=np.array(tg, np.int8), offsets=np.array(off, np.int64), snr=np.array(snrs),
                  clip_id=np.array(ids), norm=np.array(feat_norm))
     return Path(path).name, len(feats)
