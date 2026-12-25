@@ -69,6 +69,9 @@ class ModelConfig:
     # training-only per-frame heads on the final features: key-down share (logit) and instantaneous SNR500
     # (dB / 10). Not part of the deployed model (DeepCW's graph is the CTC output alone).
     aux_heads: bool = False
+    # training-only element head (CWformer's auxiliary): a second CTC over Morse elements (blank, dit, dah,
+    # letter gap, word gap) on the final features; not part of the deployed model
+    elem_head: bool = False
     # the input features' normalisation (FeatureConfig.normalization); "running" doubles the input channels
     input_norm: str = "window"
     # Streaming options (track B; the defaults are DeepCW's graph). A model computes each output frame

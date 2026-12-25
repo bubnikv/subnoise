@@ -22,6 +22,34 @@ from torch import nn
 from .config import ModelConfig
 
 
+
+# The element head's classes (CWformer's element CTC): CTC blank, dit, dah, letter gap, word gap.
+N_ELEM = 5
+
+
+def element_targets(chars: list[int]) -> list[int]:
+    """Our CTC label (indices into CHARS) -> the element sequence: each character's dits (1) and dahs (2), a letter
+    gap (3) between the characters of a word, a word gap (4) at a space."""
+    from .config import CHARS
+    from .sim.morse import MORSE
+    out: list[int] = []
+    for i in chars:
+        ch = CHARS[i]
+        if ch == " ":
+            if out and out[-1] == 3:
+                out[-1] = 4
+            elif out and out[-1] != 4:
+                out.append(4)
+            continue
+        code = MORSE.get(ch)
+        if not code:
+            continue
+        out.extend(1 if e == "." else 2 for e in code)
+        out.append(3)
+    while out and out[-1] in (3, 4):
+        out.pop()
+    return out
+
 class AutocastLayerNorm(nn.LayerNorm):
     """LayerNorm that computes in bf16 under CUDA autocast (autocast would run it in fp32 with a cast on each
     side: ~19 % of a training step). Outside autocast (evaluation, export) it is plain fp32 nn.LayerNorm, and
@@ -226,6 +254,8 @@ class NarrowConformer(nn.Module):
         if cfg.aux_heads:
             self.aux_key = nn.Linear(cfg.d_model, 1)
             self.aux_snr = nn.Linear(cfg.d_model, 1)
+        if cfg.elem_head:
+            self.aux_elem = nn.Linear(cfg.d_model, N_ELEM)
         if cfg.edge_taper > 0:
             self.edge = nn.Parameter(torch.zeros(2, cfg.d_model))   # [start, end]
 
@@ -270,7 +300,7 @@ class NarrowConformer(nn.Module):
         return torch.div(in_frames - 1, 2, rounding_mode="floor") + 1
 
     def forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None, return_aux: bool = False,
-                edges: tuple[bool, bool] = (True, True)):
+                edges: tuple[bool, bool] = (True, True), return_elem: bool = False):
         """spec [B, C, T, F] -> log_probs [B, T', classes]. `lengths` = valid input frames.
         return_aux (aux_heads only): (log_probs, key-down logit [B, T'], SNR500 / 10 [B, T']).
         edges (edge_taper only): whether the input's (start, end) are the stream's real edges; a crop of a
@@ -300,5 +330,8 @@ class NarrowConformer(nn.Module):
         h = self.output_norm(x)
         lp = F.log_softmax(self.classifier(h), dim=-1)
         if return_aux:
-            return lp, self.aux_key(h).squeeze(-1), self.aux_snr(h).squeeze(-1)
+            out = (lp, self.aux_key(h).squeeze(-1), self.aux_snr(h).squeeze(-1))
+            if return_elem:     # elem_head: + element log-probs [B, T', N_ELEM]
+                out = out + (F.log_softmax(self.aux_elem(h), dim=-1),)
+            return out
         return lp

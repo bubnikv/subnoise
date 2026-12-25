@@ -1,0 +1,169 @@
+"""Precompute training windows from cw-morse1's reviewed train clips (Stage A, docs/REAL_DATA_TRAINING.md).
+
+    python -I scripts/prep_real_clips.py --split train --copies 2 --out /mnt/data/subnoise/derived/cwm1_train_w12
+
+Each accepted clip (verified, non-empty text in our alphabet, at most --max-s long) is placed into a 12 s window:
+- the padding is noise shaped like the clip's own noise (the spectrum of its quietest 20 % of 20 ms frames), so
+  the receiver filter's band and level continue across the clip edges (white padding would be much quieter near the
+  tone than the clip's own filtered noise and mark the clip's start with a level step);
+- the clip's lead is uniform in [0.05, room] s, or (--edge-prob) the clip sits at the window's start or end
+  (0-30 ms), as the simulator's --edge-prob does;
+- the window goes through decode_wav's front end at the clip's tone (dataset tone_hz, else the strongest peak in
+  400-1000 Hz): moved to 800 Hz, 3200 Hz, the 11-bin STFT, the narrow model's [801, 3] window-normalised tile;
+- labels: the clip text normalised to our 41 characters + space (subnoise.config.CHARS; prosigns dropped as in
+  eval_offair.norm), and the key-down share per 30 ms output frame from the measured marks (has_key False without).
+
+Output: shards of NumPy arrays (feats float16 [N, 801, 3], key float16 [N, 401], has_key, targets int8
+concatenated + offsets, snr, clip ids). Mixed licences (cw-morse1 terms): local training only, never committed.
+"""
+from __future__ import annotations
+
+import os
+
+for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
+import argparse
+import glob
+import io
+import sqlite3
+import sys
+import wave
+import zlib
+from multiprocessing import Pool
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+import decode_wav as dw  # noqa: E402
+from eval_offair import norm  # noqa: E402
+from subnoise.config import CHARS  # noqa: E402
+from subnoise.eval.decoder import WIDE, TileMaker  # noqa: E402
+from subnoise.features import stft_complex  # noqa: E402
+
+CW = Path("/mnt/data/subnoise/cw-morse1")
+FS = 8000
+WIN_S = 12.0
+N_IN, N_OUT = 801, 401           # input frames (hop 48 at 3200 Hz) and output frames (stride 2: 30 ms)
+IDX = {c: i for i, c in enumerate(CHARS)}
+
+
+def shaped_noise(x: np.ndarray, n: int, rng) -> np.ndarray:
+    """n samples of Gaussian noise with the power spectrum of the clip's quietest 20 % of 20 ms frames."""
+    fl = FS // 50
+    fr = x[: len(x) // fl * fl].reshape(-1, fl)
+    if len(fr) == 0:
+        return rng.normal(0, 1e-3, n).astype(np.float32)
+    e = (fr ** 2).mean(1)
+    quiet = fr[e <= np.percentile(e, 20)]
+    psd = (np.abs(np.fft.rfft(quiet * np.hanning(fl), axis=1)) ** 2).mean(0) / (np.hanning(fl) ** 2).sum()
+    W = np.fft.rfft(rng.normal(size=n))
+    f_src = np.linspace(0, 1, len(psd))
+    gain = np.sqrt(np.interp(np.linspace(0, 1, len(W)), f_src, psd))
+    y = np.fft.irfft(W * gain, n)
+    return y.astype(np.float32)
+
+
+def window(x: np.ndarray, rng, edge_prob: float) -> tuple[np.ndarray, int]:
+    n = int(WIN_S * FS)
+    room = n - len(x)
+    if rng.random() < edge_prob:
+        lead = int(rng.uniform(0, 0.03) * FS) if rng.random() < 0.5 else room - int(rng.uniform(0, 0.03) * FS)
+    else:
+        lead = int(rng.uniform(0.05 * FS, max(0.05 * FS + 1, room - 0.15 * FS)))
+    lead = int(np.clip(lead, 0, room))
+    y = shaped_noise(x, n, rng)
+    y[lead:lead + len(x)] = x
+    return y, lead
+
+
+def key_share(marks, lead_s: float) -> np.ndarray:
+    """Key-down share of each 30 ms output frame from (start_us, end_us) marks relative to the clip start."""
+    k = np.zeros(N_OUT, np.float32)
+    dt = WIN_S / N_OUT
+    for s_us, e_us in marks:
+        a, b = lead_s + s_us * 1e-6, lead_s + e_us * 1e-6
+        i0, i1 = int(a // dt), int(b // dt)
+        for i in range(max(0, i0), min(N_OUT, i1 + 1)):
+            k[i] += max(0.0, min(b, (i + 1) * dt) - max(a, i * dt)) / dt
+    return np.clip(k, 0, 1)
+
+
+def process(job):
+    path, copies, max_s, edge_prob, out, seed = job
+    import pyarrow.parquet as pq
+    db = sqlite3.connect(f"file:{CW / 'annotations.sqlite'}?mode=ro", uri=True)
+    cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz"]
+    feats, keys, has, tg, off, snrs, ids = [], [], [], [], [0], [], []
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=cols):
+        for r in batch.to_pylist():
+            t = norm(r["text"])
+            if not r["verified"] or not t:
+                continue
+            with wave.open(io.BytesIO(r["wav_bytes"])) as w:
+                fs, ch = w.getframerate(), w.getnchannels()
+                x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768.0
+            x = x.reshape(-1, ch)[:, 0]
+            if fs != FS or len(x) > max_s * FS or len(x) < 0.2 * FS:
+                continue
+            row = db.execute("select id from clips where clip_id=?", (r["clip_id"],)).fetchone()
+            marks = [(a, b) for a, b in db.execute("select start_us, end_us from marks where clip=? order by "
+                                                  "symbol_index, mark_index", (row[0],))] if row else []
+            tone = r["tone_hz"]
+            if not tone or not 300 < tone < 1500:
+                pk = dw.spectrum_peaks(x, FS, 400, 1000, 1)
+                tone = pk[0][0] if pk else 700.0
+            for c in range(copies):
+                rng = np.random.default_rng([seed, zlib.crc32(r["clip_id"].encode()), c])
+                y, lead = window(x, rng, edge_prob)
+                mag = np.abs(stft_complex(dw.to_tile_rate(y, FS, tone), WIDE)).astype(np.float32)
+                tile = TileMaker(mag, "window", "mag")(0, mag.shape[0])
+                if tile.shape != (N_IN, 3):
+                    continue
+                feats.append(tile.astype(np.float16))
+                keys.append(key_share(marks, lead / FS).astype(np.float16))
+                has.append(bool(marks))
+                tg.extend(IDX[ch_] for ch_ in t)
+                off.append(len(tg))
+                snrs.append(np.float32(r["snr_250hz_db"] if r["snr_250hz_db"] is not None else np.nan))
+                ids.append(r["clip_id"])
+    name = Path(out) / (Path(path).stem + ".npz")
+    if feats:
+        np.savez(name, feats=np.stack(feats), key=np.stack(keys), has_key=np.array(has),
+                 targets=np.array(tg, np.int8), offsets=np.array(off, np.int64), snr=np.array(snrs),
+                 clip_id=np.array(ids))
+    return Path(path).name, len(feats)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--split", default="train")
+    ap.add_argument("--copies", type=int, default=2, help="windows per clip (different placement and padding)")
+    ap.add_argument("--max-s", type=float, default=11.5)
+    ap.add_argument("--edge-prob", type=float, default=0.3)
+    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--limit", type=int, default=0, help="first N parquet files only (tests)")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    files = sorted(glob.glob(str(CW / "clips" / a.split / "*.parquet")))
+    files = files[:a.limit] if a.limit else files
+    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed) for f in files]
+    total = 0
+    with Pool(a.workers) as pool:
+        for name, n in pool.imap_unordered(process, jobs):
+            total += n
+            print(f"{name}: {n} windows (total {total})", flush=True)
+    (Path(a.out) / "ABOUT.md").write_text(
+        f"# cw-morse1 {a.split} clips as 12 s training windows\n\nscripts/prep_real_clips.py --split {a.split} "
+        f"--copies {a.copies} --max-s {a.max_s} --edge-prob {a.edge_prob} --seed {a.seed}; {total} windows.\n"
+        "Derived from parsimo2010/cw-morse1 (owner-authorised for training/evaluating CW receivers; CC0; CC BY 4.0 "
+        "KC2LRC, credit Sam Rose). Local training only; do not redistribute.\n")
+
+
+if __name__ == "__main__":
+    main()

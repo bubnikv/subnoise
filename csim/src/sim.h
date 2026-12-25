@@ -23,6 +23,7 @@ enum Ramp { kCosine = 0, kBlackmanHarris = 1, kHard = 2 };
 struct Style {                 // KeyerStyle
     double wpm = 20.0;
     double farnsworth_wpm = 0.0;   // 0: none
+    double farnsworth_word_prob = 1.0;   // with farnsworth_wpm: share of words Farnsworth-spaced (per whole word)
     int keyer = kPaddle;
     double weight = 3.0;
     double dit_ratio = 1.0;

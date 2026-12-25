@@ -87,9 +87,17 @@ def read_wav(b: bytes) -> tuple[np.ndarray, int]:
     return x.reshape(-1, ch)[:, 0], fs
 
 
-def pad_noise(x: np.ndarray, fs: int, seconds: float, seed: int) -> np.ndarray:
+def pad_noise(x: np.ndarray, fs: int, seconds: float, seed: int, shaped: bool = False) -> np.ndarray:
+    """seconds of noise on both sides: white at the level of the clip's quietest 20 % of 20 ms frames, or (shaped)
+    with that noise's spectrum (prep_real_clips.shaped_noise: the receiver filter continues across the edges; white
+    padding is much quieter near the tone than the clip's own filtered noise and marks the clip's start)."""
     if seconds <= 0:
         return x
+    if shaped:
+        from prep_real_clips import shaped_noise
+        rng = np.random.default_rng(seed)
+        n = int(seconds * fs)
+        return np.concatenate([shaped_noise(x, n, rng), x, shaped_noise(x, n, rng)]).astype(np.float32)
     fr = x[: len(x) // (fs // 50) * (fs // 50)].reshape(-1, fs // 50)
     lvl = float(np.sqrt(np.percentile((fr ** 2).mean(1), 20))) if len(fr) else 1e-3
     rng = np.random.default_rng(seed)
@@ -98,7 +106,7 @@ def pad_noise(x: np.ndarray, fs: int, seconds: float, seed: int) -> np.ndarray:
 
 
 def load_models(specs):
-    """name=checkpoint.pt[@gate=G,silence] | name=onnx:narrow.onnx (our tile decoder) | name=deepcw:model.onnx[:mode][:L,G,S] (an
+    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,silence] | name=onnx:narrow.onnx (our tile decoder) | name=deepcw:model.onnx[:mode][:L,G,S] (an
     external adapter, subnoise.eval.external: it reads the raw clip audio its own way)."""
     from subnoise.eval.external import make
     out = {}
@@ -114,6 +122,12 @@ def load_models(specs):
                 kw["gap_rule"] = "silence"
             elif o.startswith("gate="):
                 kw["key_gate"] = float(o[5:])
+            elif o.startswith("cgate="):
+                kw["char_gate"] = float(o[6:])
+            elif o.startswith("wgate="):
+                kw["word_gate"] = float(o[6:])
+            elif o.startswith("wctx="):
+                kw["word_gate_ctx_s"] = float(o[5:])
             else:
                 raise ValueError(f"unknown model option {o!r}")
         m = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)
@@ -136,7 +150,7 @@ def run(a):
             if r["clip_id"] in done:
                 continue
             x, fs = read_wav(r["wav_bytes"])
-            x = pad_noise(x, fs, a.pad, i)
+            x = pad_noise(x, fs, a.pad, i, shaped=a.pad_noise == "shaped")
             pk = dw.spectrum_peaks(x, fs, 400, 1000, 1)
             pitch = pk[0][0] if pk else 700.0
             z = stft_complex(dw.to_tile_rate(x, fs, pitch), WIDE)
@@ -213,6 +227,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--split", default="test", choices=("test", "validation", "train", "guard", "original_holdout"))
     ap.add_argument("--pad", type=float, default=0.0, help="seconds of the clip's own noise on both sides")
+    ap.add_argument("--pad-noise", choices=("white", "shaped"), default="white",
+                    help="padding noise: white at the clip's noise level, or shaped like the clip's own noise")
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS, help="name=checkpoint.pt or name=onnx:path")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--stride", type=int, default=1, help="every Nth verified clip (a deterministic subsample)")

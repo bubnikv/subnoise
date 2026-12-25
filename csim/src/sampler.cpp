@@ -267,6 +267,11 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
             t.tx.step_t = rng.uniform(1.0, cfg.duration_s - 1.0);
         }
     }
+    if (cfg.p_farnsworth > 0 && rng.uniform() < cfg.p_farnsworth) {   // Farnsworth (scene.py): fast characters,
+        t.style.wpm = rng.uniform(15.0, 25.0);                          // stretched gaps; the whole transmission or
+        t.style.farnsworth_wpm = rng.uniform(5.0, std::min(15.0, t.style.wpm - 3.0));   // (40 %) a share of whole words
+        t.style.farnsworth_word_prob = rng.uniform() < 0.6 ? 1.0 : rng.uniform(0.2, 0.6);
+    }
     if (has(kCut)) {   // characters cut at either edge are not labelled
         t.fit = false;
         t.lead_s = rng.uniform(-3.0, 1.0);

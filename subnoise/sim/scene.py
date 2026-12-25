@@ -256,7 +256,7 @@ def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, durat
                         n_ant: int = 1, center_hz: float = 800.0, snr_range=SNR500_RANGE,
                         p_empty: float = P_EMPTY, force: set[str] | None = None, p_agc: float = P_AGC,
                         p_pauses: float = 0.0, p_short: float = 0.0, p_phase: float = 0.0,
-                        p_edge: float = 0.0) -> SceneConfig:
+                        p_edge: float = 0.0, p_farnsworth: float = 0.0) -> SceneConfig:
     """force: impairments to apply regardless of the draw (tests and diagnostics); p_agc: the share of
     scenes whose receiver has an AGC."""
     d = float(np.clip(difficulty, 0.0, 1.0))
@@ -297,6 +297,11 @@ def random_scene_config(rng: np.random.Generator, difficulty: float = 1.0, durat
         if step:
             target.tx.step_hz = float(rng.choice([-1, 1]) * rng.uniform(2.0, 8.0))
             target.tx.step_t = float(rng.uniform(1.0, duration_s - 1.0))
+    if p_farnsworth > 0 and rng.random() < p_farnsworth:  # Farnsworth: fast characters, stretched gaps
+        target.style.wpm = float(rng.uniform(15.0, 25.0))
+        target.style.farnsworth_wpm = float(rng.uniform(5.0, min(15.0, target.style.wpm - 3.0)))
+        # the whole transmission, or (40 %) a share of its words, each word entirely
+        target.style.farnsworth_word_prob = 1.0 if rng.random() < 0.6 else float(rng.uniform(0.2, 0.6))
     if "cut" in kinds:  # characters cut at either edge are not labelled
         target.fit = False
         target.lead_s = float(rng.uniform(-3.0, 1.0))

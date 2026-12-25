@@ -110,6 +110,23 @@ def main():
                          "placed anywhere in the clip, with noise around it")
     ap.add_argument("--pauses-prob", type=float, default=0.0,
                     help="share of training scenes whose target pauses 1-6 s at 10-40 %% of its word gaps (one space)")
+    ap.add_argument("--empty-prob", type=float, default=0.04,
+                    help="share of scenes without a target (noise only, empty label); simulator default 0.04")
+    ap.add_argument("--aux-elem", type=float, default=0.0,
+                    help="weight of the element CTC head (dit, dah, letter and word gaps; training only; needs --aux-key)")
+    ap.add_argument("--teacher", default=None, help="distillation: a checkpoint whose per-frame posteriors the model "
+                                                    "also matches (same features and output rate)")
+    ap.add_argument("--kd-weight", type=float, default=1.0, help="--teacher: weight of the KL term")
+    ap.add_argument("--kd-temp", type=float, default=2.0, help="--teacher: softmax temperature")
+    ap.add_argument("--farnsworth-prob", type=float, default=0.0,
+                    help="share of scenes whose target sends Farnsworth (fast characters, stretched gaps; the whole "
+                         "transmission or a share of whole words)")
+    ap.add_argument("--init-ckpt", default=None,
+                    help="fine-tune: start from this checkpoint's weights and model config (fresh optimiser and schedule)")
+    ap.add_argument("--real-data", default=None, help="scripts/prep_real_clips.py output: real windows mixed in")
+    ap.add_argument("--real-frac", type=float, default=0.25, help="--real-data: share of each batch that is real")
+    ap.add_argument("--real-key", action="store_true",
+                    help="--real-data: train the key-state head on the real windows' measured marks")
     ap.add_argument("--agc-prob", type=float, default=0.0,
                     help="share of training scenes whose receiver has an AGC (0: a steady IQ stream at constant gain)")
     args = ap.parse_args()
@@ -121,13 +138,15 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     use_aux = args.aux_key > 0 or args.aux_snr > 0
+    if args.aux_elem > 0 and not use_aux:
+        sys.exit("--aux-elem needs --aux-key (the auxiliary heads)")
     if use_aux and args.sim != "cpp":
         sys.exit("--aux-key / --aux-snr need the per-frame truth of --sim cpp")
     if args.coh_bank > 0:
         args.input_repr = "linear"
     per = (2 if args.input_norm == "running" else 1) + (2 if args.input_repr != "mag" else 0)
     cfg = ModelConfig(in_channels=args.n_ant * per, aux_heads=use_aux, input_norm=args.input_norm,
-                      input_repr=args.input_repr, coh_bank=args.coh_bank)
+                      input_repr=args.input_repr, coh_bank=args.coh_bank, elem_head=args.aux_elem > 0)
     feature = FeatureConfig(normalization=args.input_norm, input_repr=args.input_repr)
     for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads)):
         if v is not None:
@@ -137,7 +156,19 @@ def main():
     cfg.edge_taper = round(args.edge_taper_s * ofps)
     if args.attn_band:
         cfg.attn_left, cfg.attn_right = (max(1, round(v * ofps)) for v in args.attn_band)
-    if args.init_from_onnx:
+    if args.init_ckpt:
+        ick = torch.load(args.init_ckpt, map_location="cpu", weights_only=True)
+        cfg = ModelConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in ick["cfg"].items()
+                             if k in ModelConfig.__dataclass_fields__})
+        if use_aux and not cfg.aux_heads:
+            sys.exit("--init-ckpt: the checkpoint has no auxiliary heads")
+        cfg.elem_head = cfg.elem_head or args.aux_elem > 0
+        model = NarrowConformer(cfg)
+        missing, unexpected = model.load_state_dict(ick["model"], strict=False)
+        if unexpected or any(not k.startswith("aux_elem") for k in missing):
+            sys.exit(f"--init-ckpt: state dict mismatch (missing {missing}, unexpected {unexpected})")
+        print(f"fine-tuning from {args.init_ckpt} (step {ick.get('step')})")
+    elif args.init_from_onnx:
         from subnoise.onnx_io import load_reference_onnx
         model = load_reference_onnx(args.init_from_onnx)
         for m in model.modules():  # re-enable dropout
@@ -190,16 +221,40 @@ def main():
                                         difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob,
                                         p_pauses=args.pauses_prob, feat_norm=args.input_norm,
                                         p_short=args.short_prob, feat_repr=args.input_repr,
-                                        p_phase=args.phase_prob, p_edge=args.edge_prob)
+                                        p_phase=args.phase_prob, p_edge=args.edge_prob,
+                                        p_farnsworth=args.farnsworth_prob, p_empty=args.empty_prob)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,
                          p_agc=args.agc_prob, p_pauses=args.pauses_prob, feature=feature,
-                         p_short=args.short_prob, p_phase=args.phase_prob, p_edge=args.edge_prob)
+                         p_short=args.short_prob, p_phase=args.phase_prob, p_edge=args.edge_prob,
+                         p_farnsworth=args.farnsworth_prob)
         loader = DataLoader(ds, worker_init_fn=lambda _: torch.set_num_threads(1), batch_size=args.batch,
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,
                             pin_memory=device == "cuda")
+    pool, n_real = None, 0
+    if args.real_data:
+        from subnoise.real_data import RealPool, mix_batch
+        pool = RealPool(args.real_data, seed=args.seed)
+        n_real = int(round(args.batch * args.real_frac))
+        print(f"real windows: {len(pool):,} from {args.real_data}; {n_real} of {args.batch} rows a batch"
+              f"{', key-state targets from marks' if args.real_key else ''}")
+    teacher = None
+    if args.teacher:
+        tck = torch.load(args.teacher, map_location="cpu", weights_only=True)
+        tcfg = ModelConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in tck["cfg"].items()
+                              if k in ModelConfig.__dataclass_fields__})
+        if (tcfg.input_norm, tcfg.in_channels, tcfg.input_repr) != (cfg.input_norm, cfg.in_channels, cfg.input_repr):
+            sys.exit(f"--teacher reads other features ({tcfg.input_norm}, {tcfg.in_channels} channels, "
+                     f"{tcfg.input_repr}) than this model ({cfg.input_norm}, {cfg.in_channels}, {cfg.input_repr})")
+        teacher = NarrowConformer(tcfg)
+        teacher.load_state_dict(tck["model"])
+        teacher.to(device).eval()
+        for p_ in teacher.parameters():
+            p_.requires_grad_(False)
+        print(f"distillation from {args.teacher} (d_model {tcfg.d_model}), weight {args.kd_weight}, T {args.kd_temp}")
+    elem_ctc = torch.nn.CTCLoss(blank=0, zero_infinity=True) if args.aux_elem > 0 else None
     ctc = torch.nn.CTCLoss(blank=BLANK_INDEX, zero_infinity=True)
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "none": None}[args.amp]
     scaler = torch.amp.GradScaler(enabled=args.amp == "fp16")
@@ -210,6 +265,9 @@ def main():
     for batch in loader:
         if step >= args.steps:
             break
+        key_mask = None
+        if pool is not None:
+            *batch, key_mask = mix_batch(batch, pool, n_real, args.real_key)
         feats, targets, tlen, snr = batch[:4]
         ds.difficulty = min(1.0, 0.2 + 0.8 * step / max(args.curriculum_steps, 1))
         feats = feats.to(device, non_blocking=True)
@@ -217,14 +275,37 @@ def main():
             g["lr"] = lr_at(step)
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None and device == "cuda"), \
                 sdpa_kernel(attn_backends):
-            if use_aux:
+            if args.aux_elem > 0:
+                lp, key_logit, snr_pred, elem_lp = train_fwd(feats, return_aux=True, return_elem=True)
+            elif use_aux:
                 lp, key_logit, snr_pred = train_fwd(feats, return_aux=True)
             else:
                 lp = train_fwd(feats)
+            if teacher is not None:
+                with torch.no_grad():
+                    t_lp = teacher(feats)
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
         loss = ctc(lp, targets, in_len, tlen)
         loss_ctc = loss.detach()
+        if teacher is not None:
+            tau = args.kd_temp
+            s_log = F.log_softmax(lp / tau, dim=-1)                       # [T, B, C]
+            t_prob = F.softmax(t_lp.float().transpose(0, 1) / tau, dim=-1)
+            loss_kd = (t_prob * (torch.log(t_prob.clamp(min=1e-8)) - s_log)).sum(-1).mean() * tau * tau
+            loss = loss + args.kd_weight * loss_kd
+        if elem_ctc is not None:
+            from subnoise.model import element_targets
+            parts = torch.split(targets, tlen.tolist())
+            et = [element_targets(p_.tolist()) for p_ in parts]
+            elp = elem_lp.float().transpose(0, 1)                          # [T, B, 5]
+            T_ = elp.shape[0]
+            ok = [i for i, y in enumerate(et) if y and len(y) + sum(a == b for a, b in zip(y, y[1:])) <= T_]
+            if ok:
+                flat = torch.tensor([c for i in ok for c in et[i]], dtype=torch.long)
+                loss_elem = elem_ctc(elp[:, ok], flat, torch.full((len(ok),), T_, dtype=torch.long),
+                                     torch.tensor([len(et[i]) for i in ok], dtype=torch.long))
+                loss = loss + args.aux_elem * loss_elem
         if use_aux:
             key_t = batch[4].to(device, non_blocking=True)
             snr_t = batch[5].to(device, non_blocking=True)
@@ -234,6 +315,8 @@ def main():
                                 torch.ones_like(snr_t))
             else:
                 w = torch.ones_like(key_t)
+            if key_mask is not None:
+                w = w * key_mask.to(device, non_blocking=True)
             if args.aux_key > 0:
                 bce = F.binary_cross_entropy_with_logits(key_logit.float(), key_t, reduction="none")
                 loss_key = (bce * w).sum() / w.sum().clamp(min=1.0)
@@ -253,6 +336,10 @@ def main():
         loss_ema = loss.item() if loss_ema is None else 0.98 * loss_ema + 0.02 * loss.item()
         if use_aux:
             parts = {"ctc": loss_ctc.item()}
+            if teacher is not None:
+                parts["kd"] = loss_kd.item()
+            if elem_ctc is not None and ok:
+                parts["elem"] = loss_elem.item()
             if args.aux_key > 0:
                 parts["key"] = loss_key.item()
             if args.aux_snr > 0 and has.any():

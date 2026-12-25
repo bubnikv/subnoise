@@ -30,6 +30,17 @@ Goal (user): improve decoding as much as possible while staying comparable to De
   int8 and fp32: the contamination check on CWformer.
 - OK1HRA downloads (labels lane, evaluation IQ hours at night 22:00-07:00, `/mnt/data/subnoise/download`).
 
+**Found 2026-12-24 evening (docs/FALSE_TEXT.md):** a decode-time **word gate** (drop a word unless one of its
+characters is confident) brings our false text to or below e04's: run8 with gate 0.5 costs ~0.4 CER points on real
+clips and 0.1 dB on the bench, still better than e04 everywhere; gate 0.7 removes all false text but costs weak
+signals. Choice of default pending with the user. `scripts/eval_bench_audio.py` (CWformer on the simulator's
+overs, the contamination-free teacher check): **CWformer is ~2.4 dB behind e04 and ~2.9 dB behind run8 in AWGN
+and fails in fast fading**; it needs a CW receiver filter (fails on open-band noise). Its cw-morse1 lead does not
+transfer; distillation only from confident, agreed windows (docs/EXTERNAL_DECODERS.md).
+
+**Roadmap (2026-12-25):** docs/EVALUATION_AND_ROADMAP.md — the evaluation session (all decoders, all conditions,
+compute, heads) and the three target models (M1 IonoSpotter, M2 DX/contest, M3 annotation).
+
 ## Next steps (agreed order)
 
 1. **False text** (docs/FALSE_TEXT.md): read the 3.2 h set (target: e04's rate on call/report-shaped strings);

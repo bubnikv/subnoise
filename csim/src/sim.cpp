@@ -87,6 +87,9 @@ std::vector<Interval> intervals(const std::string &text, const Style &s, Rng &rn
     while (pos <= text.size()) {
         size_t end = text.find(' ', pos);
         if (end == std::string::npos) end = text.size();
+        // Farnsworth per whole word (never switched inside a word); a draw only for a partial share
+        const bool fw = fw_char > 0 && (s.farnsworth_word_prob >= 1.0 ||
+                                        (s.farnsworth_word_prob > 0 && rng.uniform() < s.farnsworth_word_prob));
         for (size_t ci = pos; ci < end; ci++) {
             const char *code = morse_code(text[ci]);
             if (!code) continue;
@@ -104,12 +107,12 @@ std::vector<Interval> intervals(const std::string &text, const Style &s, Rng &rn
                 }
             }
             if (ci + 1 < end) {
-                const double g = fw_char > 0 ? fw_char : s.char_gap;
+                const double g = fw ? fw_char : s.char_gap;
                 out.push_back({false, std::max(dit * sp(k) * g * jit(true) - imb, 0.5 * dit), -1});
             }
         }
         if (end < text.size()) {
-            const double g = fw_word > 0 ? fw_word : s.word_gap;
+            const double g = fw ? fw_word : s.word_gap;
             double gap = std::max(dit * sp(k) * g * jit(true) - imb, 1.5 * dit);
             if (s.pause_prob > 0 && rng.uniform() < s.pause_prob)
                 gap += std::exp(rng.uniform(std::log(s.pause_min_s), std::log(s.pause_max_s)));

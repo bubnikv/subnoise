@@ -49,7 +49,13 @@ receivers than the reviewed clips.
 **Same input for teacher and student.** CWformer copies one station from receiver audio and picks the signal
 itself; our model decodes one channel. Render each window as cw-morse1 renders its clips (complex shift, receiver
 filter ±225 Hz around the candidate, tone 700 Hz, 8 kHz) and give both the same audio, so the teacher hears the
-student's station and little else.
+student's station and little else. The filter is required, not optional: CWformer fails on noise filling an open
+band (it copies a bench over at 0 dB through 450 Hz, not even at +6 dB without; FALSE_TEXT.md).
+
+**Teacher quality on unseen audio.** On the simulator's bench (EXTERNAL_DECODERS.md) CWformer is ~2.4 dB behind
+e04 and ~2.9 dB behind run8 in AWGN, and fails in fast fading where run8 copies at ~+5 dB. Its cw-morse1 lead may
+partly come from having been developed on those references. So: teacher labels only for confident, agreed
+windows; never as the only source for weak or fading signals; validate the teacher on OK1HRA's data first.
 
 **Teacher errors, and how to keep them out.**
 - CWformer's CER on real air is 4-9 %; its errors are mostly **deletions on weak signals and in long noise**, and
@@ -75,6 +81,24 @@ total far more audio than that (overlapping channel windows); sample them strati
 0.2-0.8 M window model will not reach a 20 M causal model everywhere. Expect the gain mainly on real-air effects
 (fists, receivers, noise, tight cuts); keep e04-comparable deployment (d64 kernel) as one target and d128 as the
 other.
+
+## The annotated real data is skewed toward readable signals (2026-12-25)
+
+- cw-morse1 labels exist only where several blind readers agreed: reviewed train clips have median SNR 9.3 dB in
+  250 Hz (test 12.2 dB), 2.7 % at or below 0 dB. CWformer's own audit of its real training clips: median 17.8 dB,
+  1.4 % at or below 5 dB, 0.7 % with > 10 dB fading within a clip.
+- The band during CQ WW CW 2026 (RBN, ~8 M CW spots a day): 23-26 % of spots at or below 10 dB, 7-9 % at or below
+  5 dB; **20-23 % of stations never heard better than 10 dB by any skimmer worldwide**, 6-8 % never better than
+  5 dB (censored: undecodable signals are never spotted; RBN's SNR scale differs from the 250/500 Hz references).
+- Consistent with the decoders: CWformer (real-trained) wins on strong real signals, run8 (simulator-trained) on
+  weak real ones, and CWformer collapses on simulated weak/fading signals. A decoder trained mostly on the nice
+  real data is fragile exactly where rare DX happens. Hence: simulator as the backbone, real data as a minority
+  for realism, no regression on the synthetic bench allowed, and real clips pushed into the weak/fading regime.
+- **Real clips under simulated channels** (`scripts/eval_faded_real.py`): the signal is separated from a strong
+  clip with its measured marks (tone shifted to baseband, ±60 Hz, mark-gated), passed through our Watterson channel
+  simulator, recombined with the clip's residual, and noise shaped like the clip's own is added to a target SNR.
+  Real fists and receivers, controlled fading and SNR, trusted labels. Evaluation first (`runs/faded/v1`), then a
+  training augmentation (Stage A3).
 
 ## Order and runs (one change each; verdict on the test split, false text, callsigns, and the bench)
 

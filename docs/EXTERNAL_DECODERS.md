@@ -41,10 +41,45 @@ its own measurement int8 single-thread RTF 0.070 (~7 % of a desktop core per str
 arithmetic and ~170× the CPU time. A contest peak of ~2,000 keyed channels: DeepCW narrow ~0.8 core, CWformer on
 the order of 140 cores. CWformer suits a single-station receiver or the slow annotator, not the skimmer engine.
 
+## CWformer on unseen audio: the simulator's bench (`scripts/eval_bench_audio.py`, `runs/eval/cwf_bench.md`)
+
+The eval bench's overs (simulated, so no foreign decoder can have trained on them), 4 overs a point, SNR every
+2 dB in [−12, 12], CWformer through a 450 Hz receiver filter; SNR500 at 10 % payload CER (lower is better):
+
+| group mean (conditions reached by all) | e04 | run8 | CWformer |
+|---|---|---|---|
+| speed, AWGN (10) | −3.38 | **−3.87** | −0.97 |
+| fading (5 reached by all: none, ITU good/moderate, flat 0.1/0.3 Hz) | 4.18 | **2.97** | 5.76 |
+| text, AWGN (4) | −3.26 | **−3.47** | −1.07 |
+| short messages (7) | −3.04 | −2.71 | −0.61 |
+
+- In AWGN CWformer needs about **2.4 dB more** than e04 and 2.9 dB more than run8; in faster fading (ITU poor,
+  low/high latitude, flat 1-10 Hz) it never reaches 10 % CER below +12 dB, where run8 does at about +5 dB.
+- So its lead on cw-morse1 (4.3 % as cut vs e04 7.9 %) **does not transfer** to our simulator. Two explanations,
+  probably both: CWformer was developed on cw-morse1's references (its synthetic-only predecessor CW-Former v1
+  scores ~40 % there), and our simulator differs from real air (fists, receivers, interference CWformer may handle
+  better; fading statistics it may never have trained on). Only independent real data decides: OK1HRA's
+  recordings checked against CW Skimmer and RBN.
+- **Its training data** (manifests `benchmarks/field5/*-training-audio.json`, capture hashes = cw-morse1 source
+  ids): **34 of cw-morse1's 36 train recordings, none of its 3 test recordings**, 2 of 15 validation recordings
+  (the two shared with train) and both guard recordings. So its test-split lead is not contamination but training on
+  real audio from the same receivers and contributors (what our Stage A does). Its repository documents the training
+  in detail (docs/field-decoder.md, docs/field-v3-design.md, benchmarks/field5/*.md): majority-real batches with
+  15-35 % synthetic replay, real clips with added real receiver noise (−3.5 to +9 dB), pitch translation, level
+  attenuation, noise-only negatives, a synthetic generator calibrated to measured real timing/levels/fading,
+  partial CTC for unreviewed neighbours, weight averaging; auxiliary training losses: element-level CTC (dit, dah,
+  letter and word gaps), keying state every 10 ms + pitch (17 Hz Gaussian target), contrastive space supervision;
+  an optional spelling head (character posterior from predicted dit/dah decisions and length). Its frame-level
+  distillation into a compact model "was not competitive".
+- For distillation (REAL_DATA_TRAINING.md): CWformer is not a uniformly better teacher; on weak and fading signals
+  our own model is better. Use its labels only where it is confident and agrees with an independent decoder.
+
 ## Lessons per decoder
 
 - **CWformer**: the strongest and cleanest (0 false characters/hour); its lead shrinks when clips carry long noise
-  (deletions, not insertions). Teacher candidate; check its contamination (cw-morse1 "original" pack) and use
+  (deletions, not insertions). **It needs CW-filtered receiver audio:** with white noise filling an open 0-1.6 kHz
+  band it fails up to +6 dB SNR500 and becomes level-sensitive; through a 450 Hz filter around the tone it copies a
+  25 WPM over at 0 dB. Feed it a filtered channel (teacher use, deployment). Teacher candidate; check its contamination (cw-morse1 "original" pack) and use
   held-out recordings only.
 - **DeepCW v1 / standard / web app**: none beats e04's narrow model on real air (8.5-8.6 % as cut).
 - **DeepFist** (CNN + dilated TCN, 3.3 M, GPL): its keying squelch and conditioner (AGC, tone lock, 90 Hz

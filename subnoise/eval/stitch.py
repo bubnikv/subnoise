@@ -52,6 +52,16 @@ class StitchCfg:
     # is not printed.
     key_gate: float = 0.0
     key_gate_s: float = 0.5
+    # Character gate (0 = off): a character is dropped unless its own averaged CTC posterior reaches char_gate on
+    # some frame of its span (the spike's confidence).
+    char_gate: float = 0.0
+    # Word gate (0 = off): a word (characters between spaces in one take) is dropped unless at least one of its
+    # characters reaches word_gate; uncertain characters inside a confident word are kept.
+    word_gate: float = 0.0
+    # Word gate context (s; 0 = off): an unconfident word is kept when a confident character lies within this time
+    # before or after it (K, R, cut numbers and E E sit next to the rest of a transmission; false text in noise is
+    # isolated).
+    word_gate_ctx_s: float = 0.0
 
     @property
     def needs_key(self) -> bool:
@@ -170,6 +180,10 @@ class PosteriorStitcher:
         self.silence = cfg.gap_rule == "silence"
         self.key_gate = cfg.key_gate
         self.key_gate_frames = max(1, round(cfg.key_gate_s * FPS))
+        self.char_gate = cfg.char_gate
+        self.word_gate = cfg.word_gate
+        self.word_gate_ctx = round(cfg.word_gate_ctx_s * FPS)
+        self.last_confident_frame = -(1 << 30)
         self.silence_needed = max(1, round(cfg.silence_s * FPS))
         self.silence_frames = 0
         self.covered_end = self.frozen_end = self.committed_end = 0
@@ -224,6 +238,35 @@ class PosteriorStitcher:
             spans = [s for s in spans if s.char.isspace() or
                      kd[max(0, s.end_frame - start - self.key_gate_frames):s.end_frame - start + 1].max(initial=0)
                      >= self.key_gate]
+        if self.char_gate > 0:
+            lg = np.log(self.char_gate)
+            spans = [s for s in spans if s.char.isspace() or
+                     scores[s.start_frame - start:s.end_frame - start + 1, CHARS.index(s.char)].max() >= lg]
+        if self.word_gate > 0:
+            lg, keep, word = np.log(self.word_gate), [], []
+            conf = [s.end_frame for s in spans if not s.char.isspace() and
+                    scores[s.start_frame - start:s.end_frame - start + 1, CHARS.index(s.char)].max() >= lg]
+            near = ([self.last_confident_frame] + conf) if self.word_gate_ctx > 0 else []
+
+            def flush():
+                if not word:
+                    return
+                ok = max(scores[s.start_frame - start:s.end_frame - start + 1, CHARS.index(s.char)].max()
+                         for s in word) >= lg
+                if not ok and near:
+                    a, b = word[0].start_frame - self.word_gate_ctx, word[-1].end_frame + self.word_gate_ctx
+                    ok = any(a <= f <= b for f in near)
+                if ok:
+                    keep.extend(word)
+            for s in spans:
+                if s.char.isspace():
+                    flush()
+                    word = []
+                    keep.append(s)
+                else:
+                    word.append(s)
+            flush()
+            spans = keep
         limit = math.inf if final else self.frozen_end
         count = 0
         for i, s in enumerate(spans):
@@ -232,6 +275,12 @@ class PosteriorStitcher:
             if not s.char.isspace():
                 count = i + 1
         out = ""
+        if count > 0 and self.word_gate > 0:
+            lg = np.log(self.word_gate)
+            for s in spans[:count]:
+                if not s.char.isspace() and \
+                        scores[s.start_frame - start:s.end_frame - start + 1, CHARS.index(s.char)].max() >= lg:
+                    self.last_confident_frame = max(self.last_confident_frame, s.end_frame)
         if count > 0:
             text, lead = lane_text(spans[:count], starts_word)
             if text:

@@ -103,6 +103,10 @@ def main():
     ap.add_argument("--scramble-phase", action="store_true",
                     help="each STFT frame times a random phase: destroys the phase between frames, keeps magnitudes "
                          "(a no-op for magnitude models; shows whether a coherent model uses the phase)")
+    ap.add_argument("--word-gate", type=float, default=0.0,
+                    help="stitcher word gate: drop a word unless one of its characters reaches this posterior")
+    ap.add_argument("--word-gate-ctx", type=float, default=0.0,
+                    help="word gate: keep an unconfident word within this many seconds of a confident character")
     ap.add_argument("--stream", action="store_true",
                     help="no windows: each over as one stream (stream-ready models; subnoise/streaming.py)")
     a = ap.parse_args()
@@ -113,7 +117,7 @@ def main():
     jobs = [(i, s) for i in sel for s in range(max(1, round(a.overs * CONDS[i].overs_scale)))]
     pool = mp.get_context("fork").Pool(a.workers)      # before torch touches CUDA
     dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else
-                  StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s), stream=a.stream)
+                  StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s, word_gate=a.word_gate, word_gate_ctx_s=a.word_gate_ctx), stream=a.stream)
     tot = collections.defaultdict(lambda: [0, 0, 0])   # (ci, snr) -> [payload chars, errors, full errors]
     t0 = time.time()
     pending = collections.defaultdict(list)

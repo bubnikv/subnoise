@@ -19,6 +19,9 @@ MORSE = {
 class KeyerStyle:
     wpm: float = 20.0
     farnsworth_wpm: float | None = None  # effective (overall) speed; char speed = wpm
+    # with farnsworth_wpm: the share of words sent Farnsworth-spaced (decided per word, at its start: a word is
+    # never half normal, half Farnsworth); 1: the whole transmission
+    farnsworth_word_prob: float = 1.0
     keyer: str = "paddle"  # paddle | bug | straight | cootie
     weight: float = 3.0  # dah / dit length ratio
     dit_ratio: float = 1.0  # mark length scale for dits (heavy/light keying), applied to marks only
@@ -80,8 +83,9 @@ def random_style(rng: np.random.Generator, wpm_range=(10.0, 40.0)) -> KeyerStyle
     # A word gap must stay clearly longer than a character gap, or the label's spaces contradict the
     # audio (straight keys drew char gaps up to 5.5 dits against word gaps from 5.0).
     s.word_gap = max(s.word_gap, 1.6 * s.char_gap)
-    # No Farnsworth: its stretched character gaps (~9 dits at 18/10 WPM) read as word gaps, while the
-    # label has no space there. Code practice uses it; a skimmer's targets do not.
+    # No Farnsworth here: its stretched character gaps (~9 dits at 18/10 WPM) are longer than normal word gaps.
+    # Slow senders and code practice (W1AW below 18 WPM) use it: scene.py's p_farnsworth (train.py
+    # --farnsworth-prob) adds it to a share of targets, for the whole transmission or whole words.
     s.speed_drift = rng.uniform(0.0, 0.08) if keyer != "paddle" else rng.uniform(0.0, 0.02)
     s.rise_ms = float(np.exp(rng.uniform(np.log(0.3), np.log(10.0))))
     s.ramp = str(rng.choice(["cosine", "blackman_harris", "hard"], p=[0.6, 0.3, 0.1]))
@@ -119,6 +123,8 @@ def _intervals(text: str, s: KeyerStyle, rng: np.random.Generator):
     words = text.split(" ")
     pos = 0  # index of character in `text`
     for wi, word in enumerate(words):
+        fw = fw_char is not None and (s.farnsworth_word_prob >= 1.0 or
+                                      (s.farnsworth_word_prob > 0 and rng.random() < s.farnsworth_word_prob))
         for ci, ch in enumerate(word):
             ci_text = pos + ci
             code = MORSE.get(ch)
@@ -135,10 +141,10 @@ def _intervals(text: str, s: KeyerStyle, rng: np.random.Generator):
                     gap = d * (s.element_gap - (s.dit_ratio - 1.0) * 0.5)
                     out.append((False, max(gap * jit(not auto_dit) - imb, 0.25 * d), None))
             if ci < len(word) - 1:
-                g = fw_char if fw_char else s.char_gap
+                g = fw_char if fw else s.char_gap
                 out.append((False, max(dit * speed[min(k, n_el - 1)] * g * jit(True) - imb, 0.5 * dit), None))
         if wi < len(words) - 1:
-            g = fw_word if fw_word else s.word_gap
+            g = fw_word if fw else s.word_gap
             gap = max(dit * speed[min(k, n_el - 1)] * g * jit(True) - imb, 1.5 * dit)
             if s.pause_prob > 0 and rng.random() < s.pause_prob:
                 gap += float(np.exp(rng.uniform(np.log(s.pause_min_s), np.log(s.pause_max_s))))
