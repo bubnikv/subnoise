@@ -70,6 +70,8 @@ class KernelDecoder(Decoder):
         c = self.stitch
         if c.key_gate > 0 or c.char_gate > 0:
             raise ValueError("libdcwt implements the word gap rules and the word gate only")
+        if c.needs_key and not self.k.has_key:   # as _run: no invented key-down output
+            raise ValueError("this model has no key-state head: the silence rule needs one")
         kw = dict(gap_rule=c.gap_rule, word_gap_s=c.word_gap_s, silence_s=c.silence_s, word_gate=c.word_gate,
                   word_gate_ctx_s=c.word_gate_ctx_s)
         out = []
@@ -79,6 +81,11 @@ class KernelDecoder(Decoder):
             st = CStreamText(**kw)
             out.append(st.push(lp, kl) + st.flush())
         return out
+
+    def decode_timed(self, mag, fixed_p=None, step_s: float = 3.0):
+        if getattr(self, "onepass", False):
+            raise NotImplementedError("onepass: decode_many only (timed commits of libdcwt not wired up)")
+        return super().decode_timed(mag, fixed_p, step_s)
 
     def _run(self, tiles, with_key: bool = False):
         if with_key and not self.k.has_key:      # the PyTorch path raises too (no aux heads): no invented keys

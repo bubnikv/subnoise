@@ -141,6 +141,8 @@ def load_models(specs):
         if use_kernel:
             from subnoise.eval.kernel_decoder import KernelDecoder
             if path.startswith("kernel:"):
+                if onepass:
+                    raise ValueError("onepass needs a stream-ready checkpoint, not a window-kernel blob")
                 out[name] = KernelDecoder(blob=path[7:], stitch=StitchCfg(**kw))
             else:
                 out[name] = KernelDecoder(dw.load_model(path, None).eval(), stitch=StitchCfg(**kw), onepass=onepass)

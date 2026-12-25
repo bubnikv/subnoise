@@ -66,6 +66,7 @@ class StreamText:
         if self.cur_lp is not None:
             self._frame(self.prev_lp, self.cur_lp, None, self.cur_k)
             self.cur_lp = None
+        self.prev_lp = None
         self._close_span()
         self._close_word()
         self._decide(1 << 60, True)
@@ -87,7 +88,7 @@ class StreamText:
         s = int(d.argmax())
         t = self.t
         self.t += 1
-        keyup = 1.0 / (1.0 + math.exp(-k)) < 0.5
+        keyup = k < 0.0                                         # key-down probability sigmoid(k) < 0.5
         if s == BLANK_INDEX:
             self._close_span()
             self.sym = -1

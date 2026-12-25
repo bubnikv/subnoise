@@ -156,7 +156,7 @@ static int frame(dcwt *s, const float *a, const float *b, const float *c, float 
     int best = 0;
     for (int j = 0; j < NCLS; j++) { d[j] -= lz; if (d[j] > d[best]) best = j; }
     const long t = s->t++;
-    const int keyup = 1.0 / (1.0 + exp(-(double)k)) < 0.5;
+    const int keyup = k < 0.f;               /* key-down probability sigmoid(k) < 0.5 */
     if (best == BLANK) {
         if (close_span(s)) return -1;
         s->sym = -1;
@@ -197,10 +197,11 @@ DCWT_API dcwt *dcwt_open(int gap_rule, double word_gap_s, double silence_s, doub
     if (!s) return NULL;
     s->silence = gap_rule == 1;
     s->gap_frames = isfinite(word_gap_s) ? (long)ceil(word_gap_s * fps - 1e-9) : (1L << 30);
-    s->sil_frames = lround(silence_s * fps); if (s->sil_frames < 1) s->sil_frames = 1;
+    /* rounding half to even, as Python's round() in the reference */
+    s->sil_frames = (long)nearbyint(silence_s * fps); if (s->sil_frames < 1) s->sil_frames = 1;
     s->gated = word_gate > 0;
     s->lg = s->gated ? log(word_gate) : 0.0;
-    s->ctx = word_gate_ctx_s > 0 ? lround(word_gate_ctx_s * fps) : 0;
+    s->ctx = word_gate_ctx_s > 0 ? (long)nearbyint(word_gate_ctx_s * fps) : 0;
     s->sym = -1;
     if (grow((void **)&s->buf, &s->capbuf, 256, 1)) { free(s); return NULL; }
     s->buf[0] = 0;
@@ -234,6 +235,7 @@ DCWT_API long dcwt_flush(dcwt *s) {
         if (frame(s, s->have_prev ? s->prev : NULL, s->cur, NULL, s->cur_k)) return -1;
         s->have_cur = 0;
     }
+    s->have_prev = 0;                        /* frames pushed after a flush start a new stream edge */
     if (close_span(s) || close_word(s)) return -1;
     if (s->gated && decide(s, 1L << 60, 1)) return -1;
     return s->nbuf;

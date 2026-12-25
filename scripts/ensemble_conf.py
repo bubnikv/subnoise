@@ -57,6 +57,9 @@ def main():
     old = {}
     if a.reuse:
         old = {o["clip_id"]: o for o in map(json.loads, open(a.reuse))}
+        strides = {o.get("stride", 4) for o in old.values()}      # rows before the field: conf_v1, stride 4
+        if strides != {a.stride}:   # the padding noise is seeded by the clip's index at this stride
+            raise SystemExit(f"--reuse rows were made with --stride {sorted(strides)}, not {a.stride}")
     C = None if a.reuse else CWformerWeb(threads=1)
     E = None if a.reuse else KernelDecoder(blob="/mnt/data/subnoise/derived/kbench/e04.fused")
     with open(path, "a") as fo:
@@ -80,7 +83,7 @@ def main():
                 cc = [c for c, t in zip(cconf, ctext) if t.strip()]
                 etext = "".join(t for _, t in E.decode_timed(mag))
             fo.write(json.dumps({"clip_id": r["clip_id"], "ref": r["text"], "R": rtext, "Rc": rconf, "C": ctext,
-                                 "Cc": cc, "E": etext}) + "\n")
+                                 "Cc": cc, "E": etext, "stride": a.stride}) + "\n")
             if (i + 1) % 100 == 0:
                 fo.flush()
                 print(f"{i + 1} clips", flush=True)

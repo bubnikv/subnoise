@@ -61,9 +61,10 @@ def main():
     lens = []
     for shard in sorted(Path(a.src).glob("*.npz")):
         z = np.load(shard, allow_pickle=False)
+        feats, cid = z["feats"], z["clip_id"]          # read once (each z[...] rereads the whole member)
         meta = [json.loads(l) for l in open(shard.with_suffix(".jsonl"))]
         n = len(meta) if not a.limit else min(a.limit, len(meta))
-        tiles = [z["feats"][i].astype(np.float32) for i in range(n)]
+        tiles = [feats[i].astype(np.float32) for i in range(n)]
         hyp = [[text(lp) for lp in d._run(tiles)] for d in decs]
         keep, tg, off, ids, rows = [], [], [0], [], []
         for i in range(n):
@@ -87,12 +88,12 @@ def main():
             keep.append(i)
             tg.extend(CHAR_TO_INDEX[c] for c in frag)
             off.append(len(tg))
-            ids.append(str(z["clip_id"][i]))
+            ids.append(str(cid[i]))
             rows.append({**meta[i], "label": frag})
             lens.append(len(frag))
         if keep:
             k = np.array(keep)
-            np.savez(Path(a.out) / shard.name, feats=z["feats"][k], key=z["key"][k], key_mask=z["key_mask"][k],
+            np.savez(Path(a.out) / shard.name, feats=feats[k], key=z["key"][k], key_mask=z["key_mask"][k],
                      has_key=z["has_key"][k], targets=np.array(tg, np.int8), offsets=np.array(off, np.int64),
                      snr=z["snr"][k], clip_id=np.array(ids), norm=z["norm"], kind=np.ones(len(k), np.int8))
             with open(Path(a.out) / shard.with_suffix(".jsonl").name, "w") as f:

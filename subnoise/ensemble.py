@@ -72,8 +72,11 @@ class Selector:
 
     @classmethod
     def fit(cls, X: np.ndarray, y: np.ndarray, cols: list[int] | None = None, steps: int = 4000, lr: float = 0.3):
-        """X [n, N_FEATURES], y [n] in {0, 0.5, 1} (1: CWformer better, 0.5: tie)."""
+        """X [n, N_FEATURES], y [n] in {0, 0.5, 1} (1: CWformer better, 0.5: tie); cols: a feature subset that ends
+        with the constant feature."""
         cols = list(range(X.shape[1])) if cols is None else list(cols)
+        if cols[-1] != N_FEATURES - 1:
+            raise ValueError("cols must end with the constant feature (index N_FEATURES - 1)")
         Xc = X[:, cols]
         mu, sd = Xc.mean(0), Xc.std(0) + 1e-9
         Z = (Xc - mu) / sd

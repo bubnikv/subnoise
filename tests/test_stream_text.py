@@ -52,3 +52,20 @@ def test_c_equals_reference_any_chunking(kw):
         for chunk in (0, 1, 7, 64):
             assert decode(lp, kl, chunk=chunk, **kw) == ref
             assert decode(lp, kl, chunk=chunk, c=True, **kw) == ref
+
+
+def test_rounding_and_reuse_after_flush():
+    """Half-frame settings round as Python (half to even); a state pushed after flush starts a new stream."""
+    from subnoise.stream_text import CStreamText, StreamText
+    for kw in (dict(gap_rule="silence", silence_s=0.075, word_gate=0.97, word_gate_ctx_s=0.375),
+               dict(gap_rule="silence", silence_s=0.375)):
+        for seed in range(4):
+            lp, kl = fake_stream(300 + seed, 2000)
+            assert decode(lp, kl, c=True, **kw) == decode(lp, kl, **kw)
+    lp, kl = fake_stream(7, 1200)
+    for cls in (StreamText, CStreamText):
+        st = cls(word_gate=0.5, word_gate_ctx_s=1.0)
+        first = st.push(lp[:600], kl[:600]) + st.flush()
+        second = st.push(lp[600:], kl[600:]) + st.flush()
+        assert first == decode(lp[:600], kl[:600], word_gate=0.5, word_gate_ctx_s=1.0)
+        assert second.strip() == decode(lp[600:], kl[600:], word_gate=0.5, word_gate_ctx_s=1.0).strip()

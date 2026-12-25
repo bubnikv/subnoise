@@ -152,6 +152,8 @@ def main():
     a = ap.parse_args()
     global UNGLUE
     UNGLUE = a.unglue
+    if a.unglue and not a.rescore:
+        ap.error("--unglue works on the saved decodes: use it with --rescore")
     import torch
     torch.set_num_threads(a.threads)
     import decode_wav as dw
