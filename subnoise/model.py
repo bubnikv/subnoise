@@ -336,8 +336,8 @@ class NarrowConformer(nn.Module):
         """(past, future) output frames a frame depends on (front end +-2, each block band + conv k // 2)."""
         c = self.cfg
         if c.encoder == "tcn":
-            return 2 + sum((c.tcn_kernel - 1) * 2 ** i for i in range(c.tcn_blocks)) - c.tcn_lookahead, \
-                2 + c.tcn_lookahead
+            r = sum(tcn_rights(c))                                   # the look-ahead the blocks apply
+            return 2 + sum((c.tcn_kernel - 1) * 2 ** i for i in range(c.tcn_blocks)) - r, 2 + r
         if c.encoder == "gru":
             return 10 ** 9, 2                                        # unbounded history
         k = c.conv_kernel // 2

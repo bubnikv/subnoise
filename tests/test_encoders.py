@@ -58,3 +58,9 @@ def test_tcn_is_cheap():
     m = _m(encoder="tcn")
     enc = sum(p.numel() for p in m.encoder.parameters())
     assert enc < 30_000           # 6 blocks x (64 x 5 depthwise + 64 x 64 pointwise + norms)
+
+
+def test_tcn_receptive_field_reports_the_applied_lookahead():
+    m = _m(encoder="tcn", tcn_blocks=2, tcn_kernel=5, tcn_lookahead=33)   # spans 4 + 8 = 12 < 33
+    past, future = m.receptive_field()
+    assert future == 2 + 12 and past == 2 + 12 - 12

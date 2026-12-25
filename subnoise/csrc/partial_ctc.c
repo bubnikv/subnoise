@@ -34,7 +34,10 @@ int pctc(const float *lp, int B, int T, int C, const int *frag, const int *flen,
         double *A = malloc(sizeof(double) * (size_t)T * S), *Bt = malloc(sizeof(double) * (size_t)T * S);
         double *AP = malloc(sizeof(double) * T), *AQ = malloc(sizeof(double) * T);
         double *BP = malloc(sizeof(double) * T), *BQ = malloc(sizeof(double) * T);
-        if (!ext || !skip || !A || !Bt || !AP || !AQ || !BP || !BQ) return -1;
+        if (!ext || !skip || !A || !Bt || !AP || !AQ || !BP || !BQ) {
+            free(ext); free(skip); free(A); free(Bt); free(AP); free(AQ); free(BP); free(BQ);
+            return -1;
+        }
         for (int s = 0; s < S; s++) {
             ext[s] = (s & 1) ? fr[(s - 1) / 2] : blank;
             skip[s] = (s >= 2) && (s & 1) && ext[s] != ext[s - 2];
@@ -62,6 +65,11 @@ int pctc(const float *lp, int B, int T, int C, const int *frag, const int *flen,
         }
         const double *aT = A + (size_t)(T - 1) * S;
         const double Z = lse2(AQ[T - 1], lse2(aT[S - 1], S >= 2 ? aT[S - 2] : NEG));
+        if (Z <= NEG / 2) {                 /* the fragment cannot fit in T frames: as CTCLoss(zero_infinity) */
+            loss[b] = 0.0;
+            free(ext); free(skip); free(A); free(Bt); free(AP); free(AQ); free(BP); free(BQ);
+            continue;
+        }
         loss[b] = -Z;
         /* backward: completion log-probability from a state after frame t */
         double *bT = Bt + (size_t)(T - 1) * S;
@@ -89,7 +97,9 @@ int pctc(const float *lp, int B, int T, int C, const int *frag, const int *flen,
         /* gradient: minus the occupancy of each emitting state */
         for (int t = 0; t < T; t++)
             for (int s = 0; s < S; s++) {
-                double gm = A[(size_t)t * S + s] + Bt[(size_t)t * S + s] - Z;
+                const double a_ = A[(size_t)t * S + s], b_ = Bt[(size_t)t * S + s];
+                if (a_ <= NEG / 2 || b_ <= NEG / 2) continue;
+                const double gm = a_ + b_ - Z;
                 if (gm > -60) g[(size_t)t * C + ext[s]] -= (float)exp(gm);
             }
 #undef E

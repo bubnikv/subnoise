@@ -82,6 +82,8 @@ def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool, key_mask=None,
     if n_real <= 0:
         return tuple(batch) + (key_mask, kinds)
     keep = end - n_real
+    if keep < 0 or end > B:
+        raise ValueError(f"rows [{keep}, {end}) do not fit a batch of {B}: reduce --real-frac / --call-frac")
     f, t, k, hk, km, kd = pool.sample(n_real)
     if f.shape[1:] != feats.shape[1:]:          # no silent broadcast of one channel into several
         raise ValueError(f"real windows {tuple(f.shape[1:])} do not match the batch's {tuple(feats.shape[1:])}")

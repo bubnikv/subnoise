@@ -122,7 +122,7 @@ def process(job):
             row = db.execute("select id from clips where clip_id=?", (r["clip_id"],)).fetchone()
             marks = [(a, b) for a, b in db.execute("select start_us, end_us from marks where clip=? order by "
                                                   "symbol_index, mark_index", (row[0],))] if row else []
-            if aug and (not marks or (r["snr_250hz_db"] or -99) < aug["min_snr"]):
+            if aug and (not marks or r["snr_250hz_db"] is None or r["snr_250hz_db"] < aug["min_snr"]):
                 continue                                    # channel augmentation needs a strong, marked donor
             tone = r["tone_hz"]
             if not tone or not 300 < tone < 1500:

@@ -61,3 +61,13 @@ def test_fast_path_equals_the_reference():
         (la * torch.tensor([1.0, 2.0, 0.5], dtype=torch.float64)).sum().backward()
         (lb * torch.tensor([1.0, 2.0, 0.5])).sum().backward()
         assert torch.allclose(a.grad, b.grad, atol=1e-4)
+
+
+def test_fast_path_infeasible_fragment_is_zero():
+    """A fragment that cannot fit in T frames: loss 0 and no gradient (as CTCLoss(zero_infinity=True))."""
+    from subnoise.partial_ctc import partial_ctc_loss_fast
+    x = torch.randn(2, 6, 42, requires_grad=True)
+    loss = partial_ctc_loss_fast(torch.log_softmax(x, -1), [[3, 3, 3, 3], [5]], reduction="none")
+    assert loss[0].item() == 0.0 and torch.isfinite(loss).all()
+    loss.sum().backward()
+    assert torch.isfinite(x.grad).all()

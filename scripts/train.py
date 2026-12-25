@@ -260,6 +260,8 @@ def main():
         except ValueError as e:
             sys.exit(f"--call-data: {e}")
         n_call = int(round(args.batch * args.call_frac))
+        if n_call + int(round(args.batch * args.real_frac if args.real_data else 0)) > args.batch:
+            sys.exit("--call-frac + --real-frac exceed the batch")
         print(f"call-labelled windows: {len(cpool):,} ({int((cpool.kind == 1).sum()):,} call-only) from "
               f"{args.call_data}; {n_call} rows a batch, weight {args.call_weight}")
     if args.real_data:
@@ -322,8 +324,8 @@ def main():
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
         # full transcriptions: CTC; call-only rows: partial CTC (subnoise.partial_ctc.routed_ctc_loss)
-        loss, _, loss_call = routed_ctc_loss(lp, targets, tlen, kinds, ctc, args.call_weight, args.wild_penalty)
-        loss_ctc = loss.detach()
+        loss, loss_full, loss_call = routed_ctc_loss(lp, targets, tlen, kinds, ctc, args.call_weight, args.wild_penalty)
+        loss_ctc = (loss_full if loss_full is not None else loss).detach()   # logged 'ctc': full rows only
         if teacher is not None:
             tau = args.kd_temp
             s_log = F.log_softmax(lp / tau, dim=-1)                       # [T, B, C]

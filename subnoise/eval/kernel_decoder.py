@@ -56,6 +56,8 @@ class KernelDecoder(Decoder):
             os.unlink(self._tmp)
 
     def _run(self, tiles, with_key: bool = False):
+        if with_key and not self.k.has_key:      # the PyTorch path raises too (no aux heads): no invented keys
+            raise ValueError("this model / blob has no key-state head: the stitch configuration needs one")
         out = []
         for t in tiles:
             if self.kind == "window":

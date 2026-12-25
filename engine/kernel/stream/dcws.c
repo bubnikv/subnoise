@@ -402,17 +402,25 @@ static void work_free(work *w) {
 
 /* the calling thread's workspace, grown to the largest (model shape, channels) it has seen */
 static __thread work tls_work;
-static __thread int tls_nch, tls_d, tls_ff, tls_capK, tls_ncls;
+static __thread int tls_nch, tls_key[8];
+
+/* every size work_init derives from the model (a model of another shape on this thread re-initialises) */
+static void work_key(const dcws_model *m, int *k) {
+    int v[8] = {m->d, m->ff, (int)m->rK.cap, m->cls.np, m->c1x.k, m->c1x.np, m->c2x.k, m->c2x.np};
+    memcpy(k, v, sizeof v);
+}
 
 static work *workspace(const dcws_model *m, int nch) {
     work *w = &tls_work;
-    if (w->P && nch <= tls_nch && tls_d == m->d && tls_ff == m->ff && tls_capK == (int)m->rK.cap &&
-        tls_ncls == m->cls.np)
+    int key[8];
+    work_key(m, key);
+    if (w->P && nch <= tls_nch && !memcmp(key, tls_key, sizeof key))
         return w;
+    const int n = w->P && !memcmp(key, tls_key, sizeof key) && tls_nch > nch ? tls_nch : nch;
     work_free(w);
-    const int n = nch > tls_nch ? nch : tls_nch;
     if (!work_init(w, m, n)) { work_free(w); tls_nch = 0; return NULL; }
-    tls_nch = n; tls_d = m->d; tls_ff = m->ff; tls_capK = (int)m->rK.cap; tls_ncls = m->cls.np;
+    tls_nch = n;
+    memcpy(tls_key, key, sizeof key);
     return w;
 }
 

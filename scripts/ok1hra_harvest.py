@@ -103,7 +103,6 @@ def main():
                         continue
                     if t - last.get((ch, w), -1e9) < 30:
                         continue
-                    last[(ch, w)] = t
                     a0 = int((t - a.lead - T0) * rate)
                     a1 = a0 + int(WIN_S * rate)
                     if a0 < 0 or a1 > len(mm):
@@ -117,6 +116,7 @@ def main():
                         continue
                     tile = tile[..., :801, :]
                     feats.append(tile.astype(np.float16))
+                    last[(ch, w)] = t                    # only an accepted window starts the 30 s dedupe
                     tg.extend(idx[c] for c in w)
                     off.append(len(tg))
                     ids.append(f"{cf.name}:{ch}:{t:.1f}")
