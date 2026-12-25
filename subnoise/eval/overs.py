@@ -125,12 +125,20 @@ def make_text(kind: str, rng: np.random.Generator) -> str:
 # ---- keying ------------------------------------------------------------------------------------------
 
 def envelope(text: str, wpm: float, jitter: float, lead_s: float, edge_ms: float, rng: np.random.Generator,
-             fs: int = FS, pause_s: float = 0.0, pause_every: int = 3) -> np.ndarray:
+             fs: int = FS, pause_s: float = 0.0, pause_every: int = 3, farnsworth_wpm: float | None = None,
+             fw_alternate: bool = False) -> np.ndarray:
     """cw_bench's envelope(): every run x (1 + U(-jitter, jitter)), 2 s of silence after the text,
     raised-cosine edges by a causal FIR of edge_ms. pause_s > 0: every pause_every-th word gap is that much
     longer (the text keeps one space there: a decoder must emit exactly one space across the pause)."""
     dit = 1.2 / wpm * fs
     runs: list[tuple[int, float]] = []
+    # Farnsworth (ARRL): characters at wpm, the letter / word gaps stretched to 3 ta / 19 and 7 ta / 19 s for
+    # the effective speed; fw_alternate: every other word only (a word is never half Farnsworth)
+    fw = farnsworth_wpm is not None and farnsworth_wpm < wpm
+    if fw:
+        ta = (60.0 * wpm - 37.2 * farnsworth_wpm) / (farnsworth_wpm * wpm)
+        fw_char, fw_word = 3.0 * ta / 19.0 * fs, 7.0 * ta / 19.0 * fs
+    word = 0
 
     def run(n, v):
         runs.append((int(round(n * (1.0 + rng.uniform(-jitter, jitter)))), v))
@@ -139,7 +147,11 @@ def envelope(text: str, wpm: float, jitter: float, lead_s: float, edge_ms: float
     gaps = 0
     for c in text:
         if c == " ":
-            run(4 * dit, 0.0)  # + the 3-dit character space = 7
+            if fw and (not fw_alternate or word % 2 == 0):
+                run(fw_word - fw_char, 0.0)
+            else:
+                run(4 * dit, 0.0)  # + the 3-dit character space = 7
+            word += 1
             gaps += 1
             if pause_s > 0 and gaps % pause_every == 0:
                 runs.append((int(round(pause_s * fs)), 0.0))
@@ -151,7 +163,7 @@ def envelope(text: str, wpm: float, jitter: float, lead_s: float, edge_ms: float
             run(3 * dit if el == "-" else dit, 1.0)
             if i + 1 < len(code):
                 run(dit, 0.0)
-        run(3 * dit, 0.0)
+        run(fw_char if fw and (not fw_alternate or word % 2 == 0) else 3 * dit, 0.0)
     run(2.0 * fs, 0.0)
     e = np.concatenate([np.full(max(n, 0), v, np.float32) for n, v in runs])
     L = max(1, int(edge_ms * 1e-3 * fs))
@@ -185,6 +197,11 @@ class Condition:
     qrm_offset_hz: float | None = None   # a second CW station this far above the target (its own text)
     qrm_db: float = 0.0              #   its level against the target
     qrm_wpm: float = 20.0
+    pileup: tuple = ()               # more CW stations: ((offset Hz, level dB vs the target), ...), own texts
+    qrn_rate_hz: float = 0.0         # lightning crashes (the training simulator's qrn_crashes) in the noise
+    qrn_db: float = 20.0
+    farnsworth_wpm: float | None = None   # Farnsworth: characters at wpm, gaps for this effective speed
+    fw_alternate: bool = False       #   every other word only
     fixed_bin: int | None = None     # the decoder's line bin, fixed (a channel centred on the target)
     n_ant: int = 1                   # > 1: diversity, signal and noise [n_ant, n]; antenna 0 as with one
     ant_corr: float = 0.3            #   the antennas' fading correlation (the training simulator's default)
@@ -231,12 +248,14 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
     if c.wpm_step:
         cut = ref.find(" ", len(ref) // 2)
         cut = len(ref) if cut < 0 else cut
-        env = envelope(ref[:cut], c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs, c.pause_s, c.pause_every)
+        env = envelope(ref[:cut], c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs, c.pause_s, c.pause_every,
+                       c.farnsworth_wpm, c.fw_alternate)
         if cut < len(ref):
             env = np.concatenate([env, envelope(ref[cut + 1:], c.wpm_step, c.jitter, 0.0, c.edge_ms, rng, fs,
                                                 c.pause_s, c.pause_every)])
     else:
-        env = envelope(ref, c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs, c.pause_s, c.pause_every)
+        env = envelope(ref, c.wpm, c.jitter, c.lead_s, c.edge_ms, rng, fs, c.pause_s, c.pause_every,
+                       c.farnsworth_wpm, c.fw_alternate)
     env = np.concatenate([env, np.zeros(int(c.tail_s * fs), np.float32)])
     n = env.size
     k = np.arange(n, dtype=np.float64)
@@ -294,8 +313,19 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
         fq = CENTER_HZ + c.offset_hz + c.qrm_offset_hz
         q = 10 ** (c.qrm_db / 20) * eq * np.exp(1j * (2 * np.pi * fq * k / fs + rng_q.uniform(0, 2 * np.pi)))
         sig += np.exp(1j * np.concatenate([[0.0], rng_a.uniform(0, 2 * np.pi, na - 1)]))[:, None] * q[None]
+    for i, (off, db) in enumerate(c.pileup):        # pile-up callers: own texts, speeds, starts (own streams)
+        rng_q = np.random.default_rng([11500 + i, seed])
+        eq = envelope(payload_text(rng_q), float(rng_q.uniform(18, 32)), c.jitter, float(rng_q.uniform(0.0, 4.0)),
+                      c.edge_ms, rng_q, fs)
+        eq = np.pad(eq, (0, max(0, n - eq.size)))[:n]
+        fq = CENTER_HZ + c.offset_hz + off
+        q = 10 ** (db / 20) * eq * np.exp(1j * (2 * np.pi * fq * k / fs + rng_q.uniform(0, 2 * np.pi)))
+        sig += q[None]
     noise = np.stack([rng_n.standard_normal(n)] + [np.random.default_rng([7000 + a, seed]).standard_normal(n)
                                                    for a in range(1, na)]).astype(np.float32)
+    if c.qrn_rate_hz > 0:
+        from subnoise.sim.noise import qrn_crashes
+        noise = noise + qrn_crashes(na, n, fs, np.random.default_rng([13000, seed]), c.qrn_rate_hz, c.qrn_db)
     if na == 1:
         return Over(sig[0].real.astype(np.float32), noise[0], ref, pay)
     return Over(sig.real.astype(np.float32), noise, ref, pay, gain.astype(np.complex64))

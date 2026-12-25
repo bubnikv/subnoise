@@ -97,9 +97,23 @@ def conditions() -> list[Condition]:
                          (25, "flat:3", "flat 3 Hz"), (12, "none", "steady"), (12, "flat:1", "flat 1 Hz")):
         c.append(Condition("diversity", f"{w} WPM, {lab}", wpm=w, fade=fade, n_ant=2,
                            snrs=SNR_AWGN if fade == "none" else SNR_FADE, overs_scale=0.6))
+    # Added 2026-12-25 (not in the default groups; appended, so earlier conditions keep their indices):
+    for wpm, eff, alt in ((18, 10, False), (18, 6, False), (20, 13, False), (15, 8, False), (18, 8, True)):
+        c.append(Condition("farnsworth", f"{wpm}/{eff} WPM{', every other word' if alt else ''}", wpm=wpm,
+                           farnsworth_wpm=float(eff), fw_alternate=alt, snrs=SNR_AWGN, overs_scale=0.6))
+    for rate in (0.5, 2.0, 8.0):
+        for db in (15.0, 25.0):
+            c.append(Condition("qrn", f"{rate:g} crashes/s, {db:g} dB", qrn_rate_hz=rate, qrn_db=db, snrs=SNR_AWGN,
+                               overs_scale=0.6))
+    for lab, pile in (("2 callers, -6/-3 dB at +40/-60 Hz", ((40.0, -6.0), (-60.0, -3.0))),
+                      ("4 callers, 0..-6 dB within 90 Hz", ((25.0, 0.0), (-35.0, -3.0), (70.0, -6.0), (-90.0, 0.0))),
+                      ("zero-beat caller -10 dB at +12 Hz", ((12.0, -10.0),)),
+                      ("2 louder callers +6 dB at +-30 Hz", ((30.0, 6.0), (-30.0, 6.0)))):
+        c.append(Condition("pileup", lab, wpm=25, offset_hz=0.0, fixed_bin=5, pileup=pile, snrs=SNR_MID,
+                           overs_scale=0.6))
     return c
 
 
-ALL_GROUPS_EXTRA = ["diversity"]   # selectable, not run by default
+ALL_GROUPS_EXTRA = ["diversity", "farnsworth", "qrn", "pileup"]   # selectable, not run by default
 GROUPS = ["speed", "jitter", "fading", "fading_speed", "offset", "keying", "text", "text_speed", "pauses",
           "short", "phase", "selectivity"]
