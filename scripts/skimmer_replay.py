@@ -88,10 +88,34 @@ def find_transmissions(P: np.ndarray, rate: float, min_db=10.0, active=0.15, gap
     return sorted(out)
 
 
-def spots_of(text: str, f_hz: float, t_s: float):
+def spots_of(text: str, f_hz: float, t_s: float, despace: bool = True):
+    """Call-shaped tokens; despace: also runs of 3-8 single-character tokens joined (a slow or Farnsworth sender's
+    'O K 1 A B C', as SDRIAK's call extractor's despace option), the longest valid join per run start."""
     from eval_falsetext import CALL_RE
     from eval_offair import norm
-    return [(tok, f_hz, t_s) for tok in norm(text).split() if CALL_RE.match(tok)]
+    toks = norm(text).split()
+    out = [(tok, f_hz, t_s) for tok in toks if CALL_RE.match(tok)]
+    if despace:
+        i = 0
+        while i < len(toks):
+            if len(toks[i]) != 1:
+                i += 1
+                continue
+            j = i
+            while j < len(toks) and len(toks[j]) == 1:
+                j += 1
+            best = None
+            for a in range(i, j):
+                for b in range(j, a + 2, -1):          # longest first, at least 3 characters
+                    cand = "".join(toks[a:b])
+                    if b - a <= 8 and CALL_RE.match(cand):
+                        best = cand
+                        break
+                if best:
+                    out.append((best, f_hz, t_s))
+                    best = None
+            i = j
+    return out
 
 
 def main():

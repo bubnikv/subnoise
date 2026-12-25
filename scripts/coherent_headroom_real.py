@@ -65,9 +65,13 @@ def main():
         for s in a.snrs:
             s2 = 10 ** (-s / 10)
             zn = zc + np.sqrt(s2 / 2) * (rng.normal(size=len(zc)) + 1j * rng.normal(size=len(zc)))
+            # residual frequency from the noisy blocks: the keyed carrier's spectral line within +-3 Hz (0.01 Hz grid)
+            fg = np.arange(-3, 3.0001, 0.01)
+            tt = np.arange(len(zn)) * 0.005
+            f_res = fg[np.argmax(np.abs(np.exp(-2j * np.pi * fg[:, None] * tt[None, :]) @ zn))]
             for name, kw in (("noncoherent", dict(doppler=np.inf)), ("within marks", dict(doppler=a.doppler, reset_all=True)),
                              ("full", dict(doppler=a.doppler))):
-                pk, _ = CoherentTracker(n=300, seed=i, **kw).run(zn, s2 + np.mean(np.abs(zc[~truth]) ** 2), 1.0)
+                pk, _ = CoherentTracker(n=300, seed=i, **kw).run(zn, s2 + np.mean(np.abs(zc[~truth]) ** 2), 1.0, f_res=f_res)
                 res[s][name].append(auc(pk, truth))
         print(f"{i + 1} stations", flush=True)
     lines = [f"# Coherent tracker headroom on real IQ ({len(res[a.snrs[0]]['full'])} strong stations, noise added)\n",
