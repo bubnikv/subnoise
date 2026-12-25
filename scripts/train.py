@@ -162,6 +162,10 @@ def main():
                              if k in ModelConfig.__dataclass_fields__})
         if use_aux and not cfg.aux_heads:
             sys.exit("--init-ckpt: the checkpoint has no auxiliary heads")
+        # the simulators and features follow the command line: it must describe the checkpoint's input
+        if (cfg.input_norm, cfg.input_repr, cfg.in_channels) != (args.input_norm, args.input_repr, args.n_ant * per):
+            sys.exit(f"--init-ckpt: the checkpoint takes (norm, repr, channels) = {(cfg.input_norm, cfg.input_repr, cfg.in_channels)}; "
+                     f"the command line gives {(args.input_norm, args.input_repr, args.n_ant * per)}: pass matching --input-norm / --input-repr / --n-ant")
         cfg.elem_head = cfg.elem_head or args.aux_elem > 0
         model = NarrowConformer(cfg)
         missing, unexpected = model.load_state_dict(ick["model"], strict=False)
@@ -237,6 +241,10 @@ def main():
     if args.real_data:
         from subnoise.real_data import RealPool, mix_batch
         pool = RealPool(args.real_data, seed=args.seed)
+        try:
+            pool.check(model.cfg if hasattr(model, "cfg") else cfg)
+        except ValueError as e:
+            sys.exit(f"--real-data: {e}")
         n_real = int(round(args.batch * args.real_frac))
         print(f"real windows: {len(pool):,} from {args.real_data}; {n_real} of {args.batch} rows a batch"
               f"{', key-state targets from marks' if args.real_key else ''}")

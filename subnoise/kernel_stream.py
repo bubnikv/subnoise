@@ -37,6 +37,9 @@ class StreamKernel:
             L.dcws_push_multi.restype = L.dcws_flush_multi.restype = ctypes.c_long
             L.dcws_push_multi.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, _fp, _l, _fp, _fp, _l, _l]
             L.dcws_flush_multi.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, _fp, _fp, _l, _l]
+            L.dcws_out_capacity.restype = L.dcws_flush_capacity.restype = ctypes.c_long
+            L.dcws_out_capacity.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            L.dcws_flush_capacity.argtypes = [ctypes.c_void_p]
             L.dcws_state_bytes.restype = ctypes.c_long
             L.dcws_state_bytes.argtypes = [ctypes.c_void_p]
         self.m = L.dcws_load(str(blob).encode())
@@ -50,6 +53,13 @@ class StreamKernel:
         if getattr(self, "m", None):
             self.lib.dcws_free(self.m)
 
+    @staticmethod
+    def _ok(r: int, what: str) -> int:
+        """Native return codes: -1 out of memory, -2 an output buffer too small (nothing consumed)."""
+        if r < 0:
+            raise RuntimeError(f"{what}: " + {-1: "out of memory", -2: "output buffer too small"}.get(r, str(r)))
+        return r
+
     def state_bytes(self) -> int:
         return int(self.lib.dcws_state_bytes(self.m))
 
@@ -61,7 +71,7 @@ class StreamKernel:
         return self.lib.dcws_open(self.m, int(mag))
 
     def run(self, x: np.ndarray, block: int = 16, mag: bool = False) -> tuple[np.ndarray, np.ndarray]:
-        """One stream, pushed `block` frames at a time. x: features [T, in_ch, n_freq], or (mag) magnitudes
+        """One stream, pushed `block` frames at a time (key: the key-down LOGIT, as the kernel returns it). x: features [T, in_ch, n_freq], or (mag) magnitudes
         [T, n_freq] normalised inside the kernel -> (log-probs [T', ncls], key-down logits [T'])."""
         x = np.ascontiguousarray(x, np.float32)
         t_out = (x.shape[0] - 1) // 2 + 1
@@ -72,11 +82,10 @@ class StreamKernel:
         try:
             for a in range(0, x.shape[0], block):
                 b = min(x.shape[0], a + block)
-                r = self.lib.dcws_push(ch, x[a:b].ctypes.data_as(_f), b - a, lp[n:].ctypes.data_as(_f),
-                                       key[n:].ctypes.data_as(_f), len(key) - n)
-                assert r >= 0
-                n += r
-            n += self.lib.dcws_flush(ch, lp[n:].ctypes.data_as(_f), key[n:].ctypes.data_as(_f), len(key) - n)
+                n += self._ok(self.lib.dcws_push(ch, x[a:b].ctypes.data_as(_f), b - a, lp[n:].ctypes.data_as(_f),
+                                                 key[n:].ctypes.data_as(_f), len(key) - n), "dcws_push")
+            n += self._ok(self.lib.dcws_flush(ch, lp[n:].ctypes.data_as(_f), key[n:].ctypes.data_as(_f),
+                                              len(key) - n), "dcws_flush")
         finally:
             self.lib.dcws_close(ch)
         return lp[:n], key[:n]
@@ -89,6 +98,8 @@ class StreamKernel:
         outs = [(np.zeros(((x.shape[0] - 1) // 2 + 9, self.ncls), np.float32),
                  np.zeros((x.shape[0] - 1) // 2 + 9, np.float32)) for x in xs]
         chs = (ctypes.c_void_p * n)(*[self._open(mag) for _ in xs])
+        if not all(chs):
+            raise RuntimeError("dcws_open: out of memory")
         got = [0] * n
         nout = (ctypes.c_long * n)()
         try:
@@ -99,12 +110,12 @@ class StreamKernel:
                 lps = (_f * n)(*[o[0][g:].ctypes.data_as(_f) for o, g in zip(outs, got)])
                 kys = (_f * n)(*[o[1][g:].ctypes.data_as(_f) for o, g in zip(outs, got)])
                 mx = (ctypes.c_long * n)(*[len(o[1]) - g for o, g in zip(outs, got)])
-                assert self.lib.dcws_push_multi(chs, n, ins, fr, lps, kys, mx, nout) >= 0
+                self._ok(self.lib.dcws_push_multi(chs, n, ins, fr, lps, kys, mx, nout), "dcws_push_multi")
                 got = [g + nout[i] for i, g in enumerate(got)]
             lps = (_f * n)(*[o[0][g:].ctypes.data_as(_f) for o, g in zip(outs, got)])
             kys = (_f * n)(*[o[1][g:].ctypes.data_as(_f) for o, g in zip(outs, got)])
             mx = (ctypes.c_long * n)(*[len(o[1]) - g for o, g in zip(outs, got)])
-            assert self.lib.dcws_flush_multi(chs, n, lps, kys, mx, nout) >= 0
+            self._ok(self.lib.dcws_flush_multi(chs, n, lps, kys, mx, nout), "dcws_flush_multi")
             got = [g + nout[i] for i, g in enumerate(got)]
         finally:
             for c in chs:

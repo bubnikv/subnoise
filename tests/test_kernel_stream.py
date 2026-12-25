@@ -107,3 +107,42 @@ def test_many_channels_equal_one_at_a_time(tmp_path):
     for x, (lp, key) in zip(xs, multi):
         lp1, key1 = k.run(x, block=16)
         assert lp.shape == lp1.shape and np.abs(lp - lp1).max() < 1e-5 and np.abs(key - key1).max() < 1e-5
+
+
+def test_short_output_buffer_refused_without_loss(tmp_path):
+    """CODEX follow-up P1: a call that could not store all its output returns -2 and consumes nothing."""
+    import ctypes
+    from subnoise.export_stream import export
+    from subnoise.kernel_stream import StreamKernel, _f
+    m = _model()
+    export(m, str(tmp_path / "m.dcws"))
+    k = StreamKernel(str(tmp_path / "m.dcws"))
+    x = np.ascontiguousarray(np.abs(np.random.default_rng(5).normal(size=(1200, 2, 3))), np.float32)
+    ref_lp, ref_key = k.run(x, block=1200)
+    assert ref_lp.shape[0] == 600
+    L = k.lib
+    ch = k._open(False)
+    lp = np.zeros((700, 42), np.float32)
+    key = np.zeros(700, np.float32)
+    assert L.dcws_push(ch, x.ctypes.data_as(_f), 1200, lp.ctypes.data_as(_f), key.ctypes.data_as(_f), 1) == -2
+    assert L.dcws_out_capacity(ch, 1200) == 600
+    n = L.dcws_push(ch, x.ctypes.data_as(_f), 1200, lp.ctypes.data_as(_f), key.ctypes.data_as(_f), 600)
+    assert 0 < n < 600
+    assert L.dcws_flush(ch, lp[n:].ctypes.data_as(_f), key[n:].ctypes.data_as(_f), 1) == -2
+    n += L.dcws_flush(ch, lp[n:].ctypes.data_as(_f), key[n:].ctypes.data_as(_f), 700 - n)
+    L.dcws_close(ch)
+    assert n == 600 and np.abs(lp[:n] - ref_lp).max() == 0 and np.abs(key[:n] - ref_key).max() == 0
+
+
+def test_binding_runs_under_python_O(tmp_path):
+    """The native calls must not sit inside assert statements (python -O strips them)."""
+    import subprocess
+    import sys
+    from subnoise.export_stream import export
+    m = _model()
+    export(m, str(tmp_path / "m.dcws"))
+    code = ("import sys, numpy as np; sys.path.insert(0, %r); from subnoise.kernel_stream import StreamKernel; "
+            "k = StreamKernel(%r); x = np.ones((1200, 2, 3), np.float32); "
+            "print(k.run_multi([x], block=32)[0][0].shape[0], k.run(x)[0].shape[0])") % (str(ROOT), str(tmp_path / "m.dcws"))
+    out = subprocess.run([sys.executable, "-O", "-c", code], capture_output=True, text=True, check=True).stdout.split()
+    assert out == ["600", "600"]

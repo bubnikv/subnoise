@@ -93,7 +93,7 @@ def key_share(marks, lead_s: float) -> np.ndarray:
 
 
 def process(job):
-    path, copies, max_s, edge_prob, out, seed, aug = job
+    path, copies, max_s, edge_prob, out, seed, aug, feat_norm = job
     import pyarrow.parquet as pq
     db = sqlite3.connect(f"file:{CW / 'annotations.sqlite'}?mode=ro", uri=True)
     cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz"]
@@ -132,8 +132,8 @@ def process(job):
                         continue
                     y, snr_out = o
                 mag = np.abs(stft_complex(dw.to_tile_rate(y, FS, tone), WIDE)).astype(np.float32)
-                tile = TileMaker(mag, "window", "mag")(0, mag.shape[0])
-                if tile.shape != (N_IN, 3):
+                tile = TileMaker(mag, feat_norm, "mag")(0, mag.shape[0])     # [801, 3] or running [2, 801, 3]
+                if tile.shape[-2:] != (N_IN, 3):
                     continue
                 feats.append(tile.astype(np.float16))
                 keys.append(key_share(marks, lead / FS).astype(np.float16))
@@ -146,7 +146,7 @@ def process(job):
     if feats:
         np.savez(name, feats=np.stack(feats), key=np.stack(keys), has_key=np.array(has),
                  targets=np.array(tg, np.int8), offsets=np.array(off, np.int64), snr=np.array(snrs),
-                 clip_id=np.array(ids))
+                 clip_id=np.array(ids), norm=np.array(feat_norm))
     return Path(path).name, len(feats)
 
 
@@ -159,6 +159,9 @@ def main():
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--limit", type=int, default=0, help="first N parquet files only (tests)")
+    ap.add_argument("--input-norm", choices=["window", "running"], default="window",
+                    help="the model's input normalisation (running: [2, 801, 3], the window's own stream from its "
+                         "start); recorded in each shard and checked by train.py")
     ap.add_argument("--channel-aug", action="store_true",
                     help="Stage A3: strong marked clips only, the signal separated with its marks, passed through a "
                          "random simulated channel (subnoise.sim.channel.random_channel) and noise shaped like the "
@@ -171,7 +174,7 @@ def main():
     files = sorted(glob.glob(str(CW / "clips" / a.split / "*.parquet")))
     files = files[:a.limit] if a.limit else files
     aug = {"snr": a.aug_snr, "min_snr": a.aug_min_snr} if a.channel_aug else None
-    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug) for f in files]
+    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug, a.input_norm) for f in files]
     total = 0
     with Pool(a.workers) as pool:
         for name, n in pool.imap_unordered(process, jobs):

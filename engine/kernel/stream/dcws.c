@@ -14,6 +14,12 @@
  *  - ring indices by Lemire's fastmod (no division); bounded state: each stage takes at most MAXP frames per pass,
  *    so rings of fixed size suffice (key/value history: left + right + 2 MAXP + 4 frames; the rest:
  *    max(right, 2 k/2) + 2 MAXP + 4). Frame counters are 32-bit inside the rings: 2^32 frames (2 years) a stream.
+ *
+ * Interface contract: a push or flush never drops output. Each channel's output buffer must hold every frame the
+ * call could release (dcws_out_capacity / dcws_flush_capacity); otherwise the call returns -2 before consuming
+ * anything, and the caller retries with room. Outputs per frame: 42 log-probabilities and the key-down LOGIT
+ * (apply a sigmoid for a probability). Scratch space is one workspace per calling thread, reused across calls
+ * (dcws_release_workspace frees it). -1: out of memory.
  */
 #include <math.h>
 #include <stdint.h>
@@ -77,6 +83,7 @@ typedef struct {
     layer_s *S;
     int ended;
     long nin_total, total;
+    long emitted;                                      /* output frames released so far */
     float *olp, *okey; long on, omax;                  /* output cursor of the current call */
 } dcws_chan;
 
@@ -361,7 +368,10 @@ typedef struct {
     int *cc;                                           /* per row: channel */
 } work;
 
+static void work_free(work *w);
+
 static int work_init(work *w, const dcws_model *m, int nch) {
+    memset(w, 0, sizeof *w);
     w->rows_max = nch * MAXP + 8;
     int wide = 3 * m->d;
     if (m->ff > wide) wide = m->ff;
@@ -387,7 +397,26 @@ static int work_init(work *w, const dcws_model *m, int nch) {
 static void work_free(work *w) {
     free(w->P); free(w->X); free(w->N); free(w->H); free(w->O); free(w->A); free(w->sc); free(w->qs);
     free(w->btmp); free(w->col); free(w->coly); free(w->seg); free(w->tt); free(w->cc);
+    memset(w, 0, sizeof *w);
 }
+
+/* the calling thread's workspace, grown to the largest (model shape, channels) it has seen */
+static __thread work tls_work;
+static __thread int tls_nch, tls_d, tls_ff, tls_capK, tls_ncls;
+
+static work *workspace(const dcws_model *m, int nch) {
+    work *w = &tls_work;
+    if (w->P && nch <= tls_nch && tls_d == m->d && tls_ff == m->ff && tls_capK == (int)m->rK.cap &&
+        tls_ncls == m->cls.np)
+        return w;
+    work_free(w);
+    const int n = nch > tls_nch ? nch : tls_nch;
+    if (!work_init(w, m, n)) { work_free(w); tls_nch = 0; return NULL; }
+    tls_nch = n; tls_d = m->d; tls_ff = m->ff; tls_capK = (int)m->rK.cap; tls_ncls = m->cls.np;
+    return w;
+}
+
+DCWS_API void dcws_release_workspace(void) { work_free(&tls_work); tls_nch = 0; }
 
 /* ---------------- running normalisation ---------------- */
 
@@ -738,12 +767,13 @@ static int pass(dcws_chan **ch, int n, work *w) {
                 float s = 0.f;
                 for (int j = 0; j < m->ncls; j++) s += expf(lg[j] - mx);
                 float lse = mx + logf(s);
-                if (cc->on < cc->omax) {
+                if (cc->on < cc->omax) {                 /* always true: capacity is checked before a call */
                     if (cc->olp)
                         for (int j = 0; j < m->ncls; j++) cc->olp[cc->on * m->ncls + j] = lg[j] - lse;
                     if (cc->okey) cc->okey[cc->on] = m->has_key ? lg[m->ncls] : 0.f;
                     cc->on++;
                 }
+                cc->emitted++;
             }
         }
     }
@@ -913,8 +943,11 @@ DCWS_API long dcws_state_bytes(const dcws_model *m) {
                 (long)m->rC1.cap * m->c1 * m->f1);
 }
 
+DCWS_API void dcws_close(dcws_chan *c);
+
 DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
     dcws_chan *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
     c->m = m;
     c->mag_input = mag_input;
     c->level = 1.f;
@@ -923,7 +956,7 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
     c->in = calloc((size_t)m->rI.cap * m->in_ch * m->nf, sizeof(float));
     c->c1 = calloc((size_t)m->rC1.cap * m->c1 * m->f1, sizeof(float));
     c->S = calloc(m->layers, sizeof(layer_s));
-    for (int l = 0; l < m->layers; l++) {
+    for (int l = 0; c->S && l < m->layers; l++) {
         c->S[l].kT = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
         c->S[l].v = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
         c->S[l].x1 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
@@ -931,17 +964,28 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
         c->S[l].x2 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
         c->S[l].g = calloc((size_t)m->rS.cap * m->d, sizeof(float));
     }
+    int ok = c->mag && c->sorted && c->in && c->c1 && c->S;
+    for (int l = 0; ok && l < m->layers; l++)
+        ok = c->S[l].kT && c->S[l].v && c->S[l].x1 && c->S[l].q && c->S[l].x2 && c->S[l].g;
+    if (!ok) { dcws_close(c); return NULL; }
     return c;
 }
 
 DCWS_API void dcws_close(dcws_chan *c) {
     if (!c) return;
-    for (int l = 0; l < c->m->layers; l++) {
+    for (int l = 0; c->S && l < c->m->layers; l++) {
         free(c->S[l].kT); free(c->S[l].v); free(c->S[l].x1); free(c->S[l].q); free(c->S[l].x2); free(c->S[l].g);
     }
     free(c->S); free(c->mag); free(c->sorted); free(c->in); free(c->c1);
     free(c);
 }
+
+/* output frames a push of `frames` more input frames could release at most / a flush releases */
+DCWS_API long dcws_out_capacity(const dcws_chan *c, long frames) {
+    const long nin = (c->mag_input ? c->nm : c->nin) + (c->ended ? 0 : frames);
+    return nin > 0 ? (nin - 1) / 2 + 1 - c->emitted : 0;
+}
+DCWS_API long dcws_flush_capacity(const dcws_chan *c) { return dcws_out_capacity(c, 0); }
 
 static void set_out(dcws_chan **ch, int n, float **logp, float **key, const long *max_out) {
     for (int c = 0; c < n; c++) {
@@ -958,8 +1002,10 @@ DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, con
                               float **key, const long *max_out, long *n_out) {
     if (n <= 0) return 0;
     const dcws_model *m = ch[0]->m;
-    work w;
-    if (!work_init(&w, m, n)) { work_free(&w); return -1; }
+    for (int c = 0; c < n; c++)
+        if (max_out[c] < dcws_out_capacity(ch[c], frames[c]) || ch[c]->m != m) return -2;
+    work *w = workspace(m, n);
+    if (!w) return -1;
     set_out(ch, n, logp, key, max_out);
     long maxf = 0;
     for (int c = 0; c < n; c++) maxf = frames[c] > maxf ? frames[c] : maxf;
@@ -979,19 +1025,20 @@ DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, con
                 }
             }
         }
-        while (pass(ch, n, &w)) {}
+        while (pass(ch, n, w)) {}
     }
     long tot = 0;
     for (int c = 0; c < n; c++) { n_out[c] = ch[c]->on; tot += ch[c]->on; }
-    work_free(&w);
     return tot;
 }
 
 DCWS_API long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out) {
     if (n <= 0) return 0;
     const dcws_model *m = ch[0]->m;
-    work w;
-    if (!work_init(&w, m, n)) { work_free(&w); return -1; }
+    for (int c = 0; c < n; c++)
+        if (max_out[c] < dcws_flush_capacity(ch[c]) || ch[c]->m != m) return -2;
+    work *w = workspace(m, n);
+    if (!w) return -1;
     set_out(ch, n, logp, key, max_out);
     for (int c = 0; c < n; c++) {
         dcws_chan *cc = ch[c];
@@ -1000,19 +1047,18 @@ DCWS_API long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key,
         cc->nin_total = cc->mag_input ? cc->nm : cc->nin;
         cc->total = cc->nin_total > 0 ? (cc->nin_total - 1) / 2 + 1 : 0;
     }
-    while (pass(ch, n, &w)) {}
+    while (pass(ch, n, w)) {}
     long tot = 0;
     for (int c = 0; c < n; c++) { n_out[c] = ch[c]->on; tot += ch[c]->on; }
-    work_free(&w);
     return tot;
 }
 
 DCWS_API long dcws_push(dcws_chan *c, const float *in, long frames, float *logp, float *key, long max_out) {
-    long n_out;
-    return dcws_push_multi(&c, 1, &in, &frames, &logp, &key, &max_out, &n_out) < 0 ? -1 : n_out;
+    long n_out, r = dcws_push_multi(&c, 1, &in, &frames, &logp, &key, &max_out, &n_out);
+    return r < 0 ? r : n_out;
 }
 
 DCWS_API long dcws_flush(dcws_chan *c, float *logp, float *key, long max_out) {
-    long n_out;
-    return dcws_flush_multi(&c, 1, &logp, &key, &max_out, &n_out) < 0 ? -1 : n_out;
+    long n_out, r = dcws_flush_multi(&c, 1, &logp, &key, &max_out, &n_out);
+    return r < 0 ? r : n_out;
 }
