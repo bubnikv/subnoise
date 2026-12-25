@@ -123,7 +123,9 @@ def main():
     ap.add_argument("--piece", required=True)
     ap.add_argument("--t0", type=float, default=0.0, help="slice start, s from the piece start")
     ap.add_argument("--dur", type=float, default=300.0)
-    ap.add_argument("--models", nargs="+", required=True)
+    ap.add_argument("--models", nargs="+", required=True,
+                    help="name=spec as eval_offair; @full: one forward pass over each whole transmission (the "
+                         "delayed second pass: full context, no stitching), @full,beam: plus the CTC prefix beam search")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--rescore", action="store_true", help="score an existing decodes.jsonl in --out (spot time = "
                                                                     "the transmission's start)")
@@ -156,7 +158,18 @@ def main():
         tx = find_transmissions(P, rate)
         del P
         print(f"{len(tx)} transmissions in {a.dur:.0f} s ({time.time() - t:.0f} s)", flush=True)
-        decs = eo.load_models(a.models)
+        full = {}
+        specs = []
+        for sp_ in a.models:
+            name, path = sp_.split("=", 1)
+            path, _, opts = path.partition("@")
+            o = [x for x in opts.split(",") if x]
+            if "full" in o:
+                m_ = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)
+                full[name] = (m_.eval(), "beam" in o)
+            else:
+                specs.append(sp_)
+        decs = eo.load_models(specs) if specs else {}
         os.makedirs(a.out, exist_ok=True)
     with open(Path(a.out) / ("decodes.jsonl" if not a.rescore else "rescore.tmp"), "w") as fo:
         for k, (t0, t1, f_off) in enumerate([] if a.rescore else tx):
@@ -167,6 +180,18 @@ def main():
             z = stft_complex(dw.to_tile_rate(x, 8000, 700.0), WIDE)
             mag = np.abs(z).astype(np.float32)
             rec = {"t0": T0 + a0 / rate, "t1": T0 + a1 / rate, "khz": (mt["center"] + f_ref) / 1e3, "hyp": {}}
+            for m, (mod, beam) in full.items():
+                from subnoise.decode_beam import beam_search, greedy
+                from subnoise.eval.decoder import TileMaker
+                c = time.process_time()
+                tile = TileMaker(mag, mod.cfg.input_norm, "mag")(0, mag.shape[0])
+                with torch.no_grad():
+                    xt = torch.from_numpy(np.asarray(tile, np.float32))
+                    lp_ = mod(xt[None, None] if xt.ndim == 2 else xt[None]).float()[0].numpy()
+                txt = beam_search(lp_, beam=16) if beam else greedy(lp_)
+                cpu[m] += time.process_time() - c
+                rec["hyp"][m] = txt
+                spots[m] += spots_of(txt, rec["khz"] * 1e3, rec["t0"])
             for m, d in decs.items():
                 c = time.process_time()
                 if isinstance(d, Decoder):
