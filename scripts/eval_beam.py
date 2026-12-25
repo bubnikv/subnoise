@@ -15,6 +15,7 @@ for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
     os.environ.setdefault(_v, "2")
 
 import argparse
+import collections
 import json
 import re
 import sys
@@ -75,7 +76,8 @@ def main():
             t[0] += len(ref)
             t[1] += lev(ref, h)
             t[2] += len(calls)
-            t[3] += sum(c in h.split() for c in calls)
+            hc = collections.Counter(h.split())
+            t[3] += sum(min(n, hc[c]) for c, n in collections.Counter(calls).items())
         fo.write(json.dumps({"clip_id": r["clip_id"], "snr": r["snr_250hz_db"], "ref": r["text"], "hyp": hyp}) + "\n")
         if (i + 1) % 200 == 0:
             fo.flush()

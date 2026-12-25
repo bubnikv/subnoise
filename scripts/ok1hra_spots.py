@@ -240,7 +240,10 @@ def summary(pred_path, out_md=None):
                 groups[b][m] += r["call"] in toks
                 groups[b][m + "_bust"] += any(lev1(r["call"], t) for t in toks if t != r["call"])
     keys = ["all", "SNR < 10", "SNR 10-19", "SNR >= 20", "IonoSpotter spotted", "IonoSpotter missed"]
-    lines = [f"# OK1HRA CQ WW: CW Skimmer's spotted call found in the 24 s snippet ({pred_path})\n",
+    lines = [f"# OK1HRA CQ WW spotted-call recall ({pred_path})\n",
+             "Whether a call CW Skimmer already spotted appears in the decode of the 22 s before the spot, on the "
+             "spot's line(s): an annotation-recall measure, not a blind skimmer score (no channelizer, tracking or "
+             "false-spot adjudication).\n",
              "Recall % (busts %: a token one edit from the call); IonoSpotter / RBN: spotted the same call within 90 s. "
              "SNR is CW Skimmer's own scale.\n",
              "| group | n | IonoSpotter | RBN | " + " | ".join(models) + " |", "|---|---|---|---|" + "---|" * len(models)]

@@ -105,6 +105,13 @@ def main():
         L.append(f"| {m} | {g(cut, m, 'all')} / {g(cut, m, 'SNR<10')} | {g(pad, m, 'all')} / {g(pad, m, 'SNR<10')} | "
                  f"{g(pads, m, 'all')} / {g(pads, m, 'SNR<10')} | {g(ft, m, 'real')} | {g(ft, m, 'noiserec')} | "
                  f"{g(ok, m, 'all')} | {g(ok, m, 'SNR 10-19')} |")
+    L += ["\nSources (newest summary per model and test: an exploratory view; release comparisons need one paired "
+          "run with a common clip set):\n"]
+    for m in models:
+        src = {name: d[m][r][1] for name, d, r in (("cut", cut, "all"), ("padded", pad, "all"), ("shaped", pads, "all"),
+                                                  ("false text", ft, "real"), ("OK1HRA", ok, "all"))
+               if m in d and r in d[m]}
+        L.append(f"- {m}: " + ", ".join(f"{k} {v}" for k, v in src.items()))
     bd = bench_delta()
     if bd:
         L += ["\n## Simulated bench\n", "Mean 10 % CER crossing minus e04's over the default groups' conditions "

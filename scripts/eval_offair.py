@@ -142,8 +142,15 @@ def run(a):
     decs = load_models(a.models)
     done = set()
     pred_path = Path(a.out) / "predictions.jsonl"
-    if pred_path.exists():                                   # resume
+    # resume only into a run with the same settings (CODEX follow-up: clip ids alone mixed incompatible rows)
+    conf = {"split": a.split, "pad": a.pad, "pad_noise": a.pad_noise, "models": list(a.models), "limit": a.limit,
+            "stride": a.stride}
+    conf_path = Path(a.out) / "run_config.json"
+    if pred_path.exists():
+        if conf_path.exists() and json.loads(conf_path.read_text()) != conf:
+            sys.exit(f"{a.out} holds a run with other settings ({conf_path}): use another --out")
         done = {json.loads(l)["clip_id"] for l in open(pred_path)}
+    conf_path.write_text(json.dumps(conf, indent=1) + "\n")
     t0 = time.time()
     with open(pred_path, "a") as fo:
         for i, r in enumerate(clips(a.split, a.limit, a.stride)):
@@ -206,17 +213,23 @@ def summary(pred_path, out_md=None):
     # the output that are not in the reference (busted or invented), per 100 reference calls
     call_re = re.compile(r"^(?:[A-Z0-9]{1,4}/)?(?:[A-Z]{1,2}|[A-Z][0-9]|[0-9][A-Z])[0-9]{1,4}[A-Z]{1,4}"
                          r"(?:/[A-Z0-9]{1,4})?$")
-    n_ref, hit, wrong = 0, collections.Counter(), collections.Counter()
+    # copies: each reference occurrence matched at most once (a call sent twice and decoded once is 1 of 2);
+    # distinct: the clip's distinct calls found at least once (CODEX follow-up: membership counting inflated it)
+    n_ref, n_dist = 0, 0
+    hit, dist, wrong = collections.Counter(), collections.Counter(), collections.Counter()
     for r in rows:
-        ref_calls = [t for t in norm(r["ref"]).split() if call_re.match(t)]
-        n_ref += len(ref_calls)
+        ref_c = collections.Counter(t for t in norm(r["ref"]).split() if call_re.match(t))
+        n_ref += sum(ref_c.values())
+        n_dist += len(ref_c)
         for m in models:
-            hyp = norm(r["hyp"][m]).split()
-            hit[m] += sum(c in hyp for c in ref_calls)
-            wrong[m] += sum(1 for t in hyp if call_re.match(t) and t not in ref_calls)
-    lines.append(f"\ncallsigns ({n_ref} in the references): copied exactly / wrong call-shaped strings per 100: " +
-                 ", ".join(f"{m} {100 * hit[m] / max(1, n_ref):.1f} % / {100 * wrong[m] / max(1, n_ref):.1f}"
-                           for m in models))
+            hyp_c = collections.Counter(norm(r["hyp"][m]).split())
+            hit[m] += sum(min(n, hyp_c[c]) for c, n in ref_c.items())
+            dist[m] += sum(1 for c in ref_c if hyp_c[c])
+            wrong[m] += sum(n for t, n in hyp_c.items() if call_re.match(t) and t not in ref_c)
+    lines.append(f"\ncallsigns ({n_ref} occurrences, {n_dist} distinct per clip): copies matched / distinct found / "
+                 "wrong call-shaped strings per 100 occurrences: " +
+                 ", ".join(f"{m} {100 * hit[m] / max(1, n_ref):.1f} % / {100 * dist[m] / max(1, n_dist):.1f} % / "
+                           f"{100 * wrong[m] / max(1, n_ref):.1f}" for m in models))
     text = "\n".join(lines)
     print(text)
     if out_md:
