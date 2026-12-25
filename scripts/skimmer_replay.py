@@ -215,6 +215,9 @@ def main():
     iono = inband(read_spots(sorted(LOGS.glob("local-*.log"))[0], T0, T0 + a.dur))
     spots["ionospotter (live)"] = [(s["call"], s["khz"] * 1e3, s["t"]) for s in iono]
     ref = skim + rbn
+    # calls anyone on RBN spotted within +-60 min on any band: an unconfirmed spot of such a call is plausible
+    # (a real station nobody reported here and now); the rest of the unconfirmed are probably false
+    known = {s["call"] for s in read_spots(sorted(LOGS.glob("rbn-*.log"))[0], T0 - 3600, T0 + a.dur + 3600)}
     skim_in = {(s["call"], round(s["khz"])) for s in skim if T0 <= s["t"] <= T0 + a.dur}
     from subnoise.eval.score import lev
     rows = []
@@ -257,17 +260,19 @@ def main():
         bust = [u for u in rest if any(lev(u[0], c) == 1 and any(r["call"] == c and abs(r["khz"] - u[1]) <= 1.0
                                                                    for r in ref) for c in confirmed_calls)]
         found = {k for k in skim_in if any(u[0] == k[0] and abs(u[1] - k[1]) <= 1.0 for u in uniq)}
-        rows.append((m, len(uniq), len(conf), len(bust), len(rest) - len(bust), len(found), cpu.get(m, float("nan"))))
+        others = [u for u in rest if u not in bust]
+        plaus = sum(1 for u in others if u[0] in known)
+        rows.append((m, len(uniq), len(conf), len(bust), len(others) - plaus, len(found), cpu.get(m, float("nan")), plaus))
         with open(Path(a.out) / f"spots_{m.replace(' ', '_')}.json", "w") as f:
             json.dump({"confirmed": conf, "bust": bust, "unconfirmed": [u for u in rest if u not in bust]}, f)
     lines = [f"# Blind skimmer replay: {a.piece}, {a.t0:.0f}-{a.t0 + a.dur:.0f} s ({len(tx)} transmissions)\n",
              f"References: CW Skimmer on the same receiver ({len(skim)} spots in the window +-5 min, "
              f"{len(skim_in)} distinct (call, kHz) in the slice), RBN ({len(rbn)}).\n",
-             "| decoder | spots | confirmed | busts | unconfirmed | CW Skimmer recall | CPU s / audio s |",
-             "|---|---|---|---|---|---|---|"]
-    for m, n, c, b, u, fnd, cs in rows:
-        lines.append(f"| {m} | {n} | {c} ({100 * c / max(1, n):.0f} %) | {b} | {u} | {fnd} / {len(skim_in)} "
-                     f"({100 * fnd / max(1, len(skim_in)):.0f} %) | {cs / a.dur:.2f} |")
+             "| decoder | spots | confirmed | plausible (on RBN +-1 h) | busts | likely false | CW Skimmer recall | CPU s / audio s |",
+             "|---|---|---|---|---|---|---|---|"]
+    for m, n, c, b, u, fnd, cs, pl in rows:
+        lines.append(f"| {m} | {n} | {c} ({100 * c / max(1, n):.0f} %) | {pl} | {b} | {u} ({100 * u / max(1, n):.0f} %) | "
+                     f"{fnd} / {len(skim_in)} ({100 * fnd / max(1, len(skim_in)):.0f} %) | {cs / a.dur:.2f} |")
     text = "\n".join(lines)
     print(text)
     (Path(a.out) / "summary.md").write_text(text + "\n")
