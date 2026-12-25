@@ -43,3 +43,21 @@ def test_gradient_flows_and_call_is_found():
     am = x.argmax(-1)[0].tolist()
     out = [c for i, c in enumerate(am) if c != BLANK_INDEX and (i == 0 or c != am[i - 1])]
     assert out == [10, 11, 12]
+
+
+def test_fast_path_equals_the_reference():
+    """The C forward-backward (analytic gradient) = the PyTorch loop (autograd), loss and gradient."""
+    from subnoise.partial_ctc import _lib, partial_ctc_loss_fast
+    assert _lib() is not None
+    torch.manual_seed(3)
+    for wp in (0.0, -0.2):
+        x = torch.randn(3, 50, 42, dtype=torch.float32)
+        tg = [[3, 3, 7], [5], [9, 10, 11, 12]]
+        a = x.clone().requires_grad_(True)
+        b = x.clone().requires_grad_(True)
+        la = partial_ctc_loss(torch.log_softmax(a.double(), -1), tg, wp, reduction="none")
+        lb = partial_ctc_loss_fast(torch.log_softmax(b, -1), tg, wp, reduction="none")
+        assert torch.allclose(la.float(), lb, atol=1e-4)
+        (la * torch.tensor([1.0, 2.0, 0.5], dtype=torch.float64)).sum().backward()
+        (lb * torch.tensor([1.0, 2.0, 0.5])).sum().backward()
+        assert torch.allclose(a.grad, b.grad, atol=1e-4)

@@ -96,10 +96,78 @@ def routed_ctc_loss(lp_tbc: torch.Tensor, targets: torch.Tensor, tlen: torch.Ten
     keep = [k for k, f in enumerate(frags) if f]
     if keep:
         rows = [call[k] for k in keep]
-        lc = partial_ctc_loss(lp_tbc[:, rows].transpose(0, 1), [frags[k] for k in keep], wild_penalty,
-                              reduction="none")
+        lc = partial_ctc_loss_fast(lp_tbc[:, rows].transpose(0, 1), [frags[k] for k in keep], wild_penalty,
+                                   reduction="none")
         lc = lc / torch.tensor([len(frags[k]) for k in keep], dtype=lc.dtype, device=lc.device)
         l_call = lc.mean()
         total = total + call_weight * lc.sum()
         n += len(keep)
     return total / max(1, n), l_full, l_call
+
+
+# ---- fast path: the same loss and its analytic gradient in C (subnoise/csrc/partial_ctc.c) ----
+
+_LIB = None
+
+
+def _lib():
+    """libpctc.so, built on first use (cc -O2); None when it cannot be built (the PyTorch loop is used)."""
+    global _LIB
+    if _LIB is not None:
+        return _LIB or None
+    import ctypes
+    import os
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    src, out = root / "subnoise/csrc/partial_ctc.c", root / "engine/kernel/build/libpctc.so"
+    try:
+        if not out.exists() or out.stat().st_mtime < src.stat().st_mtime:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_suffix(f".so.{os.getpid()}")
+            subprocess.run(["cc", "-O2", "-fPIC", "-shared", "-fvisibility=hidden", "-o", str(tmp), str(src), "-lm"],
+                           check=True, capture_output=True)
+            os.replace(tmp, out)
+        lib = ctypes.CDLL(str(out))
+        P = ctypes.POINTER
+        lib.pctc.restype = ctypes.c_int
+        lib.pctc.argtypes = [P(ctypes.c_float), ctypes.c_int, ctypes.c_int, ctypes.c_int, P(ctypes.c_int),
+                             P(ctypes.c_int), ctypes.c_float, ctypes.c_int, P(ctypes.c_double), P(ctypes.c_float)]
+        _LIB = lib
+    except Exception:
+        _LIB = False
+    return _LIB or None
+
+
+class _PartialCTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, lp, frags, wild):
+        import ctypes
+        import numpy as np
+        x = np.ascontiguousarray(lp.detach().float().cpu().numpy())
+        B, T, C = x.shape
+        flat = np.array([c for f in frags for c in f], np.int32)
+        flen = np.array([len(f) for f in frags], np.int32)
+        loss = np.zeros(B, np.float64)
+        grad = np.zeros_like(x)
+        P = ctypes.POINTER
+        if _lib().pctc(x.ctypes.data_as(P(ctypes.c_float)), B, T, C, flat.ctypes.data_as(P(ctypes.c_int)),
+                       flen.ctypes.data_as(P(ctypes.c_int)), float(wild), BLANK_INDEX,
+                       loss.ctypes.data_as(P(ctypes.c_double)), grad.ctypes.data_as(P(ctypes.c_float))) != 0:
+            raise MemoryError("pctc")
+        ctx.save_for_backward(torch.from_numpy(grad).to(lp.device, lp.dtype))
+        return torch.from_numpy(loss).to(lp.device, lp.dtype)
+
+    @staticmethod
+    def backward(ctx, gout):
+        (grad,) = ctx.saved_tensors
+        return gout[:, None, None] * grad, None, None
+
+
+def partial_ctc_loss_fast(log_probs: torch.Tensor, targets: list[list[int]], wild_penalty: float = 0.0,
+                          reduction: str = "mean") -> torch.Tensor:
+    """partial_ctc_loss computed in C with its analytic gradient (falls back to the PyTorch loop)."""
+    if _lib() is None:
+        return partial_ctc_loss(log_probs, targets, wild_penalty, reduction)
+    loss = _PartialCTC.apply(log_probs, targets, wild_penalty)
+    return loss.mean() if reduction == "mean" else loss.sum() if reduction == "sum" else loss
