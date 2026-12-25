@@ -6,7 +6,7 @@
 Tier 1 (call-only, partial CTC): IonoSpotter's tap logs (the live decoder on the same receiver: every word with
 channel, exact Hz, commit time, WPM, SNR, confidence, over breaks) give where and when a call was keyed; a tap word
 counts when it equals a call that CW Skimmer (same receiver) or RBN spotted within +-1 kHz and +-5 min. For each such
-occurrence (one per channel and call per 30 s) a 12 s window [commit - 9 s, commit + 3 s] (commit times trail the
+occurrence (one per channel and call per 30 s) a 12 s window [commit - 10 s, commit + 2 s] (commit times trail the
 keying by ~2-6 s: the stitcher's guard and step) at the tap's frequency (refined within +-15 Hz) is rendered as
 cw-morse1 renders its clips and turned into the trainer's features. Shards as prep_real_clips (feats, targets =
 the call, kind = 1, no key-state truth) plus the tap's text of the over around it for later consensus labelling.
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-WIN_S, LEAD_S = 12.0, 9.0
+WIN_S, LEAD_S = 12.0, 10.0          # lead 10 s: call inside the window 96 % (scan of 6 / 8 / 10 / 12 s)
 
 
 def read_tap(path: Path, t0: float, t1: float):
@@ -56,6 +56,8 @@ def main():
     ap.add_argument("--date", default="2026-11-28", help="pieces of this UTC date (YYYY-MM-DD) only")
     ap.add_argument("--input-norm", choices=["window", "running"], default="window")
     ap.add_argument("--max-per-piece", type=int, default=0, help="limit windows per piece (0: all)")
+    ap.add_argument("--lead", type=float, default=LEAD_S, help="seconds of the window before the tap's commit time")
+    ap.add_argument("--pieces", nargs="*", default=None, help="only these piece names")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import decode_wav as dw
@@ -66,7 +68,7 @@ def main():
     from subnoise.features import stft_complex
     idx = {c: i for i, c in enumerate(CHARS)}
     day = a.date.replace("-", "")
-    pieces = sorted(p for p in IQ.glob("*.cf32") if f"-{day}-" in p.name)
+    pieces = sorted(p for p in IQ.glob("*.cf32") if f"-{day}-" in p.name and (not a.pieces or p.name in a.pieces))
     remote = sorted(LOGS.glob("remote-*.log"))[0]
     rbn = sorted(LOGS.glob("rbn-*.log"))[0]
     os.makedirs(a.out, exist_ok=True)
@@ -93,7 +95,7 @@ def main():
         for tp in taps:
             if "rtty" in tp.name:
                 continue
-            for ch, words in read_tap(tp, T0 + LEAD_S, T1 - (WIN_S - LEAD_S)).items():
+            for ch, words in read_tap(tp, T0 + a.lead, T1 - (WIN_S - a.lead)).items():
                 for k, (t, hz, wpm, snr, conf, w) in enumerate(words):
                     if not CALL_RE.match(w) or w not in by_call:
                         continue
@@ -102,7 +104,7 @@ def main():
                     if t - last.get((ch, w), -1e9) < 30:
                         continue
                     last[(ch, w)] = t
-                    a0 = int((t - LEAD_S - T0) * rate)
+                    a0 = int((t - a.lead - T0) * rate)
                     a1 = a0 + int(WIN_S * rate)
                     if a0 < 0 or a1 > len(mm):
                         continue
@@ -118,11 +120,15 @@ def main():
                     tg.extend(idx[c] for c in w)
                     off.append(len(tg))
                     ids.append(f"{cf.name}:{ch}:{t:.1f}")
-                    ctx = " ".join(x_[5] for x_ in words if t - LEAD_S <= x_[0] <= t + (WIN_S - LEAD_S) + 6)
+                    ctx = " ".join(x_[5] for x_ in words if t - a.lead <= x_[0] <= t + (WIN_S - a.lead) + 6)
                     meta_rows.append({"id": ids[-1], "band": band, "hz": hz, "t": t, "call": w, "wpm": wpm, "snr": snr,
                                       "conf": conf, "tap_text": ctx})
                     if a.max_per_piece and len(feats) >= a.max_per_piece:
                         break
+                if a.max_per_piece and len(feats) >= a.max_per_piece:
+                    break
+            if a.max_per_piece and len(feats) >= a.max_per_piece:
+                break
         if feats:
             n = len(feats)
             np.savez(Path(a.out) / (cf.stem + ".npz"), feats=np.stack(feats), key=np.zeros((n, 401), np.float16),
