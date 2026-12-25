@@ -72,6 +72,7 @@ def main():
     ap.add_argument("--d-model", type=int, default=None, help="model width (default 64, DeepCW narrow)")
     ap.add_argument("--ff-dim", type=int, default=None, help="feed-forward width (default 128)")
     ap.add_argument("--heads", type=int, default=None, help="attention heads (default 4)")
+    ap.add_argument("--layers", type=int, default=None, help="encoder layers (default 3)")
     ap.add_argument("--sim", default="cpp", choices=["cpp", "py"],
                     help="cpp: the C++ simulator on threads (csim/, build with csim/build.sh); py: the Python "
                          "reference simulator in DataLoader processes")
@@ -153,7 +154,7 @@ def main():
     cfg = ModelConfig(in_channels=args.n_ant * per, aux_heads=use_aux, input_norm=args.input_norm,
                       input_repr=args.input_repr, coh_bank=args.coh_bank, elem_head=args.aux_elem > 0)
     feature = FeatureConfig(normalization=args.input_norm, input_repr=args.input_repr)
-    for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads)):
+    for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads), ("n_layers", args.layers)):
         if v is not None:
             setattr(cfg, k, v)
     ofps = feature.sample_rate / feature.hop_length / cfg.output_time_stride   # output frames per second
