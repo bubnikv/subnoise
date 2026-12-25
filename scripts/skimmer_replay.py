@@ -6,7 +6,7 @@
 
 No spot information is used to find or decode signals (unlike ok1hra_spots.py, which decodes known spots):
 1. lines: a 25 Hz / 20 ms spectrogram of the 96 kHz IQ, each bin against its own noise floor (20th percentile);
-   key-down frames > 10 dB; bins active in >= 15 % of a 1 s cell; cells joined in time (gaps < 3 s) and frequency
+   key-down frames > 12 dB; bins active in >= 20 % of a 1 s cell; cells joined in time (gaps < 6 s) and frequency
    (+-2 bins) into transmissions; each transmission's line refined to the strongest 12.5 Hz peak;
 2. decoding: each transmission (1 s pre-roll and post-roll) rendered to 8 kHz audio at its line (as cw-morse1),
    decoded by every model;
@@ -55,7 +55,7 @@ def spectrogram(iq: np.ndarray) -> np.ndarray:
     return out
 
 
-def find_transmissions(P: np.ndarray, rate: float, min_db=10.0, active=0.15, gap_s=3.0):
+def find_transmissions(P: np.ndarray, rate: float, min_db=12.0, active=0.2, gap_s=6.0, min_cells=3):
     """-> [(t0, t1, f_offset_hz)] from the spectrogram (times in s from the slice start)."""
     floor = np.percentile(P, 20, axis=0) + 1e-20
     keyed = P > floor * 10 ** (min_db / 10)
@@ -81,7 +81,7 @@ def find_transmissions(P: np.ndarray, rate: float, min_db=10.0, active=0.15, gap
     events += list(open_.values())
     out = []
     for c0, c1, bins in events:
-        if c1 - c0 < 1:                                         # at least 2 s of activity
+        if len(bins) < min_cells:                               # at least min_cells active seconds
             continue
         j = int(np.median(bins))
         out.append((c0 * 1.0, (c1 + 1) * 1.0, (j - NFFT // 2) * rate / NFFT))
