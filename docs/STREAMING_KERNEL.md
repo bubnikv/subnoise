@@ -20,8 +20,8 @@ options silently; the whitelist is part of this work):
 - input: 3 STFT bins around the line, **running normalisation** (`features.running_normalize`: log1p(mag / level)
   with the q90 level of the trailing 3 s, recomputed every `running_update` frames, plus the gain channel
   log(level / q20 floor)) → 2 input channels;
-- front end: Conv2d 3×3 stride (2, 2) → **BatchNorm** (folded into the convolution at export) → SiLU → Conv2d 3×3
-  stride (1, 2) → BatchNorm (folded) → SiLU → flatten → Linear → LayerNorm (as today, minus GroupNorm);
+- front end: Conv2d 3×3 stride (2, 2) → **BatchNorm** (folded into the convolution at export) → ReLU → Conv2d 3×3
+  stride (1, 2) → BatchNorm (folded) → ReLU → flatten → Linear → LayerNorm (as today, minus GroupNorm);
 - no absolute position encoding; **relative position bias** per head, `rel_bias[h, clip(s − t, ±rel_max)]`;
 - **banded attention**: a frame sees `attn_left` output frames back and `attn_right` ahead (run13_s4: 3 s / 0.5 s =
   100 / 17 frames at 30 ms);
@@ -86,6 +86,15 @@ int  dcws_push(dcws_chan **ch, int n_ch, const float *mag3 /* [n_ch][frames][3] 
 int  dcws_flush(dcws_chan *ch, float *logp, float *key);  // end of a transmission: the remaining frames
 void dcws_close(dcws_chan *ch);
 ```
+
+## Status (2026-12-25)
+
+Steps 1-2 done: `subnoise/export_stream.py` (blob v2, BatchNorm folded, contract check), `engine/kernel/stream/dcws.c`
+(scalar reference, one channel, rings of 256 frames, input = normalised features), `subnoise/kernel_stream.py`
+(ctypes), `tests/test_kernel_stream.py`: equal to one PyTorch pass over the whole stream at d64 and d96, block sizes
+1 / 7 / 16 / 64, streams of 1-51 frames, and run13_s4 (60 s: log-probs within 1.3e-5, key within 4.4e-6, argmax
+identical on every frame). Scalar speed 5.7 ms per keyed channel-second (loaded CPU; e04's fused AVX2 window kernel
+~0.6 ms): SIMD and cross-channel batching (step 3) must bring ~10x. The running normalisation is still the caller's.
 
 ## Work plan (about 2-3 days)
 
