@@ -284,7 +284,9 @@ def render_over(c: Condition, seed: int, fs: int = FS) -> Over:
             ph_d = np.interp(kd, k, phase, left=0.0)
             for a in range(na):
                 sig[a] += np.sqrt(power) * rot[a] * gs[a] * env_d * np.exp(1j * ph_d)
-                gain[a] += np.sqrt(power) * rot[a] * gs[a]
+                # the delayed path's carrier is rotated by its delay (2 ms at 810 Hz: ~10 rad): the oracle's gain
+                # must carry that rotation (CODEX review 2026-12-24; without it ITU poor's oracle was ~1.5 dB low)
+                gain[a] += np.sqrt(power) * rot[a] * gs[a] * np.exp(1j * (ph_d - phase))
     if c.qrm_offset_hz is not None:                # a second station, steady, its own text and speed
         rng_q = np.random.default_rng([11000, seed])
         eq = envelope(payload_text(rng_q), c.qrm_wpm, c.jitter, float(rng_q.uniform(0.0, 3.0)), c.edge_ms, rng_q, fs)
