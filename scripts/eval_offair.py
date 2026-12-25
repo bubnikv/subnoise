@@ -106,8 +106,10 @@ def pad_noise(x: np.ndarray, fs: int, seconds: float, seed: int, shaped: bool = 
 
 
 def load_models(specs):
-    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,silence] | name=onnx:narrow.onnx (our tile decoder) | name=deepcw:model.onnx[:mode][:L,G,S] (an
-    external adapter, subnoise.eval.external: it reads the raw clip audio its own way)."""
+    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,silence,kernel] | name=onnx:narrow.onnx (our tile decoder) |
+    name=kernel:blob (a window-kernel blob, e04's: the C kernel) | name=deepcw:model.onnx[:mode][:L,G,S] (an external
+    adapter, subnoise.eval.external: it reads the raw clip audio its own way). Option kernel: the model step in C
+    (subnoise.eval.kernel_decoder: window kernel for e04-shaped models, streaming kernel for stream-ready ones)."""
     from subnoise.eval.external import make
     out = {}
     for s in specs:
@@ -117,8 +119,11 @@ def load_models(specs):
             continue
         path, _, opts = path.partition("@")                  # @gate=0.5,silence (aux_heads models)
         kw = {}
+        use_kernel = path.startswith("kernel:")
         for o in filter(None, opts.split(",")):
-            if o == "silence":
+            if o == "kernel":
+                use_kernel = True
+            elif o == "silence":
                 kw["gap_rule"] = "silence"
             elif o.startswith("gate="):
                 kw["key_gate"] = float(o[5:])
@@ -130,6 +135,13 @@ def load_models(specs):
                 kw["word_gate_ctx_s"] = float(o[5:])
             else:
                 raise ValueError(f"unknown model option {o!r}")
+        if use_kernel:
+            from subnoise.eval.kernel_decoder import KernelDecoder
+            if path.startswith("kernel:"):
+                out[name] = KernelDecoder(blob=path[7:], stitch=StitchCfg(**kw))
+            else:
+                out[name] = KernelDecoder(dw.load_model(path, None).eval(), stitch=StitchCfg(**kw))
+            continue
         m = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)
         out[name] = Decoder(m.eval(), device="cpu", stitch=StitchCfg(**kw))
     return out
