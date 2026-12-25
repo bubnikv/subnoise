@@ -42,7 +42,7 @@ denoising and more — with antenna-diversity support, trained on a realistic HF
   pinned sources (`ref/` submodules: `git submodule update --init --depth 1`); `docs/EXTERNAL_DECODERS.md` — the
   foreign decoders (CWformer vs DeepCW, compute, adapters, lessons); `docs/FALSE_TEXT.md` — false text: target,
   causes, plan; `docs/DECODING_POLICY.md` — language model and callsign prior (why not in the network);
-  `docs/STATION_CHANGE.md` — proposed station-change output; `docs/STATUS.md` — current state, running work, next steps; `docs/EVALUATION_AND_ROADMAP.md` — the big
+  `docs/STATION_CHANGE.md` — proposed station-change output; `docs/STREAMING_KERNEL.md` — the streaming C kernel for M1; `docs/STATUS.md` — current state, running work, next steps; `docs/EVALUATION_AND_ROADMAP.md` — the big
   evaluation session and the roadmap to the three target models; `docs/REAL_DATA_TRAINING.md` — proposed training
   on real clips and distillation from CWformer.
 
