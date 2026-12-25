@@ -159,6 +159,43 @@ class ConformerBlock(nn.Module):
         return self.final_norm(x)
 
 
+class RateBlock(nn.Module):
+    """A conformer block at `rate` x the output frame period: pairs (rate 2) merged by a learned projection of their
+    concatenation, the block run on the merged frames, its change repeated back to the output rate and added (the
+    full-rate stream passes through untouched where the block adds nothing)."""
+
+    def __init__(self, cfg: ModelConfig, rate: int):
+        super().__init__()
+        self.rate = rate
+        self.block = ConformerBlock(cfg)
+        d = cfg.d_model
+        self.down = nn.Linear(rate * d, d)
+        with torch.no_grad():                   # start as the average of the merged frames
+            self.down.weight.copy_(torch.cat([torch.eye(d) / rate] * rate, 1))
+            self.down.bias.zero_()
+
+    def forward(self, x, pad_mask=None, band=None):
+        b, t, d = x.shape
+        r = self.rate
+        tp = (t + r - 1) // r * r
+        xp = F.pad(x, (0, 0, 0, tp - t))
+        if pad_mask is not None:
+            xp = xp.masked_fill(F.pad(pad_mask, (0, tp - t), value=True)[..., None], 0.0)
+        z = self.down(xp.reshape(b, tp // r, r * d))
+        m = pad_mask[:, ::r] if pad_mask is not None else None
+        y = self.block(z, m, band)
+        return x + (y - z).repeat_interleave(r, dim=1)[:, :t]
+
+
+def layer_rates(cfg: ModelConfig) -> list[int]:
+    if not cfg.layer_rates:
+        return [1] * cfg.n_layers
+    r = [int(v) for v in cfg.layer_rates.split(",")]
+    if len(r) != cfg.n_layers or any(v not in (1, 2) for v in r):
+        raise ValueError(f"layer_rates {cfg.layer_rates!r}: one rate (1 or 2) per layer ({cfg.n_layers})")
+    return r
+
+
 class TCNBlock(nn.Module):
     """x + PW(SiLU(DW(LN(x)))): a depthwise conv of `kernel` taps at `dilation` along time (causal but for
     `right` frames of look-ahead), then a pointwise linear; per-frame LayerNorm, so it streams."""
@@ -299,7 +336,8 @@ class NarrowConformer(nn.Module):
         elif cfg.encoder == "gru":
             self.encoder = nn.ModuleList([GRUEncoder(cfg.d_model, cfg.n_layers, cfg.dropout)])
         else:
-            self.encoder = nn.ModuleList([ConformerBlock(cfg) for _ in range(cfg.n_layers)])
+            self.encoder = nn.ModuleList([ConformerBlock(cfg) if r == 1 else RateBlock(cfg, r)
+                                          for r in layer_rates(cfg)])
         self.output_norm = nn.LayerNorm(cfg.d_model)
         self.classifier = nn.Linear(cfg.d_model, cfg.num_classes)
         if cfg.aux_heads:
@@ -342,15 +380,20 @@ class NarrowConformer(nn.Module):
             return 10 ** 9, 2                                        # unbounded history
         k = c.conv_kernel // 2
         b = (c.coh_taps // 2 + 1) // 2 + 1 if c.coh_bank > 0 else 0   # the bank's half-length in output frames
-        return 2 + b + c.n_layers * (c.attn_left + k), 2 + b + c.n_layers * (c.attn_right + k)
+        past = future = 2 + b
+        for r in layer_rates(c):                 # a rate-r block: its band and conv in its own frames, + the pair
+            past += r * (-(-c.attn_left // r) + k) + r - 1
+            future += r * (-(-c.attn_right // r) + k) + r - 1
+        return past, future
 
-    def _band(self, t: int, device):
+    def _band(self, t: int, device, rate: int = 1):
         c = self.cfg
         if c.attn_left <= 0:
             return None
         pos = torch.arange(t, device=device)
         off = pos[None, :] - pos[:, None]
-        allowed = (off >= -c.attn_left) & (off <= c.attn_right)
+        left, right = -(-c.attn_left // rate), -(-c.attn_right // rate)      # ceil: in the block's own frames
+        allowed = (off >= -left) & (off <= right)
         return torch.zeros(t, t, device=device).masked_fill(~allowed, float("-inf"))
 
     @staticmethod
@@ -384,7 +427,8 @@ class NarrowConformer(nn.Module):
             pad_mask = pos[None] >= out_len[:, None]
         band = self._band(t, x.device)
         for block in self.encoder:
-            x = block(x, pad_mask, band)
+            r = getattr(block, "rate", 1)
+            x = block(x, pad_mask, band if r == 1 else self._band(-(-t // r), x.device, r))
         h = self.output_norm(x)
         lp = F.log_softmax(self.classifier(h), dim=-1)
         if return_aux:

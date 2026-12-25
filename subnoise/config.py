@@ -94,6 +94,10 @@ class ModelConfig:
     tcn_blocks: int = 6
     tcn_kernel: int = 5
     tcn_lookahead: int = 0         # output frames of look-ahead in total (0: causal), given to the first blocks
+    # multirate conformer (Zipformer-style; "" = every block at the output rate): per block its frame period in
+    # output frames, e.g. "1,2,2,1": the middle blocks at 60 ms (pairs merged by a learned projection, the block's
+    # change repeated back to 30 ms and added); their band and relative-bias offsets count in their own frames
+    layer_rates: str = ""
 
 
 @dataclass

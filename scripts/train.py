@@ -89,6 +89,8 @@ def main():
                     help="input normalisation: per window (DeepCW) or running 3 s + a gain channel (track B, B1)")
     ap.add_argument("--encoder", choices=("conformer", "tcn", "gru"), default="conformer",
                     help="sequence encoder: conformer (DeepCW), tcn (depthwise-separable, dilations 1..2^(n-1)), gru")
+    ap.add_argument("--layer-rates", default="", help="multirate conformer: per layer 1 or 2 (frame period in "
+                                                       "output frames), e.g. 1,2,2,1 with --layers 4")
     ap.add_argument("--tcn-blocks", type=int, default=6)
     ap.add_argument("--tcn-kernel", type=int, default=5)
     ap.add_argument("--tcn-lookahead-s", type=float, default=0.0, help="--encoder tcn: total look-ahead (s)")
@@ -166,6 +168,7 @@ def main():
     ofps = feature.sample_rate / feature.hop_length / cfg.output_time_stride   # output frames per second
     cfg.frontend_norm, cfg.pos_enc = args.frontend_norm, args.pos_enc
     cfg.encoder, cfg.tcn_blocks, cfg.tcn_kernel = args.encoder, args.tcn_blocks, args.tcn_kernel
+    cfg.layer_rates = args.layer_rates
     cfg.tcn_lookahead = round(args.tcn_lookahead_s * ofps)
     cfg.edge_taper = round(args.edge_taper_s * ofps)
     if args.attn_band:

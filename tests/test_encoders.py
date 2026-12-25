@@ -64,3 +64,43 @@ def test_tcn_receptive_field_reports_the_applied_lookahead():
     m = _m(encoder="tcn", tcn_blocks=2, tcn_kernel=5, tcn_lookahead=33)   # spans 4 + 8 = 12 < 33
     past, future = m.receptive_field()
     assert future == 2 + 12 and past == 2 + 12 - 12
+
+
+MR = dict(encoder="conformer", pos_enc="rel", attn_left=40, attn_right=6, n_layers=4, layer_rates="1,2,2,1")
+
+
+def test_multirate_shapes_and_receptive_field():
+    m = _m(**MR)
+    lp, key, snr = m(torch.randn(2, 2, 801, 3), return_aux=True)
+    assert lp.shape == (2, 401, 42)
+    lp2 = m(torch.randn(1, 2, 799, 3))                  # odd output length: the last pair padded
+    assert lp2.shape == (1, 400, 42)
+    past, future = m.receptive_field()
+    first = _changed_from(m, T=400, t_change=500)       # input frame 500 = output frame 250
+    assert first is not None and first >= 250 - future - 1
+
+
+def test_multirate_stream_forward_equals_one_pass():
+    m = _m(**MR)
+    x = torch.randn(1, 2, 1801, 3)
+    with torch.no_grad():
+        full = m(x)
+    crops = stream_forward(m, x, chunk=137)
+    assert torch.allclose(full, crops, atol=1e-4)
+
+
+def test_multirate_starts_as_average():
+    m = _m(**MR)
+    blk = m.encoder[1]
+    z = torch.randn(1, 6, 64)
+    d = blk.down(z.reshape(1, 3, 128))
+    assert torch.allclose(d, z.reshape(1, 3, 2, 64).mean(2), atol=1e-6)
+
+
+def test_band_counts_in_block_frames():
+    m = _m(**MR)
+    b1, b2 = m._band(60, "cpu"), m._band(25, "cpu", 2)
+    assert torch.isfinite(b1[50, 10]) and torch.isinf(b1[50, 9])        # 40 back
+    assert torch.isfinite(b1[50, 56]) and torch.isinf(b1[50, 57])       # 6 ahead
+    assert torch.isfinite(b2[22, 2]) and torch.isinf(b2[22, 1])        # 20 back
+    assert torch.isfinite(b2[10, 13]) and torch.isinf(b2[10, 14])      # ceil(6 / 2) = 3 ahead

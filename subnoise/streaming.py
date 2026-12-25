@@ -18,12 +18,15 @@ import torch
 def stream_forward(model, x: torch.Tensor, chunk: int = 300, return_aux: bool = False):
     """x [B, C, T, F] (a whole stream) -> log-probs [B, T', classes] (and key-down logits [B, T'])."""
     past, future = model.receptive_field()
+    from .model import layer_rates
+    align = max(layer_rates(model.cfg)) if model.cfg.encoder == "conformer" else 1
     t_in = x.shape[2]
     t_out = (t_in - 1) // 2 + 1
     lps, keys = [], []
     for c0 in range(0, t_out, chunk):
         c1 = min(t_out, c0 + chunk)
         o0, o1 = max(0, c0 - past), min(t_out, c1 + future)        # output frames of the crop
+        o0 -= o0 % align                                             # multirate blocks: pairs from frame 0
         a, b = 2 * o0, min(t_in, 2 * o1)                             # its input frames (even start: stride 2)
         r = model(x[:, :, a:b], return_aux=return_aux, edges=(a == 0, b == t_in))
         lp = r[0] if return_aux else r
