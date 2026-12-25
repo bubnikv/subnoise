@@ -21,6 +21,7 @@ from subnoise.config import BLANK_INDEX, FeatureConfig, ModelConfig  # noqa: E40
 from subnoise.data import SyntheticCW, collate, make_fixed_set  # noqa: E402
 from subnoise.decode import cer, greedy_decode  # noqa: E402
 from subnoise.model import NarrowConformer  # noqa: E402
+from subnoise.partial_ctc import routed_ctc_loss  # noqa: E402
 from subnoise.config import CHARS  # noqa: E402
 from subnoise.eval.quick import QuickBench  # noqa: E402
 
@@ -131,6 +132,11 @@ def main():
                     help="fine-tune: start from this checkpoint's weights and model config (fresh optimiser and schedule)")
     ap.add_argument("--real-data", default=None, help="scripts/prep_real_clips.py output: real windows mixed in")
     ap.add_argument("--real-frac", type=float, default=0.25, help="--real-data: share of each batch that is real")
+    ap.add_argument("--call-data", default=None,
+                    help="shards whose rows may be call-only (kind 1): trained by partial CTC ([*] call [*])")
+    ap.add_argument("--call-frac", type=float, default=0.1, help="--call-data: share of each batch")
+    ap.add_argument("--call-weight", type=float, default=1.0, help="weight of a call-only row (per character)")
+    ap.add_argument("--wild-penalty", type=float, default=0.0, help="partial CTC: log-score per wildcard frame")
     ap.add_argument("--real-key", action="store_true",
                     help="--real-data: train the key-state head on the real windows' measured marks")
     ap.add_argument("--agc-prob", type=float, default=0.0,
@@ -245,7 +251,17 @@ def main():
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,
                             pin_memory=device == "cuda")
-    pool, n_real = None, 0
+    pool, n_real, cpool, n_call = None, 0, None, 0
+    if args.call_data:
+        from subnoise.real_data import RealPool, mix_batch
+        cpool = RealPool(args.call_data, seed=args.seed + 1)
+        try:
+            cpool.check(model.cfg if hasattr(model, "cfg") else cfg)
+        except ValueError as e:
+            sys.exit(f"--call-data: {e}")
+        n_call = int(round(args.batch * args.call_frac))
+        print(f"call-labelled windows: {len(cpool):,} ({int((cpool.kind == 1).sum()):,} call-only) from "
+              f"{args.call_data}; {n_call} rows a batch, weight {args.call_weight}")
     if args.real_data:
         from subnoise.real_data import RealPool, mix_batch
         pool = RealPool(args.real_data, seed=args.seed)
@@ -281,9 +297,12 @@ def main():
     for batch in loader:
         if step >= args.steps:
             break
-        key_mask = None
+        key_mask, kinds = None, None
         if pool is not None:
-            *batch, key_mask = mix_batch(batch, pool, n_real, args.real_key)
+            *batch, key_mask, kinds = mix_batch(batch, pool, n_real, args.real_key)
+        if cpool is not None:      # the rows before the real ones
+            *batch, key_mask, kinds = mix_batch(batch, cpool, n_call, False, key_mask=key_mask, kinds=kinds,
+                                                end=batch[0].shape[0] - n_real)
         feats, targets, tlen, snr = batch[:4]
         ds.difficulty = min(1.0, 0.2 + 0.8 * step / max(args.curriculum_steps, 1))
         feats = feats.to(device, non_blocking=True)
@@ -302,7 +321,8 @@ def main():
                     t_lp = teacher(feats)
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
-        loss = ctc(lp, targets, in_len, tlen)
+        # full transcriptions: CTC; call-only rows: partial CTC (subnoise.partial_ctc.routed_ctc_loss)
+        loss, _, loss_call = routed_ctc_loss(lp, targets, tlen, kinds, ctc, args.call_weight, args.wild_penalty)
         loss_ctc = loss.detach()
         if teacher is not None:
             tau = args.kd_temp
@@ -316,7 +336,8 @@ def main():
             et = [element_targets(p_.tolist()) for p_ in parts]
             elp = elem_lp.float().transpose(0, 1)                          # [T, B, 5]
             T_ = elp.shape[0]
-            ok = [i for i, y in enumerate(et) if y and len(y) + sum(a == b for a, b in zip(y, y[1:])) <= T_]
+            ok = [i for i, y in enumerate(et) if y and len(y) + sum(a == b for a, b in zip(y, y[1:])) <= T_
+                  and (kinds is None or int(kinds[i]) == 0)]     # not on call-only rows (their text is partial)
             if ok:
                 flat = torch.tensor([c for i in ok for c in et[i]], dtype=torch.long)
                 loss_elem = elem_ctc(elp[:, ok], flat, torch.full((len(ok),), T_, dtype=torch.long),

@@ -64,3 +64,42 @@ def partial_ctc_loss(log_probs: torch.Tensor, targets: list[list[int]], wild_pen
     total = torch.logaddexp(post, ends(alpha))
     loss = -total
     return loss.mean() if reduction == "mean" else loss.sum() if reduction == "sum" else loss
+
+
+FULL, CALL = 0, 1   # per-row label kinds: a complete transcription / only a fragment (a call) somewhere in it
+
+
+def routed_ctc_loss(lp_tbc: torch.Tensor, targets: torch.Tensor, tlen: torch.Tensor, kinds: torch.Tensor | None,
+                    ctc: torch.nn.CTCLoss, call_weight: float = 1.0, wild_penalty: float = 0.0):
+    """The trainer's CTC term over a batch whose rows carry different labels (docs: the CODEX follow-up).
+
+    lp_tbc [T, B, C] log-probs; targets / tlen as torch CTCLoss (concatenated); kinds [B] (FULL / CALL, None: all
+    FULL). FULL rows: ordinary CTC (`ctc`, mean over rows of loss / target length). CALL rows: partial CTC
+    ([*] fragment [*], wildcards unscored), divided by the fragment length so a row weighs per character like
+    CTCLoss's mean. Combined as (n_full * L_full + call_weight * sum L_call) / (n_full + n_call).
+    Returns (loss, L_full or None, mean L_call or None)."""
+    T, B, _ = lp_tbc.shape
+    if kinds is None or not bool((kinds == CALL).any()):
+        return ctc(lp_tbc, targets, torch.full((B,), T, dtype=torch.long), tlen), None, None
+    parts = torch.split(targets, tlen.tolist())
+    full = [i for i in range(B) if int(kinds[i]) == FULL]
+    call = [i for i in range(B) if int(kinds[i]) == CALL]
+    total, n = lp_tbc.new_zeros(()), 0
+    l_full = l_call = None
+    if full:
+        tf = torch.cat([parts[i] for i in full])
+        l_full = ctc(lp_tbc[:, full], tf, torch.full((len(full),), T, dtype=torch.long),
+                     torch.tensor([len(parts[i]) for i in full], dtype=torch.long))
+        total = total + len(full) * l_full
+        n += len(full)
+    frags = [parts[i].tolist() for i in call]
+    keep = [k for k, f in enumerate(frags) if f]
+    if keep:
+        rows = [call[k] for k in keep]
+        lc = partial_ctc_loss(lp_tbc[:, rows].transpose(0, 1), [frags[k] for k in keep], wild_penalty,
+                              reduction="none")
+        lc = lc / torch.tensor([len(frags[k]) for k in keep], dtype=lc.dtype, device=lc.device)
+        l_call = lc.mean()
+        total = total + call_weight * lc.sum()
+        n += len(keep)
+    return total / max(1, n), l_full, l_call

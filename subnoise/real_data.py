@@ -19,13 +19,14 @@ class RealPool:
         files = sorted(glob.glob(str(Path(directory) / "*.npz")))
         if not files:
             raise FileNotFoundError(f"no .npz shards in {directory}")
-        feats, keys, kms, has, tg, lens, norms = [], [], [], [], [], [], set()
+        feats, keys, kms, has, tg, lens, norms, kinds = [], [], [], [], [], [], set(), []
         for f in files:
             z = np.load(f)
             norms.add(str(z["norm"]) if "norm" in z.files else "window")
             feats.append(z["feats"])
             keys.append(z["key"])
             kms.append(z["key_mask"] if "key_mask" in z.files else np.ones_like(z["key"]))   # per-frame mask
+            kinds.append(z["kind"].astype(np.int8) if "kind" in z.files else np.zeros(len(z["key"]), np.int8))
             has.append(z["has_key"])
             o = z["offsets"]
             tg.append(z["targets"].astype(np.int64))
@@ -39,6 +40,7 @@ class RealPool:
             raise ValueError(f"{directory}: {self.norm} shards with {self.channels} channels")
         self.key = np.concatenate(keys)
         self.key_mask = np.concatenate(kms)
+        self.kind = np.concatenate(kinds)              # 0 full transcription, 1 call only (partial CTC)
         self.has_key = np.concatenate(has)
         self.targets = np.concatenate(tg)
         self.lens = np.concatenate(lens)
@@ -63,33 +65,42 @@ class RealPool:
             f = f[:, None]                                                      # [n, C, 801, 3]
         t = [torch.from_numpy(self.targets[self.offsets[i]:self.offsets[i + 1]]) for i in idx]
         return (f, t, torch.from_numpy(self.key[idx].astype(np.float32)), torch.from_numpy(self.has_key[idx]),
-                torch.from_numpy(self.key_mask[idx].astype(np.float32)))
+                torch.from_numpy(self.key_mask[idx].astype(np.float32)), torch.from_numpy(self.kind[idx].astype(np.int64)))
 
 
-def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool):
-    """Replace the last n_real rows of a simulator batch (feats, targets, tlen, snr, key, snr_frames) with real
-    windows. Returns the batch plus a key-loss mask [B, T'] (0 for real rows without marks or without real_key)."""
+def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool, key_mask=None, kinds=None, end: int | None = None):
+    """Replace rows [end - n_real, end) (default: the last n_real) of a batch (feats, targets, tlen, snr, key,
+    snr_frames) with windows from the pool. Returns the batch plus a key-loss mask [B, T'] (0 for pool rows without
+    marks or without real_key) and the rows' label kinds [B] (0 full, 1 call only). key_mask / kinds: from a
+    previous mix_batch on the same batch (a second pool fills other rows)."""
     feats, targets, tlen, snr = batch[:4]
     B = feats.shape[0]
-    key_mask = torch.ones(B, batch[4].shape[1]) if len(batch) > 4 else None
+    end = B if end is None else end
+    if key_mask is None:
+        key_mask = torch.ones(B, batch[4].shape[1]) if len(batch) > 4 else None
+    kinds = torch.zeros(B, dtype=torch.long) if kinds is None else kinds.clone()
     if n_real <= 0:
-        return tuple(batch) + (key_mask,)
-    keep = B - n_real
-    f, t, k, hk, km = pool.sample(n_real)
+        return tuple(batch) + (key_mask, kinds)
+    keep = end - n_real
+    f, t, k, hk, km, kd = pool.sample(n_real)
     if f.shape[1:] != feats.shape[1:]:          # no silent broadcast of one channel into several
         raise ValueError(f"real windows {tuple(f.shape[1:])} do not match the batch's {tuple(feats.shape[1:])}")
     feats = feats.clone()
-    feats[keep:] = f
-    parts = list(torch.split(targets, tlen.tolist()))[:keep] + t
+    feats[keep:end] = f
+    old = list(torch.split(targets, tlen.tolist()))
+    parts = old[:keep] + t + old[end:]
     targets = torch.cat(parts)
     tlen = torch.tensor([len(p) for p in parts], dtype=torch.long)
     snr = snr.clone()
-    snr[keep:] = float("nan")
+    snr[keep:end] = float("nan")
+    kinds[keep:end] = kd
     out = [feats, targets, tlen, snr]
     if len(batch) > 4:
+        key_mask = key_mask.clone()
         key_t, snr_t = batch[4].clone(), batch[5].clone()
-        key_t[keep:] = k
-        snr_t[keep:] = float("nan")
-        key_mask[keep:] = (hk.float()[:, None] * km if real_key else 0.0)   # frames at mark edges masked
+        key_t[keep:end] = k
+        snr_t[keep:end] = float("nan")
+        key_mask[keep:end] = (hk.float()[:, None] * km if real_key else 0.0)   # frames at mark edges masked
+        key_mask[keep:end][kd == 1] = 0.0                                  # call-only rows: key truth unknown
         out += [key_t, snr_t]
-    return tuple(out) + (key_mask,)
+    return tuple(out) + (key_mask, kinds)

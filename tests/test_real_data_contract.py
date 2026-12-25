@@ -74,5 +74,5 @@ def test_per_frame_key_mask_reaches_the_batch(tmp_path):
              offsets=np.arange(0, 2 * n + 1, 2, dtype=np.int64), snr=np.zeros(n, np.float32),
              clip_id=np.array(["c"] * n), norm=np.array("window"))
     out = mix_batch(_batch(1), RealPool(tmp_path), 2, True)
-    mask = out[-1]
+    mask = out[-2]
     assert mask[:4].min() == 1 and mask[4:, 10].max() == 0 and mask[4:, 11].min() == 1
