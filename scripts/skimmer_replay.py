@@ -142,8 +142,10 @@ def main():
     ap.add_argument("--t0", type=float, default=0.0, help="slice start, s from the piece start")
     ap.add_argument("--dur", type=float, default=300.0)
     ap.add_argument("--models", nargs="+", required=True,
-                    help="name=spec as eval_offair; @full: one forward pass over each whole transmission (the "
-                         "delayed second pass: full context, no stitching), @full,beam: plus the CTC prefix beam search")
+                    help="name=spec as eval_offair (@kernel,onepass: the live streaming decoder in C, one stream per "
+                         "transmission, bin re-picked every 3 s); @full: one forward pass over each whole "
+                         "transmission with ONE bin and plain greedy decoding (not the live decoder), @full,beam: "
+                         "plus the CTC prefix beam search")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--rescore", action="store_true", help="score an existing decodes.jsonl in --out (spot time = "
                                                                     "the transmission's start)")
@@ -233,7 +235,9 @@ def main():
                 spots[m] += spots_of(txt, rec["khz"] * 1e3, rec["t0"])
             for m, d in decs.items():
                 c = time.process_time()
-                if isinstance(d, Decoder):
+                if getattr(d, "onepass", False):        # one stream per transmission (libdcws + libdcwt)
+                    timed = [(len(x) / 8000, d.decode_many([mag])[0])]
+                elif isinstance(d, Decoder):
                     timed = d.decode_timed(z if d.wants_complex else mag)
                 else:
                     timed = [(len(x) / 8000, d.decode(x, 8000, 700.0))]

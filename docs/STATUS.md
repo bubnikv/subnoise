@@ -27,9 +27,14 @@ record of 2026-12-25 is docs/SESSION_2026-12-25.md.
   (singles 4.46 / 5.80 %; text-only choice 5.00 %; oracle 2.11 %).
 - **Multirate conformer** (`--layer-rates 1,2,2,1`): in training, PyTorch streaming and both C kernels (exact);
   d96 4 layers costs the same as d96 3 layers (5.74 vs 5.72 M instructions / channel-second). Job q7_m1b_mr queued.
+- **Blind contest replay** (20 m CQ WW, 119 CW Skimmer calls; joined text per transmission): q7_m1b as the live
+  one-pass C decoder raw 113 / decoded twice 102 / policy 70 (busts 12), e04 117 / 104 / 71 (9), run16_real
+  114 / 107 / 75 (17). On the contest band q7_m1b is **level with e04, not better**: its cw-morse1 lead comes from
+  short clips. Fair scoring needs the joined text (live timed commits split calls across chunks: q7_m1b's live
+  score was 99 raw). The replay's `@full` mode (one bin for the whole transmission, plain greedy) is not the live
+  decoder and understates every model; `@kernel,onepass` is.
 - **Second pass over whole transmissions** with windowed models: no gain (they lose word spaces over contexts far
-  longer than their 12 s training windows; call extraction inside glued tokens recovers only part). The streaming
-  model's replay is running (runs/skimmer/v1_m1b).
+  longer than their 12 s training windows; call extraction inside glued tokens recovers only part).
 - **Tier-2 labels** (`scripts/ok1hra_consensus.py`): consensus fragments for the harvested windows (~32 % yield).
 
 - **Stage A (real clips in training) adopted**: run16_real vs its simulator-only control run16_sim: test cut 15.4 →
