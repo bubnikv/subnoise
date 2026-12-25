@@ -87,6 +87,13 @@ class ModelConfig:
     input_repr: str = "mag"        # FeatureConfig.input_repr: per antenna [L (, gain)] + [phase channels]
     coh_bank: int = 0              # > 0 (input_repr "linear"): learned coherent integrators on (Re, Im) along
     coh_taps: int = 21             #   time, coh_bank complex FIRs of coh_taps frames, log1p|.| replacing them
+    # the sequence encoder after the front end (CODEX survey 2026-12-25: cheap M1 candidates):
+    # "conformer" (DeepCW's), "tcn" (depthwise-separable residual blocks, dilations 1, 2, 4, ...),
+    # "gru" (unidirectional, n_layers layers)
+    encoder: str = "conformer"
+    tcn_blocks: int = 6
+    tcn_kernel: int = 5
+    tcn_lookahead: int = 0         # output frames of look-ahead in total (0: causal), given to the first blocks
 
 
 @dataclass

@@ -1,0 +1,194 @@
+"""Blind skimmer replay on OK1HRA's CQ WW IQ: find CW lines, decode them, spot calls, score against the air.
+
+    python -I scripts/skimmer_replay.py --piece hd-20m-20261129-084400Z.cf32 --t0 600 --dur 300 \
+        --models e04=onnx:ref/deepcw-engine/model_narrow.onnx run16_real=checkpoints/run16_real/last.pt \
+        --out runs/skimmer/v0_20m
+
+No spot information is used to find or decode signals (unlike ok1hra_spots.py, which decodes known spots):
+1. lines: a 25 Hz / 20 ms spectrogram of the 96 kHz IQ, each bin against its own noise floor (20th percentile);
+   key-down frames > 10 dB; bins active in >= 15 % of a 1 s cell; cells joined in time (gaps < 3 s) and frequency
+   (+-2 bins) into transmissions; each transmission's line refined to the strongest 12.5 Hz peak;
+2. decoding: each transmission (1 s pre-roll and post-roll) rendered to 8 kHz audio at its line (as cw-morse1),
+   decoded by every model;
+3. spots: call-shaped tokens (eval_falsetext.CALL_RE) with frequency and time, one per (call, 1 kHz) per 10 min.
+Scores per model (and for IonoSpotter's own live spots in the slice, the local feed):
+- confirmed: a spot whose call CW Skimmer (same receiver) or RBN spotted on the band within +-1 kHz, +-5 min;
+- bust: unconfirmed but one edit from a confirmed call within +-1 kHz;
+- unconfirmed: the rest (false spots or calls nobody else heard: adjudicate by listening);
+- recall: CW Skimmer's spots in the slice (call, 1 kHz) found by the model within +-1 kHz;
+- CPU seconds of decoding per audio second of the slice.
+Local data (OK1HRA's recordings): local evaluation only.
+"""
+from __future__ import annotations
+
+import os
+
+for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    os.environ.setdefault(_v, "2")
+
+import argparse
+import collections
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+NFFT, HOP = 3840, 1920            # 25 Hz bins, 20 ms frames at 96 kHz
+
+
+def spectrogram(iq: np.ndarray) -> np.ndarray:
+    """[frames, NFFT] power (float32), fftshifted: column j = frequency (j - NFFT/2) * 25 Hz from the centre."""
+    w = np.hanning(NFFT).astype(np.float32)
+    nfr = (len(iq) - NFFT) // HOP + 1
+    out = np.empty((nfr, NFFT), np.float32)
+    for a in range(0, nfr, 512):
+        b = min(nfr, a + 512)
+        idx = np.arange(a, b)[:, None] * HOP + np.arange(NFFT)[None, :]
+        seg = iq[idx] * w
+        out[a:b] = np.fft.fftshift(np.abs(np.fft.fft(seg, axis=1)) ** 2, axes=1)
+    return out
+
+
+def find_transmissions(P: np.ndarray, rate: float, min_db=10.0, active=0.15, gap_s=3.0):
+    """-> [(t0, t1, f_offset_hz)] from the spectrogram (times in s from the slice start)."""
+    floor = np.percentile(P, 20, axis=0) + 1e-20
+    keyed = P > floor * 10 ** (min_db / 10)
+    fpc = int(round(1.0 / (HOP / rate)))                      # frames per 1 s cell
+    nc = keyed.shape[0] // fpc
+    cell = keyed[:nc * fpc].reshape(nc, fpc, -1).mean(1) > active   # [cells, bins]
+    # local maxima in frequency only (a keyed line spreads over a few bins)
+    score = P[:nc * fpc].reshape(nc, fpc, -1).mean(1)
+    peak = cell & (score >= np.roll(score, 1, 1)) & (score >= np.roll(score, -1, 1))
+    events, open_ = [], {}                                     # bin -> [t0_cell, last_cell, bins]
+    for c in range(nc):
+        for j in np.flatnonzero(peak[c]):
+            key = next((k for k in open_ if abs(k - j) <= 2), None)
+            if key is None:
+                open_[j] = [c, c, [j]]
+            else:
+                e = open_.pop(key)
+                e[1] = c
+                e[2].append(j)
+                open_[int(np.median(e[2]))] = e
+        for k in [k for k, e in open_.items() if c - e[1] > gap_s]:
+            events.append(open_.pop(k))
+    events += list(open_.values())
+    out = []
+    for c0, c1, bins in events:
+        if c1 - c0 < 1:                                         # at least 2 s of activity
+            continue
+        j = int(np.median(bins))
+        out.append((c0 * 1.0, (c1 + 1) * 1.0, (j - NFFT // 2) * rate / NFFT))
+    return sorted(out)
+
+
+def spots_of(text: str, f_hz: float, t_s: float):
+    from eval_falsetext import CALL_RE
+    from eval_offair import norm
+    return [(tok, f_hz, t_s) for tok in norm(text).split() if CALL_RE.match(tok)]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--piece", required=True)
+    ap.add_argument("--t0", type=float, default=0.0, help="slice start, s from the piece start")
+    ap.add_argument("--dur", type=float, default=300.0)
+    ap.add_argument("--models", nargs="+", required=True)
+    ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    import torch
+    torch.set_num_threads(a.threads)
+    import decode_wav as dw
+    import eval_offair as eo
+    from ok1hra_spots import IQ, LOGS, meta, read_spots, refine, render
+    from subnoise.eval.decoder import WIDE, Decoder
+    from subnoise.features import stft_complex
+    cf = IQ / a.piece
+    mt = meta(Path(str(cf) + ".meta"))
+    rate = mt["rate"]
+    mm = np.memmap(cf, np.complex64, "r")
+    s0, s1 = int(a.t0 * rate), int(min(len(mm), (a.t0 + a.dur) * rate))
+    iq = np.asarray(mm[s0:s1])
+    T0 = mt["start"] + a.t0
+    t = time.time()
+    P = spectrogram(iq)
+    tx = find_transmissions(P, rate)
+    del P
+    print(f"{len(tx)} transmissions in {a.dur:.0f} s ({time.time() - t:.0f} s)", flush=True)
+    decs = eo.load_models(a.models)
+    os.makedirs(a.out, exist_ok=True)
+    spots = collections.defaultdict(list)
+    cpu = collections.Counter()
+    with open(Path(a.out) / "decodes.jsonl", "w") as fo:
+        for k, (t0, t1, f_off) in enumerate(tx):
+            a0, a1 = max(0, int((t0 - 1) * rate)), min(len(iq), int((t1 + 1) * rate))
+            seg = iq[a0:a1]
+            f_ref = refine(seg, rate, f_off, span=25.0)
+            x = render(seg, rate, f_ref)
+            z = stft_complex(dw.to_tile_rate(x, 8000, 700.0), WIDE)
+            mag = np.abs(z).astype(np.float32)
+            rec = {"t0": T0 + a0 / rate, "t1": T0 + a1 / rate, "khz": (mt["center"] + f_ref) / 1e3, "hyp": {}}
+            for m, d in decs.items():
+                c = time.process_time()
+                if isinstance(d, Decoder):
+                    timed = d.decode_timed(z if d.wants_complex else mag)
+                else:
+                    timed = [(len(x) / 8000, d.decode(x, 8000, 700.0))]
+                cpu[m] += time.process_time() - c
+                rec["hyp"][m] = "".join(tt for _, tt in timed)
+                for ts, tt in timed:
+                    spots[m] += spots_of(tt, rec["khz"], rec["t0"] + ts)
+            fo.write(json.dumps(rec) + "\n")
+            if (k + 1) % 50 == 0:
+                fo.flush()
+                print(f"{k + 1} / {len(tx)} transmissions", flush=True)
+    # references: CW Skimmer on the same receiver, RBN on the band, IonoSpotter's own live spots
+    lo_k, hi_k = (mt["center"] - 0.45 * rate) / 1e3, (mt["center"] + 0.45 * rate) / 1e3
+    w0, w1 = T0 - 300, T0 + a.dur + 300
+    inband = lambda lst: [s for s in lst if lo_k <= s["khz"] <= hi_k]               # noqa: E731
+    skim = inband(read_spots(sorted(LOGS.glob("remote-*.log"))[0], w0, w1, "OK1HRA"))
+    rbn = inband(read_spots(sorted(LOGS.glob("rbn-*.log"))[0], w0, w1))
+    iono = inband(read_spots(sorted(LOGS.glob("local-*.log"))[0], T0, T0 + a.dur))
+    spots["ionospotter (live)"] = [(s["call"], s["khz"] * 1e3, s["t"]) for s in iono]
+    ref = skim + rbn
+    skim_in = {(s["call"], round(s["khz"])) for s in skim if T0 <= s["t"] <= T0 + a.dur}
+    from subnoise.eval.score import lev
+    rows = []
+    for m, sp in spots.items():
+        seen, uniq = set(), []
+        for call, f, ts in sp:                                   # one per (call, 1 kHz) in the slice
+            key = (call, round(f / 1e3))
+            if key not in seen:
+                seen.add(key)
+                uniq.append((call, f / 1e3, ts))
+        conf = [u for u in uniq if any(r["call"] == u[0] and abs(r["khz"] - u[1]) <= 1.0 for r in ref)]
+        confirmed_calls = {u[0] for u in conf} | {r["call"] for r in ref}
+        rest = [u for u in uniq if u not in conf]
+        bust = [u for u in rest if any(lev(u[0], c) == 1 and any(r["call"] == c and abs(r["khz"] - u[1]) <= 1.0
+                                                                   for r in ref) for c in confirmed_calls)]
+        found = {k for k in skim_in if any(u[0] == k[0] and abs(u[1] - k[1]) <= 1.0 for u in uniq)}
+        rows.append((m, len(uniq), len(conf), len(bust), len(rest) - len(bust), len(found), cpu.get(m, float("nan"))))
+        with open(Path(a.out) / f"spots_{m.replace(' ', '_')}.json", "w") as f:
+            json.dump({"confirmed": conf, "bust": bust, "unconfirmed": [u for u in rest if u not in bust]}, f)
+    lines = [f"# Blind skimmer replay: {a.piece}, {a.t0:.0f}-{a.t0 + a.dur:.0f} s ({len(tx)} transmissions)\n",
+             f"References: CW Skimmer on the same receiver ({len(skim)} spots in the window +-5 min, "
+             f"{len(skim_in)} distinct (call, kHz) in the slice), RBN ({len(rbn)}).\n",
+             "| decoder | spots | confirmed | busts | unconfirmed | CW Skimmer recall | CPU s / audio s |",
+             "|---|---|---|---|---|---|---|"]
+    for m, n, c, b, u, fnd, cs in rows:
+        lines.append(f"| {m} | {n} | {c} ({100 * c / max(1, n):.0f} %) | {b} | {u} | {fnd} / {len(skim_in)} "
+                     f"({100 * fnd / max(1, len(skim_in)):.0f} %) | {cs / a.dur:.2f} |")
+    text = "\n".join(lines)
+    print(text)
+    (Path(a.out) / "summary.md").write_text(text + "\n")
+
+
+if __name__ == "__main__":
+    main()

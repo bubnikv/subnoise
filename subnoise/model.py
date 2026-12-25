@@ -159,6 +159,51 @@ class ConformerBlock(nn.Module):
         return self.final_norm(x)
 
 
+class TCNBlock(nn.Module):
+    """x + PW(SiLU(DW(LN(x)))): a depthwise conv of `kernel` taps at `dilation` along time (causal but for
+    `right` frames of look-ahead), then a pointwise linear; per-frame LayerNorm, so it streams."""
+
+    def __init__(self, d: int, kernel: int, dilation: int, right: int, dropout: float):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.left, self.right = (kernel - 1) * dilation - right, right
+        self.dw = nn.Conv1d(d, d, kernel, dilation=dilation, groups=d)
+        self.pw = nn.Linear(d, d)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x, pad_mask=None, band=None):
+        y = self.norm(x)
+        if pad_mask is not None:
+            y = y.masked_fill(pad_mask[..., None], 0.0)
+        y = F.pad(y.transpose(1, 2), (self.left, self.right))
+        y = F.silu(self.dw(y)).transpose(1, 2)
+        return x + self.dropout(self.pw(y))
+
+
+class GRUEncoder(nn.Module):
+    """Unidirectional GRU layers with a residual and a final LayerNorm."""
+
+    def __init__(self, d: int, layers: int, dropout: float):
+        super().__init__()
+        self.gru = nn.GRU(d, d, num_layers=layers, batch_first=True, dropout=dropout if layers > 1 else 0.0)
+        self.norm = nn.LayerNorm(d)
+
+    def forward(self, x, pad_mask=None, band=None):
+        return self.norm(x + self.gru(x)[0])
+
+
+def tcn_rights(cfg: ModelConfig) -> list[int]:
+    """Look-ahead frames per TCN block: the total given to the first blocks, each at most its own span."""
+    left = cfg.tcn_lookahead
+    out = []
+    for i in range(cfg.tcn_blocks):
+        span = (cfg.tcn_kernel - 1) * 2 ** i
+        r = min(left, span)
+        out.append(r)
+        left -= r
+    return out
+
+
 class Frontend(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -248,7 +293,13 @@ class NarrowConformer(nn.Module):
         self.input_projection = nn.Linear(self.frontend.out_dim, cfg.d_model)
         self.input_norm = nn.LayerNorm(cfg.d_model)
         self.input_dropout = nn.Dropout(cfg.dropout)
-        self.encoder = nn.ModuleList([ConformerBlock(cfg) for _ in range(cfg.n_layers)])
+        if cfg.encoder == "tcn":
+            self.encoder = nn.ModuleList([TCNBlock(cfg.d_model, cfg.tcn_kernel, 2 ** i, r, cfg.dropout)
+                                          for i, r in enumerate(tcn_rights(cfg))])
+        elif cfg.encoder == "gru":
+            self.encoder = nn.ModuleList([GRUEncoder(cfg.d_model, cfg.n_layers, cfg.dropout)])
+        else:
+            self.encoder = nn.ModuleList([ConformerBlock(cfg) for _ in range(cfg.n_layers)])
         self.output_norm = nn.LayerNorm(cfg.d_model)
         self.classifier = nn.Linear(cfg.d_model, cfg.num_classes)
         if cfg.aux_heads:
@@ -277,11 +328,18 @@ class NarrowConformer(nn.Module):
     def stream_ready(self) -> bool:
         """Each output frame independent of the window around it (beyond the receptive field)."""
         c = self.cfg
+        if c.encoder in ("tcn", "gru"):
+            return c.input_norm == "running" and c.frontend_norm == "batch" and c.pos_enc != "abs"
         return c.input_norm == "running" and c.frontend_norm == "batch" and c.pos_enc != "abs" and c.attn_left > 0
 
     def receptive_field(self) -> tuple[int, int]:
         """(past, future) output frames a frame depends on (front end +-2, each block band + conv k // 2)."""
         c = self.cfg
+        if c.encoder == "tcn":
+            return 2 + sum((c.tcn_kernel - 1) * 2 ** i for i in range(c.tcn_blocks)) - c.tcn_lookahead, \
+                2 + c.tcn_lookahead
+        if c.encoder == "gru":
+            return 10 ** 9, 2                                        # unbounded history
         k = c.conv_kernel // 2
         b = (c.coh_taps // 2 + 1) // 2 + 1 if c.coh_bank > 0 else 0   # the bank's half-length in output frames
         return 2 + b + c.n_layers * (c.attn_left + k), 2 + b + c.n_layers * (c.attn_right + k)

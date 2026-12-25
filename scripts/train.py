@@ -85,6 +85,11 @@ def main():
     ap.add_argument("--aux-snr-hi", type=float, default=-4.0)
     ap.add_argument("--input-norm", choices=("window", "running"), default="window",
                     help="input normalisation: per window (DeepCW) or running 3 s + a gain channel (track B, B1)")
+    ap.add_argument("--encoder", choices=("conformer", "tcn", "gru"), default="conformer",
+                    help="sequence encoder: conformer (DeepCW), tcn (depthwise-separable, dilations 1..2^(n-1)), gru")
+    ap.add_argument("--tcn-blocks", type=int, default=6)
+    ap.add_argument("--tcn-kernel", type=int, default=5)
+    ap.add_argument("--tcn-lookahead-s", type=float, default=0.0, help="--encoder tcn: total look-ahead (s)")
     ap.add_argument("--frontend-norm", choices=("group", "batch"), default="group",
                     help="front-end norm: GroupNorm over the window (DeepCW) or BatchNorm (per frame; streaming)")
     ap.add_argument("--pos-enc", choices=("abs", "none", "rel"), default="abs",
@@ -153,6 +158,8 @@ def main():
             setattr(cfg, k, v)
     ofps = feature.sample_rate / feature.hop_length / cfg.output_time_stride   # output frames per second
     cfg.frontend_norm, cfg.pos_enc = args.frontend_norm, args.pos_enc
+    cfg.encoder, cfg.tcn_blocks, cfg.tcn_kernel = args.encoder, args.tcn_blocks, args.tcn_kernel
+    cfg.tcn_lookahead = round(args.tcn_lookahead_s * ofps)
     cfg.edge_taper = round(args.edge_taper_s * ofps)
     if args.attn_band:
         cfg.attn_left, cfg.attn_right = (max(1, round(v * ofps)) for v in args.attn_band)

@@ -21,7 +21,7 @@ MAGIC, VERSION = b"DCWS", 2
 
 def check_contract(m: NarrowConformer) -> None:
     c = m.cfg
-    need = dict(input_norm="running", input_repr="mag", frontend_norm="batch", edge_taper=0, coh_bank=0,
+    need = dict(encoder="conformer", input_norm="running", input_repr="mag", frontend_norm="batch", edge_taper=0, coh_bank=0,
                 n_freq_bins=3, output_time_stride=2)
     for k, v in need.items():
         if getattr(c, k, v) != v:
