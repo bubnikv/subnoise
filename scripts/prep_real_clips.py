@@ -93,7 +93,7 @@ def key_share(marks, lead_s: float) -> np.ndarray:
 
 
 def process(job):
-    path, copies, max_s, edge_prob, out, seed = job
+    path, copies, max_s, edge_prob, out, seed, aug = job
     import pyarrow.parquet as pq
     db = sqlite3.connect(f"file:{CW / 'annotations.sqlite'}?mode=ro", uri=True)
     cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz"]
@@ -112,6 +112,8 @@ def process(job):
             row = db.execute("select id from clips where clip_id=?", (r["clip_id"],)).fetchone()
             marks = [(a, b) for a, b in db.execute("select start_us, end_us from marks where clip=? order by "
                                                   "symbol_index, mark_index", (row[0],))] if row else []
+            if aug and (not marks or (r["snr_250hz_db"] or -99) < aug["min_snr"]):
+                continue                                    # channel augmentation needs a strong, marked donor
             tone = r["tone_hz"]
             if not tone or not 300 < tone < 1500:
                 pk = dw.spectrum_peaks(x, FS, 400, 1000, 1)
@@ -119,6 +121,16 @@ def process(job):
             for c in range(copies):
                 rng = np.random.default_rng([seed, zlib.crc32(r["clip_id"].encode()), c])
                 y, lead = window(x, rng, edge_prob)
+                snr_out = r["snr_250hz_db"]
+                if aug:                                     # real fist, simulated channel and noise (Stage A3)
+                    from eval_faded_real import render as fade_render
+                    from subnoise.sim.channel import random_channel
+                    mk = [(lead / FS + a_ * 1e-6, lead / FS + b_ * 1e-6) for a_, b_ in marks]
+                    target = float(rng.uniform(*aug["snr"]))
+                    o = fade_render(y, tone, mk, random_channel(rng), target, rng)
+                    if o is None:
+                        continue
+                    y, snr_out = o
                 mag = np.abs(stft_complex(dw.to_tile_rate(y, FS, tone), WIDE)).astype(np.float32)
                 tile = TileMaker(mag, "window", "mag")(0, mag.shape[0])
                 if tile.shape != (N_IN, 3):
@@ -128,7 +140,7 @@ def process(job):
                 has.append(bool(marks))
                 tg.extend(IDX[ch_] for ch_ in t)
                 off.append(len(tg))
-                snrs.append(np.float32(r["snr_250hz_db"] if r["snr_250hz_db"] is not None else np.nan))
+                snrs.append(np.float32(snr_out if snr_out is not None else np.nan))
                 ids.append(r["clip_id"])
     name = Path(out) / (Path(path).stem + ".npz")
     if feats:
@@ -147,12 +159,19 @@ def main():
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--limit", type=int, default=0, help="first N parquet files only (tests)")
+    ap.add_argument("--channel-aug", action="store_true",
+                    help="Stage A3: strong marked clips only, the signal separated with its marks, passed through a "
+                         "random simulated channel (subnoise.sim.channel.random_channel) and noise shaped like the "
+                         "clip's own added to a random SNR (eval_faded_real.render); labels unchanged")
+    ap.add_argument("--aug-snr", type=float, nargs=2, default=[-3.0, 15.0], help="--channel-aug: SNR range, 250 Hz")
+    ap.add_argument("--aug-min-snr", type=float, default=15.0, help="--channel-aug: donors at least this strong")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     files = sorted(glob.glob(str(CW / "clips" / a.split / "*.parquet")))
     files = files[:a.limit] if a.limit else files
-    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed) for f in files]
+    aug = {"snr": a.aug_snr, "min_snr": a.aug_min_snr} if a.channel_aug else None
+    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug) for f in files]
     total = 0
     with Pool(a.workers) as pool:
         for name, n in pool.imap_unordered(process, jobs):
@@ -160,7 +179,9 @@ def main():
             print(f"{name}: {n} windows (total {total})", flush=True)
     (Path(a.out) / "ABOUT.md").write_text(
         f"# cw-morse1 {a.split} clips as 12 s training windows\n\nscripts/prep_real_clips.py --split {a.split} "
-        f"--copies {a.copies} --max-s {a.max_s} --edge-prob {a.edge_prob} --seed {a.seed}; {total} windows.\n"
+        f"--copies {a.copies} --max-s {a.max_s} --edge-prob {a.edge_prob} --seed {a.seed}"
+        f"{' --channel-aug --aug-snr %g %g --aug-min-snr %g' % (*a.aug_snr, a.aug_min_snr) if a.channel_aug else ''}"
+        f"; {total} windows.\n"
         "Derived from parsimo2010/cw-morse1 (owner-authorised for training/evaluating CW receivers; CC0; CC BY 4.0 "
         "KC2LRC, credit Sam Rose). Local training only; do not redistribute.\n")
 

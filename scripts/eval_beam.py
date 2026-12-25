@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--weights", type=float, nargs="+", default=[0.2, 0.4])
     ap.add_argument("--length-bonus", type=float, default=0.5)
     ap.add_argument("--lm-messages", type=int, default=100_000)
+    ap.add_argument("--lm-fragments", action="store_true", help="train the grammar on random pieces of messages")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -48,7 +49,7 @@ def main():
     from subnoise.eval.score import lev
     from subnoise.features import stft_complex
     m = dw.load_model(a.ckpt, None).eval()
-    lm = CharNGram.train(order=5, messages=a.lm_messages)
+    lm = CharNGram.train(order=5, messages=a.lm_messages, fragments=a.lm_fragments)
     call_re = re.compile(r"^(?:[A-Z0-9]{1,4}/)?(?:[A-Z]{1,2}|[A-Z][0-9]|[0-9][A-Z])[0-9]{1,4}[A-Z]{1,4}(?:/[A-Z0-9]{1,4})?$")
     variants = ["greedy", "beam"] + [f"beam+lm{w:g}" for w in a.weights]
     tot = {v: [0, 0, 0, 0] for v in variants}           # chars, errors, calls, calls copied

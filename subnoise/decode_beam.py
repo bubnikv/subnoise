@@ -39,7 +39,10 @@ class CharNGram:
         self.cache: dict = {}
 
     @classmethod
-    def train(cls, order: int = 5, messages: int = 200_000, seed: int = 0, texts=None) -> "CharNGram":
+    def train(cls, order: int = 5, messages: int = 200_000, seed: int = 0, texts=None,
+              fragments: bool = False) -> "CharNGram":
+        """fragments: train on random pieces of messages (a clip or a window starts and ends anywhere in a
+        transmission), so the start / end symbols do not pull decodes toward whole messages."""
         from .sim.text import random_message
         rng = np.random.default_rng(seed)
         counts: dict = defaultdict(lambda: defaultdict(int))
@@ -47,6 +50,9 @@ class CharNGram:
         ok = set(CHARS)
         for t in src:
             t = " ".join("".join(c for c in t.upper() if c in ok).split())
+            if fragments and len(t) > 4:
+                i0 = int(rng.integers(0, len(t) - 2))
+                t = t[i0:i0 + int(rng.integers(2, max(3, len(t) - i0) + 1))].strip()
             s = "^" * (order - 1) + t + "$"
             for i in range(order - 1, len(s)):
                 for k in range(order):
