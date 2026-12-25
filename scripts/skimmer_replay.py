@@ -195,11 +195,30 @@ def main():
     rows = []
     # spotting policy "x2": a call counts once it was decoded at least twice within +-1 kHz (a skimmer's simplest
     # confirmation); the raw rows spot every call-shaped token
+    from subnoise.eval.score import lev as _lev
     for m in list(spots):
         if m.startswith("ionospotter"):
             continue
         sp = spots[m]
         spots[m + " (x2)"] = [u for u in sp if sum(1 for v in sp if v[0] == u[0] and abs(v[1] - u[1]) <= 1e3) >= 2]
+        # "policy": decoded in >= 2 separate transmissions (start times >= 3 s apart) within +-1 kHz, and not a
+        # one-character variant of a call decoded more often within +-1 kHz (bust suppression)
+        cnt = collections.Counter()
+        times = collections.defaultdict(set)
+        for c_, f_, t_ in sp:
+            times[(c_, round(f_ / 1e3))].add(round(t_ / 3))
+        def n_tx(c_, f_):
+            return len(set().union(*[times.get((c_, round(f_ / 1e3) + d), set()) for d in (-1, 0, 1)]))
+        pol = []
+        for u in sp:
+            k = n_tx(u[0], u[1])
+            if k < 2:
+                continue
+            rivals = {v[0] for v in sp if abs(v[1] - u[1]) <= 1e3 and v[0] != u[0] and _lev(v[0], u[0]) == 1}
+            if any(n_tx(r, u[1]) > k for r in rivals):
+                continue
+            pol.append(u)
+        spots[m + " (policy)"] = pol
     for m, sp in spots.items():
         seen, uniq = set(), []
         for call, f, ts in sp:                                   # one per (call, 1 kHz) in the slice

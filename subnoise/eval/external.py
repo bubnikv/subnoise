@@ -388,7 +388,12 @@ class CWformerWeb:
         self.outputs = [o.name for o in self.session.get_outputs()]
 
     def decode(self, audio: np.ndarray, fs: int, pitch: float | None = None) -> str:
+        return self.decode_conf(audio, fs, pitch)[0]
+
+    def decode_conf(self, audio: np.ndarray, fs: int, pitch: float | None = None):
+        """-> (text, per emitted token the softmax probability of its frame's best score)."""
         x = resample_fft(audio, fs, 8000) if fs != 8000 else audio.astype(np.float32)
+        conf = []
         state = {k: v.copy() for k, v in self.initial.items()}
         buffer = np.zeros(576, np.float32)      # 160 ms startup minus 12 seeded hops plus half the centred FFT
         leading, last, out = True, 0, []
@@ -410,11 +415,13 @@ class CWformerWeb:
                     best = int(np.argmax(scores[t]))
                     if best and best != last and (not leading or self.tokens[best].strip()):
                         out.append(self.tokens[best])
+                        sc = scores[t].astype(np.float64)
+                        conf.append(float(np.exp(sc[best] - sc.max()) / np.exp(sc - sc.max()).sum()))
                         leading = False
                     last = best
                 start += 960
             buffer = data[start:]
-        return "".join(out)
+        return "".join(out), conf
 
 
 # ---- DeepFist (n9bc): its ONNX model with its own conditioner, squelch, despike and decode loops ------------------
