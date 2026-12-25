@@ -89,8 +89,24 @@ def render(iq: np.ndarray, rate: float, f_off: float, tone: float = 700.0, half_
     return (0.05 * y / (np.sqrt(np.mean(y ** 2)) + 1e-12)).astype(np.float32)
 
 
+def lines(iq: np.ndarray, rate: float, f_off: float, span: float = 60.0, n: int = 2, sep: float = 25.0) -> list[float]:
+    """The n strongest narrow lines within +-span Hz of f_off, at least sep Hz apart (Welch, 0.5 s segments)."""
+    nn = int(rate // 2)
+    segs = [iq[i:i + nn] for i in range(0, len(iq) - nn + 1, nn)]
+    P = np.mean([np.abs(np.fft.fft(s * np.hanning(nn))) ** 2 for s in segs], axis=0)
+    f = np.fft.fftfreq(nn, 1 / rate)
+    m = np.flatnonzero(np.abs(f - f_off) <= span)
+    out: list[float] = []
+    for i in m[np.argsort(P[m])[::-1]]:
+        if all(abs(f[i] - g) >= sep for g in out):
+            out.append(float(f[i]))
+        if len(out) == n:
+            break
+    return out
+
+
 def refine(iq: np.ndarray, rate: float, f_off: float, span: float = 100.0) -> float:
-    """The strongest narrow line within +-span Hz of f_off (Welch over 0.5 s segments)."""
+    """The strongest narrow line within +-span Hz of f_off (Welch over 0.5 s segments). v1's choice."""
     n = int(rate // 2)
     segs = [iq[i:i + n] for i in range(0, len(iq) - n + 1, n)]
     P = np.mean([np.abs(np.fft.fft(s * np.hanning(n))) ** 2 for s in segs], axis=0)
@@ -141,8 +157,13 @@ def extract(a):
             if a0 < 0 or a1 > len(mm):
                 continue
             iq = np.asarray(mm[a0:a1])
-            f_ref = refine(iq, mt["rate"], f_off)
-            audio = render(iq, mt["rate"], f_ref)
+            if a.lines:
+                cands = lines(iq, mt["rate"], f_off, a.span, a.lines)
+                f_ref = cands[0]
+                audio = np.stack([render(iq, mt["rate"], g) for g in cands])
+            else:
+                f_ref = refine(iq, mt["rate"], f_off)
+                audio = render(iq, mt["rate"], f_ref)
             near = lambda lst: any(x["call"] == s["call"] and abs(x["khz"] - s["khz"]) < 1.0 and abs(x["t"] - s["t"]) < 90
                                    for x in lst)                                       # noqa: E731
             r = dict(id=f"{band}-{int(s['t'])}-{s['call'].replace('/', '_')}", band=band, call=s["call"], snr=s["snr"],
@@ -183,13 +204,15 @@ def evaluate(a):
         for i, r in enumerate(rows):
             if r["id"] in done:
                 continue
-            x = np.load(Path(a.data) / f"{r['id']}.npy")
-            z = stft_complex(dw.to_tile_rate(x, FS_OUT, 700.0), WIDE)
-            mag = np.abs(z).astype(np.float32)
+            xs = np.load(Path(a.data) / f"{r['id']}.npy")
             hyp = {}
-            for m, d in decs.items():
-                hyp[m] = ("".join(t for _, t in d.decode_timed(z if d.wants_complex else mag))
-                          if isinstance(d, Decoder) else d.decode(x, FS_OUT, 700.0))
+            for x in (xs if xs.ndim == 2 else xs[None]):
+                z = stft_complex(dw.to_tile_rate(x, FS_OUT, 700.0), WIDE)
+                mag = np.abs(z).astype(np.float32)
+                for m, d in decs.items():
+                    h = ("".join(t for _, t in d.decode_timed(z if d.wants_complex else mag))
+                         if isinstance(d, Decoder) else d.decode(x, FS_OUT, 700.0))
+                    hyp[m] = (hyp[m] + " | " + h) if m in hyp else h
             fo.write(json.dumps({**r, "hyp": hyp}) + "\n")
             if (i + 1) % 50 == 0:
                 fo.flush()
@@ -213,7 +236,7 @@ def summary(pred_path, out_md=None):
             groups[b]["iono"] += r["ionospotter"]
             groups[b]["rbn"] += r["rbn"]
             for m in models:
-                toks = eo.norm(r["hyp"][m]).split()
+                toks = [t for part in r["hyp"][m].split("|") for t in eo.norm(part).split()]
                 groups[b][m] += r["call"] in toks
                 groups[b][m + "_bust"] += any(lev1(r["call"], t) for t in toks if t != r["call"])
     keys = ["all", "SNR < 10", "SNR 10-19", "SNR >= 20", "IonoSpotter spotted", "IonoSpotter missed"]
@@ -239,6 +262,11 @@ def main():
     e = sub.add_parser("extract")
     e.add_argument("--per-piece", type=int, default=60)
     e.add_argument("--seed", type=int, default=1)
+    e.add_argument("--lines", type=int, default=0,
+                   help="v2: keep the N strongest lines within +-span Hz (each a row of the .npy); a call counts as "
+                        "copied if any line's decode contains it, as a skimmer decodes every line (0 = v1: one line "
+                        "within +-100 Hz)")
+    e.add_argument("--span", type=float, default=60.0)
     e.add_argument("--out", required=True)
     v = sub.add_parser("eval")
     v.add_argument("--data", required=True)
