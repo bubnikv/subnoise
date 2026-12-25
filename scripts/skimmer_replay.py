@@ -101,6 +101,8 @@ def main():
     ap.add_argument("--dur", type=float, default=300.0)
     ap.add_argument("--models", nargs="+", required=True)
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--rescore", action="store_true", help="score an existing decodes.jsonl in --out (spot time = "
+                                                                    "the transmission's start)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import torch
@@ -117,17 +119,23 @@ def main():
     s0, s1 = int(a.t0 * rate), int(min(len(mm), (a.t0 + a.dur) * rate))
     iq = np.asarray(mm[s0:s1])
     T0 = mt["start"] + a.t0
-    t = time.time()
-    P = spectrogram(iq)
-    tx = find_transmissions(P, rate)
-    del P
-    print(f"{len(tx)} transmissions in {a.dur:.0f} s ({time.time() - t:.0f} s)", flush=True)
-    decs = eo.load_models(a.models)
-    os.makedirs(a.out, exist_ok=True)
     spots = collections.defaultdict(list)
     cpu = collections.Counter()
-    with open(Path(a.out) / "decodes.jsonl", "w") as fo:
-        for k, (t0, t1, f_off) in enumerate(tx):
+    if a.rescore:
+        tx = [json.loads(l) for l in open(Path(a.out) / "decodes.jsonl")]
+        for rec in tx:
+            for m, h in rec["hyp"].items():
+                spots[m] += spots_of(h, rec["khz"] * 1e3, rec["t0"])
+    t = time.time()
+    if not a.rescore:
+        P = spectrogram(iq)
+        tx = find_transmissions(P, rate)
+        del P
+        print(f"{len(tx)} transmissions in {a.dur:.0f} s ({time.time() - t:.0f} s)", flush=True)
+        decs = eo.load_models(a.models)
+        os.makedirs(a.out, exist_ok=True)
+    with open(Path(a.out) / ("decodes.jsonl" if not a.rescore else "rescore.tmp"), "w") as fo:
+        for k, (t0, t1, f_off) in enumerate([] if a.rescore else tx):
             a0, a1 = max(0, int((t0 - 1) * rate)), min(len(iq), int((t1 + 1) * rate))
             seg = iq[a0:a1]
             f_ref = refine(seg, rate, f_off, span=25.0)
@@ -144,7 +152,7 @@ def main():
                 cpu[m] += time.process_time() - c
                 rec["hyp"][m] = "".join(tt for _, tt in timed)
                 for ts, tt in timed:
-                    spots[m] += spots_of(tt, rec["khz"], rec["t0"] + ts)
+                    spots[m] += spots_of(tt, rec["khz"] * 1e3, rec["t0"] + ts)      # Hz, as the references
             fo.write(json.dumps(rec) + "\n")
             if (k + 1) % 50 == 0:
                 fo.flush()
@@ -161,6 +169,13 @@ def main():
     skim_in = {(s["call"], round(s["khz"])) for s in skim if T0 <= s["t"] <= T0 + a.dur}
     from subnoise.eval.score import lev
     rows = []
+    # spotting policy "x2": a call counts once it was decoded at least twice within +-1 kHz (a skimmer's simplest
+    # confirmation); the raw rows spot every call-shaped token
+    for m in list(spots):
+        if m.startswith("ionospotter"):
+            continue
+        sp = spots[m]
+        spots[m + " (x2)"] = [u for u in sp if sum(1 for v in sp if v[0] == u[0] and abs(v[1] - u[1]) <= 1e3) >= 2]
     for m, sp in spots.items():
         seen, uniq = set(), []
         for call, f, ts in sp:                                   # one per (call, 1 kHz) in the slice

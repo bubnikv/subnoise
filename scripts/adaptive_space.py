@@ -105,6 +105,61 @@ def respace(lp, key, single_frac=0.5, ratio_min=1.7):
     return model, model, use
 
 
+def two_means(g):
+    """2-means on log gaps -> (low centre, high centre) in frames, or None when all gaps are one value."""
+    lg = np.log(np.maximum(g, 1))
+    lo, hi = lg.min(), lg.max()
+    if hi - lo < 1e-9:
+        return None
+    for _ in range(20):
+        thr = (lo + hi) / 2
+        if (lg <= thr).all() or (lg > thr).all():
+            break
+        lo, hi = lg[lg <= thr].mean(), lg[lg > thr].mean()
+    return np.exp(lo), np.exp(hi)
+
+
+def respace_local(lp, key, min_run=3, ratio_min=1.7):
+    """Local rule: only runs of >= min_run consecutive one-letter words (how a Farnsworth word looks when its
+    letter gaps were read as word gaps). Inside a run, gaps that form two clusters (>= ratio_min apart) keep a
+    space above the midpoint; otherwise the whole run is one word. Everything else keeps the model's spaces."""
+    sp = spans_of(lp)
+    chars = [s for s in sp if s[0] != SPACE]
+    if len(chars) < 2:
+        t = "".join(CHARS[c[0]] for c in chars)
+        return t, t, False
+    model_sp, gaps = [], []
+    for i in range(len(chars) - 1):
+        a, b = chars[i][2] + 1, chars[i + 1][1]
+        model_sp.append(any(s[0] == SPACE and a <= s[1] < b for s in sp))
+        gaps.append(longest_up(key, a, b))
+    model = text_of(chars, model_sp)
+    new = list(model_sp)
+    # one-letter word i: spaces on both sides (or the text edge)
+    single = [(i == 0 or model_sp[i - 1]) and (i == len(chars) - 1 or model_sp[i]) for i in range(len(chars))]
+    used, i = False, 0
+    while i < len(chars):
+        if not single[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(chars) and single[j + 1]:
+            j += 1
+        if j - i + 1 >= min_run:                               # characters i..j, gaps i..j-1 inside the run
+            g = np.array(gaps[i:j], float)
+            c = two_means(g) if len(g) >= 2 else None
+            if c is not None and c[1] / c[0] >= ratio_min:
+                cut = np.sqrt(c[0] * c[1])
+                for k in range(i, j):
+                    new[k] = gaps[k] > cut
+            else:
+                for k in range(i, j):
+                    new[k] = False
+            used = True
+        i = j + 1
+    return model, text_of(chars, new), used
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", nargs="+", required=True)
@@ -112,6 +167,7 @@ def main():
     ap.add_argument("--overs", type=int, default=8)
     ap.add_argument("--min-snr", type=float, default=5.0)
     ap.add_argument("--real-stride", type=int, default=10)
+    ap.add_argument("--dump", action="store_true", help="print the real clips a rule changed")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import torch
@@ -138,9 +194,14 @@ def main():
         for name, d in decs.items():
             lp, key = posteriors(d, mag)
             model, adapt, used = respace(lp, key)
+            _, local, used_l = respace_local(lp, key)
             tot[group][name + " model"] += lev(ref, eo.norm(model))
             tot[group][name + " adaptive"] += lev(ref, eo.norm(adapt))
             tot[group][name + " used"] += used
+            tot[group][name + " local"] += lev(ref, eo.norm(local))
+            tot[group][name + " used_l"] += used_l
+            if group.startswith("real") and (used or used_l) and a.dump:
+                print(f"  [{name}] ref {ref!r}\n      model {model!r}\n      global {adapt!r}\n      local  {local!r}")
         tot[group]["overs"] += 1
 
     sel = [i for i, c in enumerate(eb.CONDS) if c.group in a.groups]
@@ -158,12 +219,14 @@ def main():
         pk = dw.spectrum_peaks(x, fs, 400, 1000, 1)
         mag = np.abs(stft_complex(dw.to_tile_rate(x, fs, pk[0][0] if pk else 700.0), WIDE)).astype(np.float32)
         score("real air (cw-morse1 test, padded)", r["text"], mag)
-    lines = [f"# Timing-adaptive word spaces ({a.out})\n", "strict CER: model spacing -> adaptive (overs where it acted)\n",
+    lines = [f"# Timing-adaptive word spaces ({a.out})\n",
+             "strict CER: model spacing -> global rule (overs it acted on) / local rule (overs it acted on)\n",
              "| group | overs | " + " | ".join(decs) + " |", "|---|---|" + "---|" * len(decs)]
     for g in sorted(tot):
         t = tot[g]
         lines.append(f"| {g} | {t['overs']} | " + " | ".join(
-            f"{100 * t[n + ' model'] / t['n']:.2f} -> {100 * t[n + ' adaptive'] / t['n']:.2f} % ({t[n + ' used']})"
+            f"{100 * t[n + ' model'] / t['n']:.2f} -> {100 * t[n + ' adaptive'] / t['n']:.2f} % ({t[n + ' used']}) / "
+            f"{100 * t[n + ' local'] / t['n']:.2f} % ({t[n + ' used_l']})"
             for n in decs) + " |")
     text = "\n".join(lines)
     print(text)
