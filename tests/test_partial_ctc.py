@@ -1,0 +1,45 @@
+"""Partial CTC equals the brute-force sum over the fragment's spans (subnoise.partial_ctc)."""
+import math
+
+import torch
+import torch.nn.functional as F
+
+from subnoise.config import BLANK_INDEX
+from subnoise.partial_ctc import partial_ctc_loss
+
+
+def brute(lp, tgt, wp):
+    T = lp.shape[0]
+    terms = []
+    for a in range(T):
+        for b in range(a, T):
+            n = b - a + 1
+            if n < len(tgt):
+                continue
+            nll = F.ctc_loss(lp[a:b + 1, None], torch.tensor([tgt]), torch.tensor([n]), torch.tensor([len(tgt)]),
+                             blank=BLANK_INDEX, reduction="sum", zero_infinity=False)
+            if math.isfinite(nll.item()):
+                terms.append(-nll + wp * (T - n))
+    return -torch.logsumexp(torch.stack(terms), 0)
+
+
+def test_matches_brute_force():
+    torch.manual_seed(0)
+    for wp in (0.0, -0.3):
+        lp = torch.log_softmax(torch.randn(2, 9, 42, dtype=torch.float64), -1)
+        tg = [[3, 3, 7], [5]]
+        got = partial_ctc_loss(lp, tg, wp, reduction="none")
+        for b in range(2):
+            assert abs(got[b].item() - brute(lp[b], tg[b], wp).item()) < 1e-6
+
+
+def test_gradient_flows_and_call_is_found():
+    torch.manual_seed(1)
+    x = torch.zeros(1, 30, 42, requires_grad=True)
+    opt = torch.optim.Adam([x], lr=0.3)
+    for _ in range(150):
+        loss = partial_ctc_loss(torch.log_softmax(x, -1), [[10, 11, 12]], wild_penalty=-0.5)
+        opt.zero_grad(); loss.backward(); opt.step()
+    am = x.argmax(-1)[0].tolist()
+    out = [c for i, c in enumerate(am) if c != BLANK_INDEX and (i == 0 or c != am[i - 1])]
+    assert out == [10, 11, 12]
