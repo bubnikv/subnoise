@@ -7,11 +7,30 @@ record of 2026-12-25 is docs/SESSION_2026-12-25.md.
 
 ## Where we stand
 
-| cw-morse1 test split (real air, 5,556 clips) | e04 | run8 (d128) | **run16_real** (run8 + real clips) | CWformer |
-|---|---|---|---|---|
-| CER as cut | 7.9 % | 16.4 % | 13.2 % | **4.3 %** |
-| CER padded 1 s | 8.9 % | 7.5 % | **5.6 %** | 6.5 % |
-| callsign copies (multiset matching), padded | 92.8 % | 92.4 % | 93.7 % | 91.7 % |
+| cw-morse1 test split (real air, 5,556 clips) | e04 | run16_real (d128) | q7_m1a (d64 window) | **q7_m1b (d96 streaming, one pass)** | CWformer |
+|---|---|---|---|---|---|
+| CER as cut | 7.9 % | 13.2 % | 12.1 % | 10.2 % | **4.3 %** |
+| CER padded 1 s | 8.9 % | 5.6 % | 5.4 % | **4.7 %** | 6.5 % |
+| callsign copies (multiset matching), padded | 92.8 % | 93.7 % | 94.3 % | **94.9 %** | 91.7 % |
+| CPU (pinned P-core cycles / channel-second) | 2.2-2.5 M | 4.1 M (d128) | 1.4 M | 2.3 M | (large) |
+
+**Update 2026-12-25 evening.**
+- **q7_m1b** (d96 streaming conformer, real clips in training) is the best single model on real air, at e04's
+  CPU. The one-pass streaming decode (as IonoSpotter would run it) is slightly better than windowed (padded 4.9 →
+  4.7 %, calls 94.2 → 94.9 %). With the word gate 0.5 + 3 s its false text is 0 / 0 per hour (as e04);
+  one-pass false text: runs/falsetext/m1b_onepass.
+- **The whole live decoder runs in C**: libdcws (streaming kernel) + libdcwt (`engine/kernel/stream/dcwt.c`,
+  text decoding with word-gap rules and word gate; reference `subnoise/stream_text.py`). Same text as the
+  evaluation's decoding (tested on synthetic and real streams), ~10× less CPU than the PyTorch path.
+  `eval_offair ...@kernel,onepass`.
+- **Ensemble** (`subnoise/ensemble.py`): confidence-based per-over choice q7_m1b / CWformer padded **3.45 %**
+  (singles 4.46 / 5.80 %; text-only choice 5.00 %; oracle 2.11 %).
+- **Multirate conformer** (`--layer-rates 1,2,2,1`): in training, PyTorch streaming and both C kernels (exact);
+  d96 4 layers costs the same as d96 3 layers (5.74 vs 5.72 M instructions / channel-second). Job q7_m1b_mr queued.
+- **Second pass over whole transmissions** with windowed models: no gain (they lose word spaces over contexts far
+  longer than their 12 s training windows; call extraction inside glued tokens recovers only part). The streaming
+  model's replay is running (runs/skimmer/v1_m1b).
+- **Tier-2 labels** (`scripts/ok1hra_consensus.py`): consensus fragments for the harvested windows (~32 % yield).
 
 - **Stage A (real clips in training) adopted**: run16_real vs its simulator-only control run16_sim: test cut 15.4 →
   13.2 %, padded 7.7 → 5.6 %, validation padded 7.8 → 4.5 %; bench −0.01 dB (no loss). Real data is in every pending
@@ -35,10 +54,11 @@ record of 2026-12-25 is docs/SESSION_2026-12-25.md.
 ## Running (local; logs in runs/, gitignored)
 
 - **Queue 7** (`runs/q7_runner.sh`, jobs `runs/q7_jobs.txt` reread before each job, `runs/queue7.log`): done
-  q7_t128s, q7_m1a; running **q7_m1b** (d96 streaming, real data, ~18:00); then wait for the call harvest →
-  **q7_m1a_calls** (OK1HRA call labels, partial CTC), **q7_t256s** (d256 teacher, 250k, ~12-18 h), q7_m1a_empty,
-  q7_m1a_elem, q7_m1a_kd, q7_m1b_kd, q7_tcn, q7_gru, q7_m1b_kd256: ends around Sunday morning. Each finished job gets
-  its standard evaluations; `runs/ok1hra_watch.sh` scores each on OK1HRA v2.
+  q7_t128s, q7_m1a, q7_m1b; running **q7_t256s** (d256 teacher, 250k, ~Sat 06:00; moved ahead of the call-harvest
+  wait at 19:28, the GPU had idled 1.7 h); then q7_m1a_calls (~08:30), q7_m1a_empty, q7_m1a_elem, q7_m1a_kd,
+  q7_m1b_kd, q7_tcn, q7_gru, q7_m1b_kd256, q7_m1b_mr (multirate): ends ~Sun 06:30. Sunday's free slots are filled on
+  Saturday afternoon from the results (second seed of the best M1 variant, narrow-band d96). Each finished job
+  gets its standard evaluations; `runs/ok1hra_watch.sh` scores each on OK1HRA v2.
 - `runs/pin_cores.sh`: training on P-cores 0-9, all other jobs on CPUs 10-15 (+18 % training throughput).
 - OK1HRA tier-1 call harvest (`scripts/ok1hra_harvest.py` → `/mnt/data/subnoise/derived/ok1hra_calls_{w,r}`),
   A3 faded real shards (`cwm1_train_w12_fade`), second-pass replay (`runs/skimmer/v1_20m_1129_full`), confidence
@@ -46,7 +66,8 @@ record of 2026-12-25 is docs/SESSION_2026-12-25.md.
 
 ## Open decisions for the user (Monday)
 
-1. M1: d64 windowed vs d96 streaming (q7_m1a vs q7_m1b, plus the distilled and call-label variants).
+1. M1: d64 windowed vs d96 streaming (q7_m1a vs q7_m1b, plus the distilled, call-label and multirate variants);
+   so far d96 streaming leads on every real-air measure at e04's CPU.
 2. Word gate: 0.6 + 3 s (rule) or 0.5 + 3 s.
 3. Sunday GPU slots: second seeds of winners, narrow-band d96 (attention 1 s / 0.25 s), multirate conformer,
    screening runs at 75k steps.
