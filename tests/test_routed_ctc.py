@@ -3,6 +3,7 @@ import numpy as np
 import torch
 
 from subnoise.config import BLANK_INDEX, CHARS
+from subnoise.contains_ctc import contains_ctc_loss
 from subnoise.partial_ctc import CALL, FULL, partial_ctc_loss, routed_ctc_loss
 from subnoise.real_data import RealPool, mix_batch
 
@@ -30,15 +31,19 @@ def test_mixed_rows_weighting():
     lp = torch.log_softmax(torch.randn(80, 2, 42), -1)
     tg = [_t("CQ TEST"), _t("OK1ABC")]
     targets, tlen = torch.tensor(sum(tg, [])), torch.tensor([len(x) for x in tg])
-    got, lf, lc = routed_ctc_loss(lp, targets, tlen, torch.tensor([FULL, CALL]), CTC, call_weight=2.0)
     l_full = CTC(lp[:, :1], torch.tensor(tg[0]), torch.tensor([80]), torch.tensor([len(tg[0])]))
-    l_call = partial_ctc_loss(lp[:, 1:].transpose(0, 1), [tg[1]], reduction="none")[0] / 6
-    assert torch.allclose(got, (l_full + 2.0 * l_call) / 2, atol=1e-5)
+    for call_loss, f in (("contains", lambda x: contains_ctc_loss(x.double(), [tg[1]], reduction="none")[0].float()),
+                         ("partial", lambda x: partial_ctc_loss(x, [tg[1]], reduction="none")[0])):
+        got, lf, lc = routed_ctc_loss(lp, targets, tlen, torch.tensor([FULL, CALL]), CTC, call_weight=2.0,
+                                      call_loss=call_loss)
+        l_call = f(lp[:, 1:].transpose(0, 1)) / 6
+        assert torch.allclose(got, (l_full + 2.0 * l_call) / 2, atol=1e-4), call_loss
 
 
 def test_call_row_does_not_suppress_other_text():
     """A window holding 'CQ' (frames 10-20) and the call (frames 100-130): plain CTC with the call as the whole
-    target pushes the CQ frames towards blank; partial CTC leaves them almost untouched."""
+    target pushes the CQ frames towards blank; the call loss (contains-CTC, the default) leaves them almost
+    untouched; the first partial CTC graph (edge blanks) also pushes them towards blank."""
     T = 200
     logits = torch.full((T, 1, 42), -4.0)
     logits[:, 0, BLANK_INDEX] = 2.0
@@ -50,12 +55,15 @@ def test_call_row_does_not_suppress_other_text():
         logits[100 + 5 * k, 0, IDX[c]] = 4.0
     tgt = torch.tensor(_t("OK1ABC"))
 
-    def grad(kind):
+    def grad(kind, **kw):
         x = logits.clone().requires_grad_(True)
-        loss, _, _ = routed_ctc_loss(torch.log_softmax(x, -1), tgt, torch.tensor([6]), torch.tensor([kind]), CTC)
+        loss, _, _ = routed_ctc_loss(torch.log_softmax(x, -1), tgt, torch.tensor([6]), torch.tensor([kind]), CTC,
+                                     **kw)
         loss.backward()
         return x.grad[8:22].abs().sum().item()
     assert grad(CALL) < 0.05 * grad(FULL)
+    assert grad(CALL, call_loss="partial") < 0.05 * grad(FULL)
+    assert grad(CALL, call_loss="partial", edge_blanks=True) > 10 * grad(CALL)
 
 
 def _shard(path, n, kind):

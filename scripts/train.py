@@ -139,6 +139,13 @@ def main():
     ap.add_argument("--real-frac", type=float, default=0.25, help="--real-data: share of each batch that is real")
     ap.add_argument("--call-data", default=None,
                     help="shards whose rows may be call-only (kind 1): trained by partial CTC ([*] call [*])")
+    ap.add_argument("--call-loss", choices=("contains", "partial"), default="contains",
+                    help="loss of call-labelled rows: contains = -log P(output contains the call) (normalised; "
+                         "subnoise/contains_ctc.py); partial = partial CTC (q7_m1a_calls: taught the model to print "
+                         "only the call)")
+    ap.add_argument("--pctc-edge-blanks", action="store_true",
+                    help="partial CTC's first graph (blank states before / after the fragment; rewards blanks outside "
+                         "it, see subnoise/partial_ctc.py): only to reproduce q7_m1a_calls")
     ap.add_argument("--call-frac", type=float, default=0.1, help="--call-data: share of each batch")
     ap.add_argument("--call-weight", type=float, default=1.0, help="weight of a call-only row (per character)")
     ap.add_argument("--wild-penalty", type=float, default=0.0, help="partial CTC: log-score per wildcard frame")
@@ -330,7 +337,8 @@ def main():
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
         # full transcriptions: CTC; call-only rows: partial CTC (subnoise.partial_ctc.routed_ctc_loss)
-        loss, loss_full, loss_call = routed_ctc_loss(lp, targets, tlen, kinds, ctc, args.call_weight, args.wild_penalty)
+        loss, loss_full, loss_call = routed_ctc_loss(lp, targets, tlen, kinds, ctc, args.call_weight, args.wild_penalty,
+                                                     args.pctc_edge_blanks, args.call_loss)
         loss_ctc = (loss_full if loss_full is not None else loss).detach()   # logged 'ctc': full rows only
         if teacher is not None:
             tau = args.kd_temp
