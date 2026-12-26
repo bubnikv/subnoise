@@ -51,8 +51,13 @@ def ts(s: str) -> float:
 
 def read_spots(path: Path, t0: float, t1: float, spotter_prefix: str | None = None):
     out = []
+    # ISO UTC stamps compare as strings: lines outside [t0, t1] are skipped before the regex and strptime
+    lo = datetime.fromtimestamp(np.floor(t0), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    hi = datetime.fromtimestamp(np.ceil(t1), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     with open(path, errors="ignore") as f:
         for line in f:
+            if not lo <= line[:20] <= hi:
+                continue
             m = SPOT_RE.match(line)
             if not m:
                 continue
