@@ -15,14 +15,31 @@ class RealPool:
     int8 + offsets). `norm` is the shards' recorded normalisation (shards without the field: "window");
     check(cfg) refuses a model whose input it does not match."""
 
-    def __init__(self, directory: str | Path, seed: int = 0, as_kind: int | None = None):
-        """as_kind: every window gets this label kind (2: unlabeled, distillation only), whatever its shard says."""
+    def __init__(self, directory: str | Path, seed: int = 0, as_kind: int | None = None,
+                 posteriors: str | None = None):
+        """as_kind: every window gets this label kind (2: unlabeled, distillation only), whatever its shard says.
+        posteriors: a tag of scripts/kd_posteriors.py; only shards with <directory>/post-<tag>/<shard> are loaded,
+        and post_idx / post_lp [N, 401, k] hold the teacher's top-k classes and log-probabilities."""
         files = sorted(glob.glob(str(Path(directory) / "*.npz")))
+        self.post_idx = self.post_lp = None
+        self.skipped = 0
+        if posteriors is not None:
+            pdir = Path(directory) / f"post-{posteriors}"
+            have = [f for f in files if (pdir / Path(f).name).exists()]
+            self.skipped = len(files) - len(have)
+            files = have
         if not files:
-            raise FileNotFoundError(f"no .npz shards in {directory}")
-        feats, keys, kms, has, tg, lens, norms, kinds = [], [], [], [], [], [], set(), []
+            raise FileNotFoundError(f"no .npz shards in {directory}" + (f" with posteriors {posteriors}" if posteriors
+                                                                         else ""))
+        feats, keys, kms, has, tg, lens, norms, kinds, pis, plps = [], [], [], [], [], [], set(), [], [], []
         for f in files:
             z = np.load(f)
+            if posteriors is not None:
+                pz = np.load(pdir / Path(f).name)
+                if len(pz["idx"]) != len(z["feats"]):
+                    raise ValueError(f"{f}: {len(z['feats'])} windows, posteriors for {len(pz['idx'])}")
+                pis.append(pz["idx"])
+                plps.append(pz["lp"])
             norms.add(str(z["norm"]) if "norm" in z.files else "window")
             feats.append(z["feats"])
             keys.append(z["key"])
@@ -48,6 +65,9 @@ class RealPool:
         self.targets = np.concatenate(tg)
         self.lens = np.concatenate(lens)
         self.offsets = np.concatenate([[0], np.cumsum(self.lens)])
+        if posteriors is not None:
+            self.post_idx, self.post_lp = np.concatenate(pis), np.concatenate(plps)
+        self.last_idx = None                           # the windows of the latest sample()
         self.rng = np.random.default_rng(seed)
 
     def check(self, cfg) -> None:
@@ -63,6 +83,7 @@ class RealPool:
 
     def sample(self, n: int):
         idx = self.rng.integers(len(self), size=n)
+        self.last_idx = idx
         f = torch.from_numpy(self.feats[idx].astype(np.float32))
         if f.ndim == 3:
             f = f[:, None]                                                      # [n, C, 801, 3]
@@ -109,3 +130,9 @@ def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool, key_mask=None,
         key_mask[keep:end][kd >= 1] = 0.0                                  # call-only / unlabeled: key unknown
         out += [key_t, snr_t]
     return tuple(out) + (key_mask, kinds)
+
+
+def sampled_posteriors(pool: RealPool):
+    """The precomputed teacher targets of the pool's latest sample(): (idx long [n, T, k], lp float32 [n, T, k])."""
+    i = pool.last_idx
+    return (torch.from_numpy(pool.post_idx[i].astype(np.int64)), torch.from_numpy(pool.post_lp[i].astype(np.float32)))

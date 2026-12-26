@@ -21,6 +21,7 @@ from subnoise.config import BLANK_INDEX, FeatureConfig, ModelConfig  # noqa: E40
 from subnoise.data import SyntheticCW, collate, make_fixed_set  # noqa: E402
 from subnoise.decode import cer, greedy_decode  # noqa: E402
 from subnoise.model import NarrowConformer  # noqa: E402
+from subnoise.kd import dense_kd_rows, sparse_kd_rows  # noqa: E402
 from subnoise.partial_ctc import routed_ctc_loss  # noqa: E402
 from subnoise.config import CHARS  # noqa: E402
 from subnoise.eval.quick import QuickBench  # noqa: E402
@@ -139,6 +140,10 @@ def main():
                     help="--teacher: windows (prep_real_clips / harvest shard format) mixed in WITHOUT their text: "
                          "learned from the teacher's posteriors only (unlabeled real air)")
     ap.add_argument("--kd-frac", type=float, default=0.25, help="--kd-data: share of each batch")
+    ap.add_argument("--kd-posteriors", default=None, metavar="TAG",
+                    help="--kd-data: the teacher's precomputed top-k posteriors (scripts/kd_posteriors.py --tag TAG) "
+                         "for those rows instead of an online teacher; --teacher then optional (online KD on the "
+                         "other rows)")
     ap.add_argument("--kd-weight", type=float, default=1.0, help="--teacher: weight of the KL term")
     ap.add_argument("--kd-temp", type=float, default=2.0, help="--teacher: softmax temperature")
     ap.add_argument("--farnsworth-prob", type=float, default=0.0,
@@ -280,11 +285,13 @@ def main():
                             pin_memory=device == "cuda")
     pool, n_real, cpool, n_call, upool, n_unl = None, 0, None, 0, None, 0
     if args.kd_data:
-        if not args.teacher:
-            sys.exit("--kd-data needs --teacher (its rows have no text)")
+        if not args.teacher and not args.kd_posteriors:
+            sys.exit("--kd-data needs --teacher or --kd-posteriors (its rows have no text)")
         from subnoise.partial_ctc import UNLABELED
         from subnoise.real_data import RealPool, mix_batch
-        upool = RealPool(args.kd_data, seed=args.seed + 2, as_kind=UNLABELED)
+        upool = RealPool(args.kd_data, seed=args.seed + 2, as_kind=UNLABELED, posteriors=args.kd_posteriors)
+        if upool.skipped:
+            print(f"--kd-data: {upool.skipped} shards without posteriors {args.kd_posteriors} left out")
         try:
             upool.check(model.cfg if hasattr(model, "cfg") else cfg)
         except ValueError as e:
@@ -349,6 +356,11 @@ def main():
         if upool is not None:      # the rows before the call and real ones
             *batch, key_mask, kinds = mix_batch(batch, upool, n_unl, False, key_mask=key_mask, kinds=kinds,
                                                 end=batch[0].shape[0] - n_real - n_call)
+        post = None
+        if upool is not None and upool.post_idx is not None:
+            from subnoise.real_data import sampled_posteriors
+            u1 = batch[0].shape[0] - n_real - n_call
+            post = (u1 - n_unl, u1) + tuple(t_.to(device, non_blocking=True) for t_ in sampled_posteriors(upool))
         feats, targets, tlen, snr = batch[:4]
         ds.difficulty = min(1.0, 0.2 + 0.8 * step / max(args.curriculum_steps, 1))
         feats = feats.to(device, non_blocking=True)
@@ -373,11 +385,21 @@ def main():
         loss, loss_full, loss_call = routed_ctc_loss(lp, targets, tlen, kinds, ctc, args.call_weight, args.wild_penalty,
                                                      args.pctc_edge_blanks, args.call_loss)
         loss_ctc = (loss_full if loss_full is not None else loss).detach()   # logged 'ctc': full rows only
-        if teacher is not None:
+        if teacher is not None or post is not None:
+            # rows with a teacher target: all (online teacher), the unlabeled rows' precomputed posteriors replace
+            # the online teacher there (or are the only target)
             tau = args.kd_temp
-            s_log = F.log_softmax(lp / tau, dim=-1)                       # [T, B, C]
-            t_prob = F.softmax(t_lp.float().transpose(0, 1) / tau, dim=-1)
-            loss_kd = (t_prob * (torch.log(t_prob.clamp(min=1e-8)) - s_log)).sum(-1).mean() * tau * tau
+            kd_rows = torch.zeros(lp.shape[1], device=lp.device)
+            kd_on = torch.zeros(lp.shape[1], dtype=torch.bool, device=lp.device)
+            if teacher is not None:
+                kd_rows = dense_kd_rows(lp, t_lp.transpose(0, 1), tau)
+                kd_on[:] = True
+            if post is not None:
+                a_, b_, p_idx, p_lp = post
+                kd_rows = kd_rows.clone()
+                kd_rows[a_:b_] = sparse_kd_rows(lp[:, a_:b_], p_idx, p_lp, tau)
+                kd_on[a_:b_] = True
+            loss_kd = kd_rows[kd_on].mean() * tau * tau
             loss = loss + args.kd_weight * loss_kd
         if elem_ctc is not None:
             from subnoise.model import element_targets
@@ -425,7 +447,7 @@ def main():
         loss_ema = ld if loss_ema is None else 0.98 * loss_ema + 0.02 * ld
         if use_aux:
             parts = {"ctc": loss_ctc}
-            if teacher is not None:
+            if teacher is not None or post is not None:
                 parts["kd"] = loss_kd
             if elem_ctc is not None and ok:
                 parts["elem"] = loss_elem
