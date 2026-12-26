@@ -14,6 +14,13 @@ data, a large full-context teacher, distillation on unlabeled real air; call lab
 - **Built**: precomputed teacher posteriors (`scripts/kd_posteriors.py`, `--kd-posteriors`; top 8 + spread tail,
   no GPU needed) and recorded noise beds (`scripts/ok1hra_noisebed.py`, `--noise-bed`; OK1HRA band noise in place
   of the white floor, calibrated, default scenes byte-identical). Pilots q7_m1b_bed and q7_m1b_unl queued Sunday.
+- **q7_tcn** (causal TCN, 0.5 s look-ahead, 36k parameters): not competitive. cw-morse1 13.7 / 9.7 % (q7_m1b
+  10.4 / 4.9 %), calls padded 84.8 vs 94.2 %, bench 1.4 dB worse than e04 (q7_m1b 1.1 dB better). Dropped as an M1
+  candidate at this size. q7_gru (~8 h at 330 samples/s) moved to the end of the queue as q7_gru_b.
+- **q7_m1b_kd** (online KD from q7_t128s, a teacher worse than the student on real air): padded unchanged, cut
+  worse (12.3 vs 10.4 %, lost last characters). Distil only from a better teacher: q7_m1b_kd256 (q7_t256s) running.
+- Noise beds v1: 10,300 (all bands; ~5 % strongly impulsive: real broadband clicks and short off-centre bursts, no
+  recording artefacts). Watchers extend the unlabeled pool, its posteriors and beds v2 as IQ lands.
 
 ## Where we stand
 
