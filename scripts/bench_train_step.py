@@ -28,6 +28,10 @@ PRESETS = {   # train.py options of the queue's models (and teacher candidates)
     # full-context teacher candidates (no band: every frame sees the whole window)
     "t256f": dict(d_model=256, ff_dim=1024, n_heads=4, n_layers=6, input_norm="running", frontend_norm="batch",
                   pos_enc="rel", in_channels=2),
+    "t256fa": dict(d_model=256, ff_dim=1024, n_heads=4, n_layers=6, input_norm="running", frontend_norm="batch",
+                   pos_enc="abs", in_channels=2),                  # absolute positions: no bias, flash attention
+    "t384fa": dict(d_model=384, ff_dim=1536, n_heads=6, n_layers=8, input_norm="running", frontend_norm="batch",
+                   pos_enc="abs", in_channels=2),
     "t384f": dict(d_model=384, ff_dim=1536, n_heads=6, n_layers=8, input_norm="running", frontend_norm="batch",
                   pos_enc="rel", in_channels=2),
 }
@@ -40,7 +44,7 @@ def run(preset: str, variant: str, steps: int, warm: int):
     from subnoise.config import BLANK_INDEX, ModelConfig
     from subnoise.model import NarrowConformer, use_bf16_layernorm
     parts = set(variant.split("+"))
-    batch = 128 if "b128" in parts else 64
+    batch = 128 if "b128" in parts else 32 if "b32" in parts else 64
     torch.backends.cuda.matmul.allow_tf32 = "tf32" in parts
     torch.backends.cudnn.allow_tf32 = "tf32" in parts
     cfg = ModelConfig(**{**PRESETS[preset], "dropout": 0.0, "aux_heads": True})
@@ -89,7 +93,7 @@ def run(preset: str, variant: str, steps: int, warm: int):
     sps = steps * batch / dt
     return dict(preset=preset, variant=variant, params=sum(p.numel() for p in model.parameters()),
                 sps=sps, mem=torch.cuda.max_memory_allocated() / 2**30, tflops=sps * fl / 1e12, gflop=fl / 1e9,
-                warm_s=t_c, loss=float(loss))
+                warm_s=t_c, loss=float(loss.detach()))
 
 
 def main():
@@ -98,19 +102,28 @@ def main():
     ap.add_argument("--variants", nargs="+", default=["sdpa", "flex"])
     ap.add_argument("--steps", type=int, default=60)
     ap.add_argument("--warm", type=int, default=15)
+    ap.add_argument("--one", nargs=2, metavar=("PRESET", "VARIANT"), help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.one:                                  # a child: one measurement, a JSON line on stdout
+        import json
+        print("RESULT " + json.dumps(run(a.one[0], a.one[1], a.steps, a.warm)), flush=True)
+        return
     print("| preset | variant | params | samples/s | peak GiB | GFLOP/sample (train) | TFLOPS | warm-up s |")
     print("|---|---|---|---|---|---|---|---|")
+    import json
+    import subprocess
     for p in a.preset:
-        for v in a.variants:
-            try:
-                r = run(p, v, a.steps, a.warm)
-                print(f"| {p} | {v} | {r['params'] / 1e6:.2f} M | {r['sps']:.0f} | {r['mem']:.2f} | {r['gflop']:.1f} | "
-                      f"{r['tflops']:.2f} | {r['warm_s']:.0f} |", flush=True)
-            except Exception as e:                  # out of memory, compile failure: report and go on
-                print(f"| {p} | {v} | failed: {type(e).__name__}: {str(e)[:80]} |||||||", flush=True)
-            import torch
-            torch.cuda.empty_cache()
+        for v in a.variants:                   # each in its own process: no shared memory or compile caches
+            r = subprocess.run([sys.executable, "-I", __file__, "--one", p, v, "--steps", str(a.steps), "--warm",
+                                str(a.warm)], capture_output=True, text=True)
+            line = next((ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")), None)
+            if line is None:
+                err = (r.stderr.strip().splitlines() or ["?"])[-1]
+                print(f"| {p} | {v} | failed: {err[:110]} |||||||", flush=True)
+                continue
+            r = json.loads(line[7:])
+            print(f"| {p} | {v} | {r['params'] / 1e6:.2f} M | {r['sps']:.0f} | {r['mem']:.2f} | {r['gflop']:.1f} | "
+                  f"{r['tflops']:.2f} | {r['warm_s']:.0f} |", flush=True)
 
 
 if __name__ == "__main__":
