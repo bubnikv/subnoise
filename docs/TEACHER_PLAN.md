@@ -69,6 +69,11 @@ decoder. Evaluation stays dictionary-free and broad.
   CTC on the teacher's greedy transcript with a confidence gate (`--kd-mode pseudo`, q7_m1b_unlp; ~47 % of the
   pool passes 0.8 with q7_t256s). The pseudo form does not depend on the teacher's emission timing, which a
   full-context teacher may place where a streaming student cannot.
+- Gate calibration (26 Dec, 23:30): q7_t256s on 1,334 cw-morse1 test clips framed as pool windows (12 s, shaped
+  noise padding, running norm). Confidence orders accuracy: CER 98 % under 0.5, 21 % at 0.8-0.9, 6.6 % at 0.9-0.95,
+  2.6-2.8 % above 0.95 (the floor: reference and segmentation noise). Gate 0.8 keeps 97.8 % of these clips at 3.4 %
+  CER, gate 0.9 keeps 95.1 % at 3.0 %. The pool is much harder: of 155,654 windows, 34.7 % pass 0.8, 28.1 % pass
+  0.9 and 19 % pass 0.95. q7_m1b_unlp stays at 0.8 (54k windows); 0.9 is the follow-up if pseudo labels help.
 - Ceiling: a student reaches its teacher at best; the teacher's errors on real air are inherited, so the teacher
   keeps the real labelled data and the strongest settings (full context, size). Its frame posteriors are the
   target, so no beam search or language model is involved.
