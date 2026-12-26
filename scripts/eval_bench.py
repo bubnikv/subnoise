@@ -46,6 +46,14 @@ def render_job(job):
     return ci, seed, S, N, ov.payload, ov.ref, (g[:, :S.shape[-2]] if g is not None else None)
 
 
+_DEC = None   # --decode-workers: the kernel decoder, inherited by the forked decoding workers
+
+
+def _decode_chunk(job):
+    mags, fixed = job
+    return _DEC.decode_many(mags, fixed)
+
+
 def combine(z, g, how):
     """Diversity overs [n_ant, T, 11] -> one [T, 11] for a one-antenna model."""
     if z.ndim == 2:
@@ -112,7 +120,12 @@ def main():
     ap.add_argument("--kernel-blob", default=None, help="a window-kernel blob (e04's) instead of --ckpt / --onnx")
     ap.add_argument("--stream", action="store_true",
                     help="no windows: each over as one stream (stream-ready models; subnoise/streaming.py)")
+    ap.add_argument("--decode-workers", type=int, default=0,
+                    help="--kernel: decode in this many forked processes (0: in the main process). Same numbers; "
+                         "keeps a bench beside training off the GPU without being slower")
     a = ap.parse_args()
+    if a.decode_workers and not (a.kernel or a.kernel_blob):
+        ap.error("--decode-workers needs --kernel or --kernel-blob (the PyTorch path decodes in batches)")
     global SEED_BASE
     SEED_BASE = a.seed_base
 
@@ -128,6 +141,18 @@ def main():
         dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else
                       StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s, word_gate=a.word_gate,
                                 word_gate_ctx_s=a.word_gate_ctx), stream=a.stream)
+    dpool = None
+    if a.decode_workers:
+        global _DEC
+        _DEC = dec
+        dpool = mp.get_context("fork").Pool(a.decode_workers)
+
+    def decode(mags, fixed):
+        if dpool is None:
+            return dec.decode_many(mags, fixed)
+        n = -(-len(mags) // (4 * a.decode_workers))
+        return [h for part in dpool.map(_decode_chunk, [(mags[i:i + n], fixed[i:i + n]) for i in
+                                                         range(0, len(mags), n)]) for h in part]
     tot = collections.defaultdict(lambda: [0, 0, 0])   # (ci, snr) -> [payload chars, errors, full errors]
     t0 = time.time()
     pending = collections.defaultdict(list)
@@ -151,13 +176,15 @@ def main():
                     raise SystemExit("--combine power gives magnitudes: not for a coherent model")
                 mags.append(z if dec.wants_complex else np.abs(z).astype(np.float32))
                 meta.append((snr, pay, ref))
-        for hyp, (snr, pay, ref) in zip(dec.decode_many(mags, [c.fixed_bin] * len(mags)), meta):
+        for hyp, (snr, pay, ref) in zip(decode(mags, [c.fixed_bin] * len(mags)), meta):
             t = tot[(ci, snr)]
             t[0] += len(pay)
             t[1] += payload_errors(pay, hyp)
             t[2] += full_errors(ref, hyp)
         print(f"  {c.group}/{c.label}: done ({time.time() - t0:.0f} s)", file=sys.stderr, flush=True)
     pool.close()
+    if dpool is not None:
+        dpool.close()
 
     out = ROOT / "runs/eval" / f"{a.name}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)

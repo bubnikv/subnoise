@@ -375,21 +375,28 @@ def main():
         scaler.update()
         step += 1
         seen += feats.shape[0]
-        loss_ema = loss.item() if loss_ema is None else 0.98 * loss_ema + 0.02 * loss.item()
+        # Running means of the logged losses stay on the device (no .item() per step: a host sync each step left
+        # the GPU idle while the next batch was prepared, ~18 % at d64); read only when printed.
+        ld = loss.detach().float()
+        loss_ema = ld if loss_ema is None else 0.98 * loss_ema + 0.02 * ld
         if use_aux:
-            parts = {"ctc": loss_ctc.item()}
+            parts = {"ctc": loss_ctc}
             if teacher is not None:
-                parts["kd"] = loss_kd.item()
+                parts["kd"] = loss_kd
             if elem_ctc is not None and ok:
-                parts["elem"] = loss_elem.item()
+                parts["elem"] = loss_elem
             if args.aux_key > 0:
-                parts["key"] = loss_key.item()
+                parts["key"] = loss_key
             if args.aux_snr > 0 and has.any():
-                parts["snr"] = loss_snr.item()
+                parts["snr"] = loss_snr
+            parts = {k: v.detach().float() for k, v in parts.items()}
             aux_ema = {k: v if aux_ema is None or k not in aux_ema else 0.98 * aux_ema[k] + 0.02 * v
                        for k, v in parts.items()}
         if step % 100 == 0:
             dt = time.time() - t0
+            loss_ema = float(loss_ema)
+            if use_aux and aux_ema:
+                aux_ema = {k: float(v) for k, v in aux_ema.items()}
             aux_s = ("  " + " ".join(f"{k} {v:.3f}" for k, v in aux_ema.items())) if use_aux and aux_ema else ""
             print(f"step {step} loss {loss_ema:.3f}{aux_s} diff {ds.difficulty:.2f} lr {lr_at(step):.2e} "
                   f"{seen / dt:.0f} samples/s", flush=True)
