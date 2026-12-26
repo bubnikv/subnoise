@@ -60,6 +60,15 @@ decoder. Evaluation stays dictionary-free and broad.
   synthetic bench and fewer false exchange tokens on noise, but nothing on real air (cw-morse1 cut 12.2 / padded
   5.5 % against 12.1 / 5.4 %). The gain on real air has to come from real windows the student does not already
   have labels for: q7_m1b_unl tests exactly that.
+- q7_m1b_kd (d96 streaming, online KD from q7_t128s): padded CER unchanged (4.9 %), calls padded 95.2 vs 94.2 %,
+  but cut clips worse (12.3 vs 10.4 %; last character wrong or missing in 34 vs 24 % of clips). The teacher was
+  worse than the student on real air (q7_t128s: cut 20.6 %, padded 9.9 %, last character missing in 49 %) and the
+  student took over its weakness. Rule: distil only from a teacher that beats the student on the real-air tests
+  (q7_t256s does: q7_m1b_kd256 is the fair test of online KD).
+- Two forms for the unlabeled rows: frame-level KL to the stored posteriors (`--kd-mode kl`, q7_m1b_unl) and
+  CTC on the teacher's greedy transcript with a confidence gate (`--kd-mode pseudo`, q7_m1b_unlp; ~47 % of the
+  pool passes 0.8 with q7_t256s). The pseudo form does not depend on the teacher's emission timing, which a
+  full-context teacher may place where a streaming student cannot.
 - Ceiling: a student reaches its teacher at best; the teacher's errors on real air are inherited, so the teacher
   keeps the real labelled data and the strongest settings (full context, size). Its frame posteriors are the
   target, so no beam search or language model is involved.

@@ -86,3 +86,16 @@ def test_precompute_and_pool(tmp_path):
     wi, wv = topk_posteriors(want, 4)
     assert torch.equal(idx, wi.long()) or (idx != wi.long()).float().mean() < 0.01   # ties under float16
     assert torch.allclose(lp, wv.float(), atol=1e-2)
+
+
+def test_pseudo_targets():
+    from subnoise.config import BLANK_INDEX as B, CHARS
+    from subnoise.kd import pseudo_targets
+    sp, a, c = CHARS.index(" "), CHARS.index("A"), CHARS.index("C")
+    top1 = torch.tensor([[B, a, a, B, a, sp, sp, B, c, B, sp],       # "AA C" (repeat split by a blank)
+                         [B, B, B, B, B, B, B, B, B, B, B],           # nothing
+                         [sp, c, c, B, B, B, B, B, B, B, B]])         # "C", unsure
+    lp1 = torch.log(torch.tensor([[0.9] * 11, [0.99] * 11, [0.5] * 11]))
+    seqs, keep = pseudo_targets(top1, lp1, B, sp, 0.8)
+    assert seqs[0] == [a, a, sp, c] and seqs[1] == [] and seqs[2] == [c]
+    assert keep.tolist() == [True, False, False]

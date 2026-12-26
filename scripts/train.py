@@ -144,6 +144,12 @@ def main():
                     help="--teacher: windows (prep_real_clips / harvest shard format) mixed in WITHOUT their text: "
                          "learned from the teacher's posteriors only (unlabeled real air)")
     ap.add_argument("--kd-frac", type=float, default=0.25, help="--kd-data: share of each batch")
+    ap.add_argument("--kd-mode", choices=("kl", "pseudo"), default="kl",
+                    help="--kd-posteriors rows: kl = frame-level KL to the stored posteriors (copies the teacher's "
+                         "emission timing); pseudo = CTC on the teacher's greedy transcript (alignment-free)")
+    ap.add_argument("--pseudo-min-conf", type=float, default=0.8,
+                    help="--kd-mode pseudo: a row trains only if its non-blank frames' mean teacher probability "
+                         "reaches this")
     ap.add_argument("--kd-posteriors", default=None, metavar="TAG",
                     help="--kd-data: the teacher's precomputed top-k posteriors (scripts/kd_posteriors.py --tag TAG) "
                          "for those rows instead of an online teacher; --teacher then optional (online KD on the "
@@ -353,6 +359,7 @@ def main():
 
     model.train()
     t0, seen, loss_ema, aux_ema = time.time(), 0, None, None
+    pseudo_kept = pseudo_seen = 0
     best = float("inf")
     for batch in loader:
         if step >= args.steps:
@@ -370,7 +377,23 @@ def main():
         if upool is not None and upool.post_idx is not None:
             from subnoise.real_data import sampled_posteriors
             u1 = batch[0].shape[0] - n_real - n_call
-            post = (u1 - n_unl, u1) + tuple(t_.to(device, non_blocking=True) for t_ in sampled_posteriors(upool))
+            p_idx, p_lp = sampled_posteriors(upool)
+            if args.kd_mode == "pseudo":       # the rows become full-transcription rows with the teacher's text
+                from subnoise.kd import pseudo_targets
+                seqs, keep = pseudo_targets(p_idx[..., 0], p_lp[..., 0], BLANK_INDEX, CHARS.index(" "),
+                                            args.pseudo_min_conf)
+                u0 = u1 - n_unl
+                parts = list(torch.split(batch[1], batch[2].tolist()))
+                for j, (sq, k) in enumerate(zip(seqs, keep.tolist())):
+                    if k:
+                        parts[u0 + j] = torch.tensor(sq, dtype=batch[1].dtype)
+                        kinds[u0 + j] = 0
+                batch[1] = torch.cat(parts)
+                batch[2] = torch.tensor([len(p_) for p_ in parts], dtype=torch.long)
+                pseudo_kept += int(keep.sum())
+                pseudo_seen += len(keep)
+            else:
+                post = (u1 - n_unl, u1) + (p_idx.to(device, non_blocking=True), p_lp.to(device, non_blocking=True))
         feats, targets, tlen, snr = batch[:4]
         ds.difficulty = min(1.0, 0.2 + 0.8 * step / max(args.curriculum_steps, 1))
         feats = feats.to(device, non_blocking=True)
@@ -475,7 +498,8 @@ def main():
                 aux_ema = {k: float(v) for k, v in aux_ema.items()}
             aux_s = ("  " + " ".join(f"{k} {v:.3f}" for k, v in aux_ema.items())) if use_aux and aux_ema else ""
             print(f"step {step} loss {loss_ema:.3f}{aux_s} diff {ds.difficulty:.2f} lr {lr_at(step):.2e} "
-                  f"{seen / dt:.0f} samples/s", flush=True)
+                  f"{seen / dt:.0f} samples/s" + (f" pseudo kept {pseudo_kept / pseudo_seen:.0%}" if pseudo_seen else ""),
+                  flush=True)
         if step % args.eval_every == 0 or step == args.steps:
             c, by = evaluate(model, val, device)
             print(f"[eval] step {step} train-dist CER {c * 100:.2f}%  by SNR500 (10 dB bins): " +

@@ -49,3 +49,28 @@ def topk_posteriors(lp: torch.Tensor, k: int):
     """lp: [B, T, C] log-probabilities (or logits). Returns (idx uint8 [B, T, k], log-probs float16 [B, T, k])."""
     v, i = torch.log_softmax(lp.float(), dim=-1).topk(k, dim=-1)
     return i.to(torch.uint8), v.to(torch.float16)
+
+
+def pseudo_targets(top1: torch.Tensor, lp1: torch.Tensor, blank: int, space: int, min_conf: float):
+    """Alignment-free distillation targets: the teacher's greedy transcript of each row (top-1 class per frame,
+    repeats collapsed, blanks dropped, spaces squeezed and trimmed) and whether it is confident enough to train on.
+    top1: [n, T] long classes; lp1: [n, T] their log-probabilities. A row is kept when its transcript is not empty
+    and the mean probability of its non-blank frames is >= min_conf. Returns (list of target lists, keep [n] bool).
+    Unlike frame-level KL this does not copy the teacher's emission timing, which a full-context teacher is free to
+    place where a streaming student cannot (it sees the future); the confidence gate drops windows it cannot read."""
+    out, keep = [], []
+    t1, p1 = top1.cpu().numpy(), lp1.float().exp().cpu().numpy()
+    for row, pr in zip(t1, p1):
+        seq, prev = [], -1
+        for c in row:
+            if c != prev and c != blank:
+                if not (c == space and (not seq or seq[-1] == space)):
+                    seq.append(int(c))
+            prev = c
+        while seq and seq[-1] == space:
+            seq.pop()
+        nb = row != blank
+        conf = float(pr[nb].mean()) if nb.any() else 0.0
+        out.append(seq)
+        keep.append(bool(seq) and conf >= min_conf)
+    return out, torch.tensor(keep, dtype=torch.bool)
