@@ -67,6 +67,9 @@ def main():
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "none"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--no-compile", action="store_true", help="eager mode (torch.compile is the default)")
+    ap.add_argument("--compile-mode", default=None, choices=("reduce-overhead", "max-autotune-no-cudagraphs"),
+                    help="torch.compile mode (default: its default). reduce-overhead = CUDA graphs: fewer kernel "
+                         "launches per step, same arithmetic; untested here yet")
     ap.add_argument("--ln-fp32", action="store_true",
                     help="LayerNorm in fp32 under autocast (default: bf16, +7 %% speed; eval/export stay fp32)")
     ap.add_argument("--dropout", type=float, default=None, help="model dropout (default: ModelConfig's 0.1)")
@@ -210,7 +213,7 @@ def main():
     # The training step runs a compiled handle (LayerNorm, residual and activation kernels fused; shapes are
     # fixed: batch x duration); evaluation runs `model` itself, whose window lengths vary. Both share the
     # parameters, and checkpoints save `model`'s state dict (no _orig_mod. prefix).
-    train_fwd = model if args.no_compile or device != "cuda" else torch.compile(model)
+    train_fwd = model if args.no_compile or device != "cuda" else torch.compile(model, mode=args.compile_mode)
     # flash attention first: with 4 heads of 16, PyTorch's default pick (memory-efficient) is 14 % slower
     attn_backends = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
     step = 0

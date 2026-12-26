@@ -54,6 +54,15 @@ def _decode_chunk(job):
     return _DEC.decode_many(mags, fixed)
 
 
+def decode_split(dec, dpool, workers, mags, fixed):
+    """dec.decode_many(mags, fixed), in chunks over a forked pool whose workers inherited _DEC = dec (in order)."""
+    if dpool is None:
+        return dec.decode_many(mags, fixed)
+    n = -(-len(mags) // (4 * workers))
+    return [h for part in dpool.map(_decode_chunk, [(mags[i:i + n], fixed[i:i + n]) for i in range(0, len(mags), n)])
+            for h in part]
+
+
 def combine(z, g, how):
     """Diversity overs [n_ant, T, 11] -> one [T, 11] for a one-antenna model."""
     if z.ndim == 2:
@@ -148,11 +157,7 @@ def main():
         dpool = mp.get_context("fork").Pool(a.decode_workers)
 
     def decode(mags, fixed):
-        if dpool is None:
-            return dec.decode_many(mags, fixed)
-        n = -(-len(mags) // (4 * a.decode_workers))
-        return [h for part in dpool.map(_decode_chunk, [(mags[i:i + n], fixed[i:i + n]) for i in
-                                                         range(0, len(mags), n)]) for h in part]
+        return decode_split(dec, dpool, a.decode_workers, mags, fixed)
     tot = collections.defaultdict(lambda: [0, 0, 0])   # (ci, snr) -> [payload chars, errors, full errors]
     t0 = time.time()
     pending = collections.defaultdict(list)
