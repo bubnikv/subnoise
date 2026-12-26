@@ -135,6 +135,10 @@ def main():
                     help="weight of the element CTC head (dit, dah, letter and word gaps; training only; needs --aux-key)")
     ap.add_argument("--teacher", default=None, help="distillation: a checkpoint whose per-frame posteriors the model "
                                                     "also matches (same features and output rate)")
+    ap.add_argument("--kd-data", default=None,
+                    help="--teacher: windows (prep_real_clips / harvest shard format) mixed in WITHOUT their text: "
+                         "learned from the teacher's posteriors only (unlabeled real air)")
+    ap.add_argument("--kd-frac", type=float, default=0.25, help="--kd-data: share of each batch")
     ap.add_argument("--kd-weight", type=float, default=1.0, help="--teacher: weight of the KL term")
     ap.add_argument("--kd-temp", type=float, default=2.0, help="--teacher: softmax temperature")
     ap.add_argument("--farnsworth-prob", type=float, default=0.0,
@@ -274,7 +278,21 @@ def main():
                             num_workers=args.workers, collate_fn=collate,
                             persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None,
                             pin_memory=device == "cuda")
-    pool, n_real, cpool, n_call = None, 0, None, 0
+    pool, n_real, cpool, n_call, upool, n_unl = None, 0, None, 0, None, 0
+    if args.kd_data:
+        if not args.teacher:
+            sys.exit("--kd-data needs --teacher (its rows have no text)")
+        from subnoise.partial_ctc import UNLABELED
+        from subnoise.real_data import RealPool, mix_batch
+        upool = RealPool(args.kd_data, seed=args.seed + 2, as_kind=UNLABELED)
+        try:
+            upool.check(model.cfg if hasattr(model, "cfg") else cfg)
+        except ValueError as e:
+            sys.exit(f"--kd-data: {e}")
+        n_unl = int(round(args.batch * args.kd_frac))
+        print(f"unlabeled windows (distillation only): {len(upool):,} from {args.kd_data}; {n_unl} rows a batch")
+        if n_unl + int(round(args.batch * args.real_frac if args.real_data else 0)) > args.batch:
+            sys.exit("--kd-frac + --real-frac exceed the batch")
     if args.call_data:
         from subnoise.real_data import RealPool, mix_batch
         cpool = RealPool(args.call_data, seed=args.seed + 1)
@@ -283,7 +301,7 @@ def main():
         except ValueError as e:
             sys.exit(f"--call-data: {e}")
         n_call = int(round(args.batch * args.call_frac))
-        if n_call + int(round(args.batch * args.real_frac if args.real_data else 0)) > args.batch:
+        if n_call + n_unl + int(round(args.batch * args.real_frac if args.real_data else 0)) > args.batch:
             sys.exit("--call-frac + --real-frac exceed the batch")
         print(f"call-labelled windows: {len(cpool):,} ({int((cpool.kind == 1).sum()):,} call-only) from "
               f"{args.call_data}; {n_call} rows a batch, weight {args.call_weight}")
@@ -328,6 +346,9 @@ def main():
         if cpool is not None:      # the rows before the real ones
             *batch, key_mask, kinds = mix_batch(batch, cpool, n_call, False, key_mask=key_mask, kinds=kinds,
                                                 end=batch[0].shape[0] - n_real)
+        if upool is not None:      # the rows before the call and real ones
+            *batch, key_mask, kinds = mix_batch(batch, upool, n_unl, False, key_mask=key_mask, kinds=kinds,
+                                                end=batch[0].shape[0] - n_real - n_call)
         feats, targets, tlen, snr = batch[:4]
         ds.difficulty = min(1.0, 0.2 + 0.8 * step / max(args.curriculum_steps, 1))
         feats = feats.to(device, non_blocking=True)

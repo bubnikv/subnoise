@@ -88,3 +88,27 @@ def test_two_pools_fill_their_rows(tmp_path):
     assert b[0][3:6].mean() == 3 and b[0][6:].mean() == 2 and b[0][:3].abs().sum() == 0
     assert b[2].tolist() == [2, 2, 2, 6, 6, 6, 6, 6]
     assert km[3:6].max() == 0 and km[6:].min() == 1 and km[:3].min() == 1
+
+
+def test_unlabeled_rows_have_no_ctc_term():
+    from subnoise.partial_ctc import UNLABELED
+    torch.manual_seed(2)
+    lp = torch.log_softmax(torch.randn(80, 3, 42), -1)
+    tg = [_t("CQ TEST"), [], _t("OK1ABC")]
+    targets, tlen = torch.tensor(sum(tg, [])), torch.tensor([len(x) for x in tg])
+    got, _, _ = routed_ctc_loss(lp, targets, tlen, torch.tensor([FULL, UNLABELED, FULL]), CTC)
+    ref = CTC(lp[:, [0, 2]], torch.tensor(tg[0] + tg[2]), torch.tensor([80, 80]), torch.tensor([7, 6]))
+    assert torch.allclose(got, ref, atol=1e-5)
+
+
+def test_unlabeled_pool_kind(tmp_path):
+    from subnoise.partial_ctc import UNLABELED
+    (tmp_path / "u").mkdir()
+    _shard(tmp_path / "u" / "a.npz", 4, 1)
+    pool = RealPool(tmp_path / "u", as_kind=UNLABELED)
+    assert (pool.kind == UNLABELED).all()
+    B = 6
+    batch = (torch.zeros(B, 1, 801, 3), torch.tensor(_t("CQ") * B), torch.full((B,), 2), torch.zeros(B),
+             torch.zeros(B, 401), torch.zeros(B, 401))
+    *b, km, kinds = mix_batch(batch, pool, 2, True)
+    assert kinds.tolist() == [0, 0, 0, 0, 2, 2] and km[4:].abs().sum() == 0

@@ -15,7 +15,8 @@ class RealPool:
     int8 + offsets). `norm` is the shards' recorded normalisation (shards without the field: "window");
     check(cfg) refuses a model whose input it does not match."""
 
-    def __init__(self, directory: str | Path, seed: int = 0):
+    def __init__(self, directory: str | Path, seed: int = 0, as_kind: int | None = None):
+        """as_kind: every window gets this label kind (2: unlabeled, distillation only), whatever its shard says."""
         files = sorted(glob.glob(str(Path(directory) / "*.npz")))
         if not files:
             raise FileNotFoundError(f"no .npz shards in {directory}")
@@ -40,7 +41,9 @@ class RealPool:
             raise ValueError(f"{directory}: {self.norm} shards with {self.channels} channels")
         self.key = np.concatenate(keys)
         self.key_mask = np.concatenate(kms)
-        self.kind = np.concatenate(kinds)              # 0 full transcription, 1 call only (partial CTC)
+        self.kind = np.concatenate(kinds)              # 0 full transcription, 1 call only, 2 unlabeled
+        if as_kind is not None:
+            self.kind[:] = as_kind
         self.has_key = np.concatenate(has)
         self.targets = np.concatenate(tg)
         self.lens = np.concatenate(lens)
@@ -103,6 +106,6 @@ def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool, key_mask=None,
         key_t[keep:end] = k
         snr_t[keep:end] = float("nan")
         key_mask[keep:end] = (hk.float()[:, None] * km if real_key else 0.0)   # frames at mark edges masked
-        key_mask[keep:end][kd == 1] = 0.0                                  # call-only rows: key truth unknown
+        key_mask[keep:end][kd >= 1] = 0.0                                  # call-only / unlabeled: key unknown
         out += [key_t, snr_t]
     return tuple(out) + (key_mask, kinds)

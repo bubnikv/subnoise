@@ -78,7 +78,8 @@ def partial_ctc_loss(log_probs: torch.Tensor, targets: list[list[int]], wild_pen
     return loss.mean() if reduction == "mean" else loss.sum() if reduction == "sum" else loss
 
 
-FULL, CALL = 0, 1   # per-row label kinds: a complete transcription / only a fragment (a call) somewhere in it
+FULL, CALL, UNLABELED = 0, 1, 2   # per-row label kinds: a complete transcription / only a fragment (a call) somewhere
+                                  # in it / no text at all (distillation only: no CTC term)
 
 
 def routed_ctc_loss(lp_tbc: torch.Tensor, targets: torch.Tensor, tlen: torch.Tensor, kinds: torch.Tensor | None,
@@ -93,7 +94,7 @@ def routed_ctc_loss(lp_tbc: torch.Tensor, targets: torch.Tensor, tlen: torch.Ten
     length so a row weighs per character like CTCLoss's mean. Combined as (n_full * L_full + call_weight * sum L_call) / (n_full + n_call).
     Returns (loss, L_full or None, mean L_call or None)."""
     T, B, _ = lp_tbc.shape
-    if kinds is None or not bool((kinds == CALL).any()):
+    if kinds is None or bool((kinds == FULL).all()):
         return ctc(lp_tbc, targets, torch.full((B,), T, dtype=torch.long), tlen), None, None
     parts = torch.split(targets, tlen.tolist())
     full = [i for i in range(B) if int(kinds[i]) == FULL]
