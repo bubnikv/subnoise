@@ -3,6 +3,8 @@
 // from a weighted menu without replacement. Part of subnoise.
 #pragma once
 
+#include <memory>
+
 #include <cstdint>
 
 #include "sim.h"
@@ -36,6 +38,11 @@ struct SamplerCfg {
     int feat_norm = 0;                      // FeatureCfg::norm
     int feat_repr = 0;                      // FeatureCfg::repr
     uint32_t allowed = kRenderedImpairments;
+    // recorded noise beds (BatchStream): p_bed of the scenes take beds [n_beds][bed_len] in place of the white
+    // floor; drawn from a separate random stream, so p_bed = 0 leaves every scene byte-identical
+    double p_bed = 0.0;
+    std::shared_ptr<const std::vector<float>> beds;
+    size_t bed_len = 0;
 };
 
 Style random_style(Rng &rng, double wpm_lo, double wpm_hi);

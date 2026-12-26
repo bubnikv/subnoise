@@ -1,6 +1,10 @@
 // bindings.cpp — the _csim Python module (nanobind). Specs come in as plain dicts built by
 // subnoise/sim_cpp.py from subnoise's SceneConfig; arrays go out as numpy arrays. Every entry point
 // releases the GIL while it computes. Part of subnoise.
+#include <cmath>
+#include <memory>
+#include <stdexcept>
+
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
@@ -162,8 +166,15 @@ using F32x2 = nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 NB_MODULE(_csim, m) {
     m.doc() = "subnoise's HF CW simulator in C++ (see csim/src/sim.h)";
 
-    m.def("render", [](nb::dict spec, uint64_t seed, bool keep_audio, int feat_norm) {
-        const Scene sc = scene_from(spec);
+    m.def("render", [](nb::dict spec, uint64_t seed, bool keep_audio, int feat_norm, nb::object bed) {
+        Scene sc = scene_from(spec);
+        F32 bed_arr;
+        if (!bed.is_none()) {                   // one bed for every antenna, n = duration_s * fs samples
+            bed_arr = nb::cast<F32>(bed);
+            if (bed_arr.shape(0) != static_cast<size_t>(std::lround(sc.duration_s * sc.fs)))
+                throw std::invalid_argument("bed must have duration_s * fs samples");
+            sc.bed.assign(static_cast<size_t>(sc.n_ant), bed_arr.data());
+        }
         FeatureCfg f;
         f.norm = feat_norm;
         Rendered r;
@@ -178,6 +189,7 @@ NB_MODULE(_csim, m) {
         const size_t To = static_cast<size_t>(r.out_frames);
         return nb::make_tuple(feats, r.label, audio, to_numpy(std::move(r.key), {To}), to_numpy(std::move(r.snr), {To}));
     }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false, nb::arg("feat_norm") = 0,
+       nb::arg("bed") = nb::none(),
        "spec (dict) -> (features [n_ant, frames, 3], label, audio [n_ant, n] or empty)");
 
     m.def("features", [](F32 audio, int norm, int repr) {
@@ -314,7 +326,8 @@ NB_MODULE(_csim, m) {
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
                             double p_agc, double p_pauses, int feat_norm, double p_short, int feat_repr,
-                            double p_phase, double p_edge, double p_farnsworth, double p_broad) {
+                            double p_phase, double p_edge, double p_farnsworth, double p_broad, nb::object bed,
+                            double p_bed) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -331,13 +344,23 @@ NB_MODULE(_csim, m) {
             cfg.p_edge = p_edge;
             cfg.p_farnsworth = p_farnsworth;
             cfg.p_broad = p_broad;
+            if (!bed.is_none() && p_bed > 0) {        // [n_beds, n] float32: copied, owned by the stream
+                const F32x2 b = nb::cast<F32x2>(bed);
+                const size_t n = static_cast<size_t>(std::lround(duration_s * 3200));
+                if (b.shape(1) != n || b.shape(0) == 0)
+                    throw std::invalid_argument("noise beds must be [n_beds, duration_s * 3200] float32");
+                cfg.beds = std::make_shared<const std::vector<float>>(b.data(), b.data() + b.size());
+                cfg.bed_len = n;
+                cfg.p_bed = p_bed;
+            }
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
            nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0,
            nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0, nb::arg("p_short") = 0.0,
            nb::arg("feat_repr") = 0, nb::arg("p_phase") = 0.0,
-           nb::arg("p_edge") = 0.0, nb::arg("p_farnsworth") = 0.0, nb::arg("p_broad") = 0.0)
+           nb::arg("p_edge") = 0.0, nb::arg("p_farnsworth") = 0.0, nb::arg("p_broad") = 0.0,
+           nb::arg("bed") = nb::none(), nb::arg("p_bed") = 0.0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

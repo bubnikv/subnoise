@@ -121,6 +121,10 @@ def main():
     ap.add_argument("--phase-prob", type=float, default=0.0,
                     help="share of training scenes whose target has phase impairments (keyed oscillator, "
                          "oscillator wander, a frequency step): robustness of the coherent input")
+    ap.add_argument("--noise-bed", default=None,
+                    help="recorded noise beds .npy [n, duration * 3200] (scripts/ok1hra_noisebed.py): real band noise "
+                         "in place of the white floor (C++ simulator only)")
+    ap.add_argument("--noise-bed-prob", type=float, default=0.5, help="--noise-bed: share of scenes on a bed")
     ap.add_argument("--broad-text-prob", type=float, default=0.0,
                     help="share of scenes whose text comes from the broad generator (csim/src/text_broad.cpp: "
                          "structural call signs, ragchew, pile-ups, many contest exchanges, references, EN/DE/CZ "
@@ -259,10 +263,13 @@ def main():
                          feature=feature)
     quick = QuickBench(overs=args.quick_overs)
 
+    if args.noise_bed and args.sim != "cpp":
+        sys.exit("--noise-bed needs --sim cpp")
     if args.sim == "cpp":
         from subnoise import sim_cpp
         if not sim_cpp.available():
             sys.exit("--sim cpp: subnoise._csim is not built (csim/build.sh)")
+        beds = np.load(args.noise_bed, mmap_mode="r") if args.noise_bed else None
         ds = loader = sim_cpp.CppStream(seed=args.seed + step, batch=args.batch, threads=args.workers,
                                         depth=args.depth, duration_s=args.duration, n_ant=args.n_ant,
                                         difficulty=0.2, pin_memory=device == "cuda", p_agc=args.agc_prob,
@@ -270,8 +277,11 @@ def main():
                                         p_short=args.short_prob, feat_repr=args.input_repr,
                                         p_phase=args.phase_prob, p_edge=args.edge_prob,
                                         p_farnsworth=args.farnsworth_prob, p_empty=args.empty_prob,
-                                        p_broad=args.broad_text_prob)
+                                        p_broad=args.broad_text_prob, beds=beds, p_bed=args.noise_bed_prob if
+                                        beds is not None else 0.0)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
+        if beds is not None:
+            print(f"noise beds: {len(beds):,} from {args.noise_bed}, {args.noise_bed_prob:.0%} of the scenes")
     else:
         if args.broad_text_prob:
             sys.exit("--broad-text-prob: the C++ simulator only (--sim cpp)")

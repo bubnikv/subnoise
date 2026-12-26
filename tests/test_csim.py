@@ -284,3 +284,37 @@ def test_broad_text_alphabet_and_default_unchanged():
     b = sim_cpp.CppStream(seed=5, batch=4, threads=1, p_broad=0.0)
     x, y = next(iter(a)), next(iter(b))
     assert all(bool((u == v).all()) or (u.isnan() & v.isnan()).all() for u, v in zip(x, y))
+
+
+def test_noise_beds():
+    """Recorded beds: p_bed = 0 (or no beds) leaves the stream unchanged; p_bed = 1 changes only the floor (the same
+    labels and truth); render() with a bed of zeros keeps only the scene's signals."""
+    import torch
+    from subnoise import sim_cpp
+    from subnoise.sim.channel import ChannelModel
+    from subnoise.sim.scene import SceneConfig, Station
+    if not sim_cpp.available():
+        pytest.skip("subnoise._csim not built")
+    rng = np.random.default_rng(0)
+    beds = rng.standard_normal((5, 38400)).astype(np.float32) * 3
+
+    def first(**kw):
+        return next(iter(sim_cpp.CppStream(seed=9, batch=6, threads=2, **kw)))
+    base, off, on = first(), first(beds=beds, p_bed=0.0), first(beds=beds, p_bed=1.0)
+    assert all(bool((u == v).all()) or (u.isnan() & v.isnan()).all() for u, v in zip(base, off))
+    assert not torch.equal(base[0], on[0])                                  # another floor
+    for i in (1, 2, 3, 4):                                                  # targets, lengths, SNR, key truth
+        assert bool((base[i] == on[i]).all()) or (base[i].isnan() & on[i].isnan()).all()
+    with pytest.raises(Exception):
+        sim_cpp.CppStream(seed=9, batch=2, threads=1, beds=beds[:, :100], p_bed=0.5)
+    cfg = SceneConfig(target=Station(text="TEST", style=KeyerStyle(wpm=25, jitter=0.0), snr_db=10.0,
+                                     channel=ChannelModel("static"), lead_s=0.5),
+                      receiver=ReceiverConfig(filter_low_hz=50, filter_high_hz=1550, agc=False, clip_level=None,
+                                              adc_bits=None))
+    _, _, quiet, _, _ = sim_cpp.render(cfg, 3, keep_audio=True, bed=np.zeros(38400, np.float32))
+    _, _, white, _, _ = sim_cpp.render(cfg, 3, keep_audio=True)
+    f = np.fft.rfftfreq(quiet.shape[1], 1 / 3200)
+    band = (f > 1000) & (f < 1500)
+    q, w = (np.abs(np.fft.rfft(x[0])) ** 2 for x in (quiet, white))
+    tone = (f > 790) & (f < 810)                           # (the receiver normalises the level: ratios only)
+    assert q[band].sum() / q[tone].sum() < 1e-3 * w[band].sum() / w[tone].sum()   # no floor, sidebands only

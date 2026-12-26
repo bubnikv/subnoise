@@ -152,6 +152,9 @@ struct Scene {
     std::vector<Station> qrm;              // other CW stations (fit = false)
     Noise noise;                           // QRN, crackle, power line, carriers, SSB, FSK, radar
     Receiver receiver;
+    // A recorded noise bed per antenna (n samples at fs, scaled to the white floor's density; real band noise
+    // without a keyed line at the centre) in place of the white Gaussian floor; empty: the white floor.
+    std::vector<const float *> bed;        // one per antenna (render) or per antenna drawn (stream)
 };
 
 double snr_to_amplitude(double snr500_db, double fs);

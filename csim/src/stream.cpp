@@ -48,7 +48,15 @@ Batch BatchStream::render_batch(uint64_t index, double difficulty) const {
     for (int i = 0; i < m_batch; i++) {
         const uint64_t scene = index * static_cast<uint64_t>(m_batch) + static_cast<uint64_t>(i);
         Rng rng(mix(m_seed, scene));
-        const Scene sc = random_scene(rng, difficulty, m_cfg);
+        Scene sc = random_scene(rng, difficulty, m_cfg);
+        if (m_cfg.p_bed > 0 && m_cfg.beds && m_cfg.bed_len > 0) {
+            Rng br(mix(m_seed ^ 0x5EEDBED5EEDBED5Eull, scene));
+            if (br.uniform() < m_cfg.p_bed) {
+                const int64_t nb = static_cast<int64_t>(m_cfg.beds->size() / m_cfg.bed_len);
+                for (int a = 0; a < sc.n_ant; a++)
+                    sc.bed.push_back(m_cfg.beds->data() + static_cast<size_t>(br.integers(nb)) * m_cfg.bed_len);
+            }
+        }
         Rendered r = render_scene(sc, mix(m_seed ^ 0xA5A5A5A5A5A5A5A5ull, scene), f, false);
         if (i == 0) {
             b.frames = r.frames;

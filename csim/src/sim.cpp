@@ -759,6 +759,9 @@ Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool 
     std::vector<std::vector<float>> audio(static_cast<size_t>(sc.n_ant), std::vector<float>(n));
     for (auto &ch : audio)
         for (float &v : ch) v = static_cast<float>(rng.normal());
+    for (size_t a = 0; a < sc.bed.size() && a < audio.size(); a++)   // a recorded bed in place of the white floor
+        std::copy(sc.bed[a], sc.bed[a] + n, audio[a].begin());        // (drawn all the same: the rest of the
+                                                                      // scene's randomness stays as without it)
     Rendered r;
     StationTruth truth;
     if (sc.has_target) r.label = render_station(sc.target, sc, rng, audio, &truth);
