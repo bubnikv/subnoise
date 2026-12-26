@@ -24,6 +24,7 @@ for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
     os.environ.setdefault(_v, "2")
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -75,10 +76,43 @@ def quiet_lines(P, nfft, hop, rate, t0_fr, n_fr, guard_hz=75.0, min_db=8.0, acti
     return out
 
 
+def save(path: Path, beds, rows) -> None:
+    """A piece's beds (possibly none) and their sources; the .npy last (it marks the piece done)."""
+    with open(path.with_suffix(".jsonl"), "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+    tmp = path.with_name(path.stem + ".tmp.npy")
+    np.save(tmp, np.stack(beds) if beds else np.zeros((0, N), np.float16))
+    os.replace(tmp, path)
+
+
+def combine(parts: Path, out: Path) -> None:
+    """All parts into one beds file (+ .jsonl), written aside and renamed (a reader keeps the old file)."""
+    files = sorted(f for f in parts.glob("*.npy") if not f.name.endswith(".tmp.npy"))
+    sizes = [np.load(f, mmap_mode="r").shape[0] for f in files]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.stem + ".tmp.npy")
+    arr = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float16, shape=(sum(sizes), N))
+    i = 0
+    with open(out.with_suffix(".jsonl.tmp"), "w") as fh:
+        for f, n in zip(files, sizes):
+            arr[i:i + n] = np.load(f)
+            i += n
+            fh.write(f.with_suffix(".jsonl").read_text())
+    arr.flush()
+    del arr
+    os.replace(tmp, out)
+    os.replace(out.with_suffix(".jsonl.tmp"), out.with_suffix(".jsonl"))
+    print(f"{i} beds from {len(files)} pieces -> {out}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--iq", nargs="+", required=True, help="IQ directories (pieces *.cf32 with .meta)")
     ap.add_argument("--out", required=True, help="beds .npy (float16 [n, 38400])")
+    ap.add_argument("--parts", default=None,
+                    help="resumable: each piece's beds in PARTS/<piece>.npy (+ .jsonl), pieces done are skipped, a "
+                         "piece's draws seeded from its name; --out is then rebuilt from all parts")
     ap.add_argument("--per-piece", type=int, default=300)
     ap.add_argument("--chunks", type=int, default=30, help="12 s stretches per piece, evenly spread")
     ap.add_argument("--seed", type=int, default=0)
@@ -91,7 +125,15 @@ def main():
                     if (Path(str(p) + ".ok").exists() or not Path(str(p) + ".part").exists())
                     and not any(h in p.name for h in HELD_OUT))
     beds, rows = [], []
+    parts = Path(a.parts) if a.parts else None
+    if parts:
+        parts.mkdir(parents=True, exist_ok=True)
     for cf in pieces:
+        if parts:
+            if (parts / (cf.stem + ".npy")).exists():
+                continue
+            rng = np.random.default_rng([a.seed, int(hashlib.sha256(cf.name.encode()).hexdigest()[:12], 16)])
+            beds, rows = [], []
         mt = meta(Path(str(cf) + ".meta"))
         rate = mt["rate"]
         mm = np.memmap(cf, np.complex64, "r")
@@ -118,6 +160,11 @@ def main():
                 rows.append({"piece": cf.name, "t": mt["start"] + s0 + WIN_S, "hz": mt["center"] + f})
                 got += 1
         print(f"{cf.name}: {got} beds", flush=True)
+        if parts:
+            save(parts / (cf.stem + ".npy"), beds, rows)
+    if parts:
+        combine(parts, Path(a.out))
+        return
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.save(out, np.stack(beds))
