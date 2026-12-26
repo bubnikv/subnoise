@@ -67,7 +67,8 @@ decoder. Evaluation stays dictionary-free and broad.
 ## Evaluation (unchanged rules)
 
 cw-morse1 held-out test recordings (cut and padded), the synthetic bench, false text on noise, contest and
-ordinary-day replays of OK1HRA IQ (29 Nov held out; new held-out hours from the ordinary-day sets). No station
+ordinary-day replays of OK1HRA IQ (held out from the unlabeled pool and the noise beds: 29 Nov, the CQ WW
+replay slices, and 17 Oct, the 20 / 30 / 40 m evening session 20:17Z of the October set, the ordinary-day test). No station
 lists or spot policies in decoder comparisons.
 
 ## Schedule (proposal)

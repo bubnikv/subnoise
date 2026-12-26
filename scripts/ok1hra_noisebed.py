@@ -13,7 +13,7 @@ impulsive and non-Gaussian noise, the noise's own fading, signals too weak to se
 
 Scale: the median power of 12.5 Hz cells within +-50 Hz of 800 Hz (robust to whatever is in the bed) is set to that
 of the simulator's unit white floor, so SNR500 keeps its meaning against the bed's typical floor. Stored float16
-[n, 38400] (+ a .jsonl with each bed's source). The held-out evaluation day (29 Nov 2026) is skipped.
+[n, 38400] (+ a .jsonl with each bed's source). The held-out evaluation days (29 Nov and 17 Oct 2026) are skipped.
 Local data (OK1HRA's recordings): local training only, never committed or redistributed.
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 WIN_S, FS = 12.0, 3200
 N = int(WIN_S * FS)
-HELD_OUT = ("-20261129-",)
+HELD_OUT = ("-20261129-", "-20261017-")   # evaluation days: 29 Nov (CQ WW replay slices), 17 Oct (ordinary day)
 
 
 def floor_scale(x: np.ndarray) -> float:

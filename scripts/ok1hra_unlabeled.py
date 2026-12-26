@@ -9,7 +9,8 @@ them (a random lead of 0-3 s before a transmission's start; long transmissions e
 at the line (ok1hra_spots.render, the line refined within +-15 Hz) and turned into the model's tile (the harvest's
 front end). Stretches are sampled evenly over each piece (--chunk-s each), so every hour contributes. Shards as
 the harvest's (kind 2: unlabeled, empty targets). Any sample rate (96 or 384 kHz): the spectrogram is sized from it.
-The held-out evaluation day (29 Nov 2026, the replay slices) is skipped unless --keep-held-out.
+The held-out evaluation days (29 Nov 2026, the replay slices; 17 Oct 2026, the ordinary-day set) are skipped unless
+--keep-held-out.
 Local data (OK1HRA's recordings): local training only, never committed or redistributed.
 """
 from __future__ import annotations
@@ -30,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 WIN_S = 12.0
-HELD_OUT = ("-20261129-",)
+HELD_OUT = ("-20261129-", "-20261017-")   # evaluation days: 29 Nov (CQ WW replay slices), 17 Oct (ordinary day)
 
 
 def spectrogram(iq: np.ndarray, rate: float):
