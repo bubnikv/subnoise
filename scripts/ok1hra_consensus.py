@@ -40,7 +40,12 @@ def main():
     ap.add_argument("--b", default="checkpoints/run16_real/last.pt")
     ap.add_argument("--min-words", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0, help="windows per shard (0: all; for a quick look)")
+    ap.add_argument("--labels-from", default=None,
+                    help="no decoding: copy the labels of an earlier run (its --out) onto the same windows of --src "
+                         "by clip id (e.g. the harvest's running-norm shards, which window-norm decoders cannot read)")
     a = ap.parse_args()
+    if a.labels_from:
+        return copy_labels(a)
     import torch
     torch.set_num_threads(2)
     import decode_wav as dw
@@ -108,6 +113,40 @@ def main():
     print(about)
     (Path(a.out) / "ABOUT.md").write_text(about)
     assert CHARS[CHAR_TO_INDEX[" "]] == " "
+
+
+def copy_labels(a):
+    from subnoise.config import CHAR_TO_INDEX
+    os.makedirs(a.out, exist_ok=True)
+    total = 0
+    for lab in sorted(Path(a.labels_from).glob("*.jsonl")):
+        rows = [json.loads(l) for l in open(lab)]
+        shard = Path(a.src) / lab.with_suffix(".npz").name
+        z = np.load(shard, allow_pickle=False)
+        cid = [str(c) for c in z["clip_id"]]
+        where = {c: i for i, c in enumerate(cid)}
+        lz = np.load(lab.with_suffix(".npz"), allow_pickle=False)
+        want = [str(c) for c in lz["clip_id"]]
+        if len(want) != len(rows) or any(c not in where for c in want):
+            raise ValueError(f"{shard.name}: the labelled windows are not all in --src")
+        k = np.array([where[c] for c in want])
+        tg, off = [], [0]
+        for r in rows:
+            tg.extend(CHAR_TO_INDEX[ch] for ch in r["label"])
+            off.append(len(tg))
+        if not np.array_equal(np.array(tg, np.int8), lz["targets"]):
+            raise ValueError(f"{lab.name}: labels and targets disagree")
+        np.savez(Path(a.out) / shard.name, feats=z["feats"][k], key=z["key"][k], key_mask=z["key_mask"][k],
+                 has_key=z["has_key"][k], targets=lz["targets"], offsets=lz["offsets"], snr=z["snr"][k],
+                 clip_id=np.array(want), norm=z["norm"], kind=np.ones(len(k), np.int8))
+        (Path(a.out) / lab.name).write_text(lab.read_text())
+        total += len(k)
+        print(f"{shard.name}: {len(k)} windows", flush=True)
+    about = (f"# OK1HRA consensus fragments (tier 2), {a.src}\n\nThe labels of {a.labels_from} (see its ABOUT.md) on "
+             f"the same windows of {a.src} (scripts/ok1hra_consensus.py --labels-from): {total} windows, kind 1. "
+             f"OK1HRA's recordings: local only.\n")
+    (Path(a.out) / "ABOUT.md").write_text(about)
+    print(about)
 
 
 if __name__ == "__main__":
