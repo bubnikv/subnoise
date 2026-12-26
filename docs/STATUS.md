@@ -1,9 +1,19 @@
-# Status and next steps (2026-12-26 afternoon)
+# Status and next steps (2026-12-26 evening)
 
 Goal (user): improve decoding as much as possible while staying comparable to DeepCW v2 narrow (e04). Three target
 models (docs/EVALUATION_AND_ROADMAP.md): **M1** IonoSpotter model (e04's CPU or less, better, stream-ready
 posteriors), **M2** DX / contest operator assist, **M3** annotation model (self- / spot-supervised). The full
-record of 2026-12-25 is docs/SESSION_2026-12-25.md.
+record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
+data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
+
+**Evening 26 Dec:**
+- **q7_m1a_kd** (online KD from q7_t256s): synthetic bench −0.24 dB vs q7_m1a, fewer false exchange tokens on noise
+  (1.8 vs 7.2 per hour), but no change on real air (cw-morse1 12.2 / 5.5 % vs 12.1 / 5.4 %).
+- **GPU benchmark (clean)**: full-context d256 x 6 teacher 218 samples/s (20 h for 250k steps); d384 x 8 only at
+  batch 32, 99 samples/s (45 h); FlexAttention / CUDA graphs no help at these sizes (TEACHER_PLAN.md table).
+- **Built**: precomputed teacher posteriors (`scripts/kd_posteriors.py`, `--kd-posteriors`; top 8 + spread tail,
+  no GPU needed) and recorded noise beds (`scripts/ok1hra_noisebed.py`, `--noise-bed`; OK1HRA band noise in place
+  of the white floor, calibrated, default scenes byte-identical). Pilots q7_m1b_bed and q7_m1b_unl queued Sunday.
 
 ## Where we stand
 
