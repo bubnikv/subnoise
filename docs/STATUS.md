@@ -1,4 +1,4 @@
-# Status and next steps (2026-12-26 morning)
+# Status and next steps (2026-12-26 afternoon)
 
 Goal (user): improve decoding as much as possible while staying comparable to DeepCW v2 narrow (e04). Three target
 models (docs/EVALUATION_AND_ROADMAP.md): **M1** IonoSpotter model (e04's CPU or less, better, stream-ready
@@ -13,6 +13,24 @@ record of 2026-12-25 is docs/SESSION_2026-12-25.md.
 | CER padded 1 s | 8.9 % | 5.6 % | 5.4 % | **4.7 %** | 6.5 % |
 | callsign copies (multiset matching), padded | 92.8 % | 93.7 % | 94.3 % | **94.9 %** | 91.7 % |
 | CPU (pinned P-core cycles / channel-second) | 2.2-2.5 M | 4.1 M (d128) | 1.4 M | 2.3 M | (large) |
+
+**Update 2026-12-26 afternoon.**
+- **Why call labels hurt, and the fix.** Partial CTC summed over the call's spans, each with blank edges, so a
+  frame next to the call counted twice (free wildcard + edge blank weighted by P(blank)): the objective rewarded
+  blanks everywhere outside the call, and (edges or not) extra copies of the call, since it is not normalised.
+  q7_m1a_calls printed only the call on harvest windows (shorter output on 2,066 of 2,135). New default for
+  call-labelled rows: **contains-CTC**, -log P(the output contains the call) over all CTC paths
+  (`subnoise/contains_ctc.py`, C fast path, = brute force). Fine-tune A/B from q7_m1a (3,000 steps, 30 % call
+  rows): old loss cw-morse1 padded CER 14.0 %, calls 64 %; contains-CTC 5.2 %, calls 96.0 % (base 4.8 / 95.7 %).
+  Sunday job q7_m1b_cons uses it with the tier-2 labels.
+- **IonoSpotter's 16 ms channel frames are fine**: q7_m1b on an emulated IonoSpotter channel (250 Hz, 20-point DFT,
+  16 ms hop) 4.94 % vs 4.90 % at 15 ms vs 4.88 % on our front end (cw-morse1 test, 1,852 clips;
+  scripts/frontend_hop_check.py). No fine-tune needed at usual speeds; >= 30 WPM not yet measured well.
+- **Spot policy on 120 hours of IonoSpotter's live e04 words** (ordinary days, RBN referee;
+  scripts/words_policy.py): the known-call list does not help outside contests (it comes from contest logs);
+  the current policy is on the frontier there. Contest: the recall point; everyday: the current policy.
+- **Sunday jobs** queued after q7_m1b_mr: q7_m1b_s2 (seed 2), q7_m1b_cons, q7_m1b_empty (empty windows: d64
+  cut 12.1 -> 11.0 %, padded 5.4 -> 5.3 %), q7_m1b_nb (attention 1 s / 0.25 s). q7_m1a_elem was worse (6.0 %).
 
 **Update 2026-12-26 morning.**
 - **Contest replay over 8 slices** (29 Nov, held out; 20 m ×4, 15, 40, 80, 160 m; runs/skimmer/s2_*), scored by
