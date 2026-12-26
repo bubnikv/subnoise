@@ -138,10 +138,36 @@ class ConformerBlock(nn.Module):
         o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=mha.dropout if self.training else 0.0)
         return mha.out_proj(o[:, :, :t].transpose(1, 2).reshape(b, t, d))
 
+    def flex_attention(self, y, pad_mask, band):
+        """The same attention through FlexAttention (training's compiled path, NarrowConformer.use_flex): the band
+        as a block mask (blocks outside it skipped), the relative bias added inside the kernel (no [h, T, T]
+        tensor). band: (left, right) in this block's frames or None (full attention)."""
+        from torch.nn.attention.flex_attention import flex_attention
+        mha = self.self_attn
+        b, t, d = y.shape
+        h = self.n_heads
+        if self.training and mha.dropout > 0:
+            raise ValueError("FlexAttention has no attention dropout: train with --dropout 0")
+        q, k, v = F.linear(y, mha.in_proj_weight, mha.in_proj_bias).view(b, t, 3, h, d // h).permute(2, 0, 3, 1, 4)
+        rel = self.rel_bias if hasattr(self, "rel_bias") else None
+        R = self.rel_max
+
+        def score_mod(score, bi, hi, qi, ki):
+            if rel is None:
+                return score
+            return score + rel[hi, (ki - qi).clamp(-R, R) + R].to(score.dtype)
+        lens = (~pad_mask).sum(1) if pad_mask is not None else None
+        bm = _flex_block_mask(t, band, lens, q.device)
+        o = flex_attention(q, k, v, score_mod=score_mod, block_mask=bm)
+        return mha.out_proj(o.transpose(1, 2).reshape(b, t, d))
+
     def forward(self, x, pad_mask=None, band=None):
-        """band: None (the reference's full attention) or an additive [T, T] mask (0 / -inf) for this block."""
+        """band: None (the reference's full attention), an additive [T, T] mask (0 / -inf) for this block, or
+        ("flex", left, right) / ("flex",) for the FlexAttention path."""
         x = x + 0.5 * self.ffn1(x)
-        if band is None and not hasattr(self, "rel_bias"):
+        if isinstance(band, tuple):
+            y = self.flex_attention(self.attn_norm(x), pad_mask, band[1:] if len(band) == 3 else None)
+        elif band is None and not hasattr(self, "rel_bias"):
             y = self.attn_norm(x).transpose(0, 1)  # MHA is seq-first in the reference
             y, _ = self.self_attn(y, y, y, key_padding_mask=pad_mask, need_weights=False)
             y = y.transpose(0, 1)
@@ -157,6 +183,32 @@ class ConformerBlock(nn.Module):
         x = x + self.conv_module(x, pad_mask)
         x = x + 0.5 * self.ffn2(x)
         return self.final_norm(x)
+
+
+_FLEX_MASKS: dict = {}
+
+
+def _flex_block_mask(t: int, band, lens, device):
+    """FlexAttention block mask: the band (q - left <= k <= q + right) and valid keys (k < lens[b]); cached by
+    shape when there is no padding (training's fixed windows)."""
+    from torch.nn.attention.flex_attention import create_block_mask
+    key = (t, band, str(device))
+    if lens is None and key in _FLEX_MASKS:
+        return _FLEX_MASKS[key]
+    left, right = band if band is not None else (None, None)
+
+    def mask_mod(bi, hi, qi, ki):
+        ok = ki >= 0
+        if band is not None:
+            ok = ok & (ki - qi >= -left) & (ki - qi <= right)
+        if lens is not None:
+            ok = ok & (ki < lens[bi])
+        return ok
+    bm = create_block_mask(mask_mod, B=None if lens is None else lens.shape[0], H=None, Q_LEN=t, KV_LEN=t,
+                           device=device)
+    if lens is None:
+        _FLEX_MASKS[key] = bm
+    return bm
 
 
 class RateBlock(nn.Module):
@@ -396,6 +448,13 @@ class NarrowConformer(nn.Module):
         allowed = (off >= -left) & (off <= right)
         return torch.zeros(t, t, device=device).masked_fill(~allowed, float("-inf"))
 
+    def _band_flex(self, rate: int = 1):
+        """The FlexAttention path's band for a block at `rate`: ("flex", left, right) as _band's, or ("flex",)."""
+        c = self.cfg
+        if c.attn_left <= 0:
+            return ("flex",)
+        return ("flex", -(-c.attn_left // rate), -(-c.attn_right // rate))
+
     @staticmethod
     def output_lengths(in_frames: torch.Tensor) -> torch.Tensor:
         return torch.div(in_frames - 1, 2, rounding_mode="floor") + 1
@@ -425,10 +484,14 @@ class NarrowConformer(nn.Module):
         pad_mask = None
         if out_len is not None:
             pad_mask = pos[None] >= out_len[:, None]
-        band = self._band(t, x.device)
-        for block in self.encoder:
-            r = getattr(block, "rate", 1)
-            x = block(x, pad_mask, band if r == 1 else self._band(-(-t // r), x.device, r))
+        if getattr(self, "use_flex", False) and self.cfg.encoder == "conformer":
+            for block in self.encoder:
+                x = block(x, pad_mask, self._band_flex(getattr(block, "rate", 1)))
+        else:
+            band = self._band(t, x.device)
+            for block in self.encoder:
+                r = getattr(block, "rate", 1)
+                x = block(x, pad_mask, band if r == 1 else self._band(-(-t // r), x.device, r))
         h = self.output_norm(x)
         lp = F.log_softmax(self.classifier(h), dim=-1)
         if return_aux:

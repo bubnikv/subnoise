@@ -268,6 +268,10 @@ NB_MODULE(_csim, m) {
         return to_numpy(std::move(sc), {n, size_t(2)});
     }, "x -> [n, 2] (sin, cos) by the simulator's fast polynomial, for tests");
 
+    m.def("broad_message", [](uint64_t seed, bool short_) {
+        Rng rng(seed);
+        return short_ ? broad_short_message(rng) : broad_message(rng);
+    }, nb::arg("seed"), nb::arg("short_") = false);
     m.def("short_message", [](uint64_t seed) {
         Rng rng(seed);
         return short_message(rng);
@@ -310,7 +314,7 @@ NB_MODULE(_csim, m) {
         .def("__init__", [](BatchStream *self, uint64_t seed, int batch, int threads, int depth, double duration_s,
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
                             double p_agc, double p_pauses, int feat_norm, double p_short, int feat_repr,
-                            double p_phase, double p_edge, double p_farnsworth) {
+                            double p_phase, double p_edge, double p_farnsworth, double p_broad) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -326,13 +330,14 @@ NB_MODULE(_csim, m) {
             cfg.p_phase = p_phase;
             cfg.p_edge = p_edge;
             cfg.p_farnsworth = p_farnsworth;
+            cfg.p_broad = p_broad;
             new (self) BatchStream(cfg, seed, batch, threads, depth, difficulty);
         }, nb::arg("seed"), nb::arg("batch"), nb::arg("threads"), nb::arg("depth") = 8, nb::arg("duration_s") = 12.0,
            nb::arg("n_ant") = 1, nb::arg("snr_lo") = -12.0, nb::arg("snr_hi") = 30.0, nb::arg("p_empty") = 0.04,
            nb::arg("allowed") = kRenderedImpairments, nb::arg("difficulty") = 1.0, nb::arg("p_agc") = 0.0,
            nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0, nb::arg("p_short") = 0.0,
            nb::arg("feat_repr") = 0, nb::arg("p_phase") = 0.0,
-           nb::arg("p_edge") = 0.0, nb::arg("p_farnsworth") = 0.0)
+           nb::arg("p_edge") = 0.0, nb::arg("p_farnsworth") = 0.0, nb::arg("p_broad") = 0.0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

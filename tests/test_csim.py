@@ -267,3 +267,20 @@ def test_pauses_share_in_sampler(p):
     rng = np.random.default_rng(4)
     py = np.mean([random_scene_config(rng, 1.0, p_pauses=p, p_empty=0.0).target.style.pause_prob > 0 for _ in range(2000)])
     assert abs(py - p) < 0.04
+
+
+def test_broad_text_alphabet_and_default_unchanged():
+    """The broad generator writes only the 42-character alphabet; p_broad = 0 draws nothing (default scenes)."""
+    from subnoise import sim_cpp
+    if not sim_cpp.available():
+        pytest.skip("subnoise._csim not built")
+    m = sim_cpp._csim
+    ok = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,./? ")
+    for s in range(3000):
+        for short in (False, True):
+            t = m.broad_message(s, short)
+            assert t.strip() and set(t) <= ok, t
+    a = sim_cpp.CppStream(seed=5, batch=4, threads=1)
+    b = sim_cpp.CppStream(seed=5, batch=4, threads=1, p_broad=0.0)
+    x, y = next(iter(a)), next(iter(b))
+    assert all(bool((u == v).all()) or (u.isnan() & v.isnan()).all() for u, v in zip(x, y))

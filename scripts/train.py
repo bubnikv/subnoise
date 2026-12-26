@@ -67,6 +67,9 @@ def main():
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "none"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--no-compile", action="store_true", help="eager mode (torch.compile is the default)")
+    ap.add_argument("--flex", action="store_true",
+                    help="training step's attention through FlexAttention (band as a block mask, relative bias in "
+                         "the kernel; same arithmetic, tests/test_flex_attention.py); evaluation keeps SDPA")
     ap.add_argument("--compile-mode", default=None, choices=("reduce-overhead", "max-autotune-no-cudagraphs"),
                     help="torch.compile mode (default: its default). reduce-overhead = CUDA graphs: fewer kernel "
                          "launches per step, same arithmetic; untested here yet")
@@ -117,6 +120,10 @@ def main():
     ap.add_argument("--phase-prob", type=float, default=0.0,
                     help="share of training scenes whose target has phase impairments (keyed oscillator, "
                          "oscillator wander, a frequency step): robustness of the coherent input")
+    ap.add_argument("--broad-text-prob", type=float, default=0.0,
+                    help="share of scenes whose text comes from the broad generator (csim/src/text_broad.cpp: "
+                         "structural call signs, ragchew, pile-ups, many contest exchanges, references, EN/DE/CZ "
+                         "words, non-words; no station list); 0 = the scenes of earlier runs")
     ap.add_argument("--short-prob", type=float, default=0.0,
                     help="share of training scenes whose target sends one short message (1-3 exchange pieces) "
                          "placed anywhere in the clip, with noise around it")
@@ -253,9 +260,12 @@ def main():
                                         p_pauses=args.pauses_prob, feat_norm=args.input_norm,
                                         p_short=args.short_prob, feat_repr=args.input_repr,
                                         p_phase=args.phase_prob, p_edge=args.edge_prob,
-                                        p_farnsworth=args.farnsworth_prob, p_empty=args.empty_prob)
+                                        p_farnsworth=args.farnsworth_prob, p_empty=args.empty_prob,
+                                        p_broad=args.broad_text_prob)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
     else:
+        if args.broad_text_prob:
+            sys.exit("--broad-text-prob: the C++ simulator only (--sim cpp)")
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,
                          p_agc=args.agc_prob, p_pauses=args.pauses_prob, feature=feature,
                          p_short=args.short_prob, p_phase=args.phase_prob, p_edge=args.edge_prob,
@@ -323,6 +333,7 @@ def main():
         feats = feats.to(device, non_blocking=True)
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
+        model.use_flex = args.flex and device == "cuda"       # off again below: evaluation runs SDPA
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None and device == "cuda"), \
                 sdpa_kernel(attn_backends):
             if args.aux_elem > 0:
@@ -334,6 +345,7 @@ def main():
             if teacher is not None:
                 with torch.no_grad():
                     t_lp = teacher(feats)
+        model.use_flex = False
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
         # full transcriptions: CTC; call-only rows: partial CTC (subnoise.partial_ctc.routed_ctc_loss)
