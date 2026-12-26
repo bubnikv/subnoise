@@ -1,4 +1,4 @@
-# Status and next steps (2026-12-25 afternoon)
+# Status and next steps (2026-12-26 morning)
 
 Goal (user): improve decoding as much as possible while staying comparable to DeepCW v2 narrow (e04). Three target
 models (docs/EVALUATION_AND_ROADMAP.md): **M1** IonoSpotter model (e04's CPU or less, better, stream-ready
@@ -13,6 +13,33 @@ record of 2026-12-25 is docs/SESSION_2026-12-25.md.
 | CER padded 1 s | 8.9 % | 5.6 % | 5.4 % | **4.7 %** | 6.5 % |
 | callsign copies (multiset matching), padded | 92.8 % | 93.7 % | 94.3 % | **94.9 %** | 91.7 % |
 | CPU (pinned P-core cycles / channel-second) | 2.2-2.5 M | 4.1 M (d128) | 1.4 M | 2.3 M | (large) |
+
+**Update 2026-12-26 morning.**
+- **Contest replay over 8 slices** (29 Nov, held out; 20 m ×4, 15, 40, 80, 160 m; runs/skimmer/s2_*), scored by
+  `scripts/spot_policy.py` on joined text with the same transmission count for every decoder (the replay's own
+  "policy" row counted timed chunks of windowed decoders as extra transmissions, favouring them over one-pass) and
+  refereed by CW Skimmer + RBN **and the CQ WW 2026 public logs** (a spot is on air if its call is in a QSO line
+  within ±1.5 kHz, ±3 min): **e04, run16_real and q7_m1b are level** (CW Skimmer recall on the 4 report slices,
+  current policy: 241 / 253 / 246 of 454; false 552 / 489 / 465 per hour). The M1 finding stands: better on
+  clips, level on contest audio, same CPU.
+- **The spot policy is worth far more than the model.** With a known-call list from the 2005-2025 CQ WW logs
+  (a MASTER.SCP stand-in, nothing from 2026), held out (tune and report slices fixed beforehand,
+  runs/skimmer/s2_split.txt; the two points below picked from the tune frontier, s2_frontier.txt), e04:
+  current 241 recall / 552 false per h / 90 busts; **precision point** (known call 2 transmissions, others 3):
+  231 / 219 / 32; **recall point** (known call 1 transmission + rival suppression, others 4): **375 (83 % of CW
+  Skimmer's calls)** / 1,047 / 190. Same pattern for run16_real and q7_m1b. IonoSpotter live: 165 / 42 / 8.
+- **Tier-1 call labels hurt** (q7_m1a_calls vs q7_m1a, cw-morse1 test): padded CER 5.4 → 7.1 %, calls 94.3 → 83.3 %;
+  the model drops word spaces and short words ("CQ TEST DE N5 EE" → "CQ TEST DEN5"), worst at high SNR. On contest
+  replay slices it is barely better (policy recall 95 vs 93 of 172 on 20 m). Not used further until the cause is
+  understood; the tier-2 drafts (q7_m1b_calls / q7_m1b_cons in runs/q7_jobs.txt) stay commented out.
+- **Tier-2 labels**: 25,059 consensus fragments (31 % of the harvest; 74 % only call / CQ / TEST, 8 % with 5NN),
+  window and running-norm shards (`ok1hra_cons_{w,r}`).
+- **Training speed**: no host sync per step and the post-job bench on the CPU (C kernels, `--decode-workers`; queue
+  runner v2): d64 jobs ~1,450 → ~1,680 samples/s and no 40-min GPU sharing after each job (~1.7 h per 150k job).
+- **OK1HRA downloads** allowed at any time (owner shapes his uplink): the remaining CQ WW IQ is downloading, 20 m and
+  40 m first.
+- **IonoSpotter integration notes**: docs/IONOSPOTTER_INTEGRATION.md (lifecycle, word events, front-end 16 vs 15 ms
+  hop to measure, ISAs, licences).
 
 **Update 2026-12-25 evening.**
 - **q7_m1b** (d96 streaming conformer, real clips in training) is the best single model on real air, at e04's
