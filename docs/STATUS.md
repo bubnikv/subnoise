@@ -17,8 +17,9 @@ data, a large full-context teacher, distillation on unlabeled real air; call lab
 
 - Both changes beat the seed spread (cut −1.2 to −1.5 points, bench −0.4 dB); padded CER is flat. KD from a
   teacher that is better on real air works (q7_m1b_kd from q7_t128s did not). q7_m1b_mr is 4 layers (2 at half
-  rate) against q7_m1b's 3: 619k vs 439k parameters, about the same CPU (~+4 % multiply-adds per frame, counted;
-  the optimised C kernel does not run rate-2 layers yet, only the scalar reference does). Not a cheaper decoder.
+  rate) against q7_m1b's 3: 619k vs 439k parameters, about the same CPU (~+4 % multiply-adds per frame, estimated;
+  the optimised C kernel does not run rate-2 layers yet, only the scalar reference does). Not a cheaper decoder;
+  the gain may come from the fourth layer, not the rates (a 4-layer full-rate run would tell).
 - Queued their combination, **q7_m1b_mr_kd256**, before q7_gru_b (queue ends ~06:00 Monday).
 
 **Evening 26 Dec:**
