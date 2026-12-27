@@ -79,8 +79,9 @@ typedef struct {
 } dcws_model;
 
 typedef struct {
-    float *kT, *v;                                     /* keys transposed [d][2 capK], values [2 capK][d]: doubled
-                                                          rings, so any window of <= capK keys is contiguous */
+    float *kT, *v;                                     /* keys transposed [d][2 capK]: a doubled ring, so any window
+                                                          of <= capK keys is contiguous; values [capK][d], a single
+                                                          ring (the attention steps back at the wrap) */
     float *x1, *q, *x2, *g;                            /* [capS][d] */
     long nA, nB, nC;
     float *xf, *z;                                     /* rate 2: full-rate inputs, merged frames [capX][d] */
@@ -409,9 +410,9 @@ static void gemm(const lin *L, const float *X, int ldx, int rows, float *Y, int 
 /* ---------------- attention ---------------- */
 
 /* Portable: one head of one query over n contiguous keys (kT rows of stride ks; sc preset to the bias), softmax,
- * values (rows of stride ldv). */
-static void attn_head(const float *q, const float *kT, int ks, const float *V, int ldv, int dh, int n, float *sc,
-                      float *out) {
+ * values (rows of stride ldv; a single ring: row vwrap continues at V - K ldv, K the ring's rows). */
+static void attn_head(const float *q, const float *kT, int ks, const float *V, int ldv, int vwrap, int K, int dh,
+                      int n, float *sc, float *out) {
     for (int i = 0; i < dh; i++) {
         const float qi = q[i], *kr = kT + (size_t)i * ks;
         for (int j = 0; j < n; j++) sc[j] += qi * kr[j];
@@ -422,7 +423,7 @@ static void attn_head(const float *q, const float *kT, int ks, const float *V, i
     float acc[256];
     for (int i = 0; i < dh; i++) acc[i] = 0.f;
     for (int j = 0; j < n; j++) {
-        const float p = sc[j], *v = V + (size_t)j * ldv;
+        const float p = sc[j], *v = V + ((long)j - (j >= vwrap ? K : 0)) * ldv;
         for (int i = 0; i < dh; i++) acc[i] += p * v[i];
     }
     for (int i = 0; i < dh; i++) out[i] = acc[i] * iz;
@@ -433,7 +434,7 @@ static void attn_head(const float *q, const float *kT, int ks, const float *V, i
  * up to 16; keys beyond nU are read but masked). Row r: valid keys [va[r], vb[r]), bias brow[r][j] there.
  * qs [R][dh] scaled; sc [R][nUp] scratch; out rows of stride ldo. */
 INLINE void attn_blk(const int R, const int NV, const float *qs, const float *kT, int ks, const float *V, int ldv,
-                     int nU, int nUp, float *sc, const int *va, const int *vb, const float *const *brow, float *out,
+                     int vwrap, int K, int nU, int nUp, float *sc, const int *va, const int *vb, const float *const *brow, float *out,
                      int ldo) {
     const int dh = 8 * NV;
     for (int jb = 0; jb < nUp; jb += 16) {
@@ -472,6 +473,7 @@ INLINE void attn_blk(const int R, const int NV, const float *qs, const float *kT
         for (int v = 0; v < NV; v++) o[r][v] = V8_ZERO();
     const float *vp = V;
     for (int j = 0; j < nU; j++, vp += ldv) {
+        if (j == vwrap) vp -= (size_t)K * ldv;        /* values: a single ring */
         v8 vv[4];
         for (int v = 0; v < NV; v++) vv[v] = V8_LD(vp + 8 * v);
         for (int r = 0; r < R; r++) {
@@ -485,12 +487,13 @@ INLINE void attn_blk(const int R, const int NV, const float *qs, const float *kT
     }
 }
 
-typedef void (*attn_fn)(const float *, const float *, int, const float *, int, int, int, float *, const int *,
-                        const int *, const float *const *, float *, int);
+typedef void (*attn_fn)(const float *, const float *, int, const float *, int, int, int, int, int, float *,
+                        const int *, const int *, const float *const *, float *, int);
 #define ATTN_INST(R, NV) \
-    static void attn_##R##_##NV(const float *qs, const float *kT, int ks, const float *V, int ldv, int nU, int nUp, \
-                                float *sc, const int *va, const int *vb, const float *const *b, float *o, int ldo) { \
-        attn_blk(R, NV, qs, kT, ks, V, ldv, nU, nUp, sc, va, vb, b, o, ldo); }
+    static void attn_##R##_##NV(const float *qs, const float *kT, int ks, const float *V, int ldv, int vwrap, int K, \
+                                int nU, int nUp, float *sc, const int *va, const int *vb, const float *const *b, \
+                                float *o, int ldo) { \
+        attn_blk(R, NV, qs, kT, ks, V, ldv, vwrap, K, nU, nUp, sc, va, vb, b, o, ldo); }
 ATTN_INST(1, 2) ATTN_INST(2, 2) ATTN_INST(3, 2) ATTN_INST(4, 2) ATTN_INST(5, 2) ATTN_INST(6, 2)
 ATTN_INST(1, 3) ATTN_INST(2, 3) ATTN_INST(3, 3) ATTN_INST(4, 3)
 ATTN_INST(1, 4) ATTN_INST(2, 4) ATTN_INST(3, 4)
@@ -773,7 +776,7 @@ static void attention_frames(const dcws_model *m, const layer_w *L, layer_s *s, 
                     }
                 }
                 ATTN[NV][Rb](w->qs, s->kT + (size_t)h * dh * 2 * K + base, 2 * K, s->v + (size_t)base * d + h * dh, d,
-                             nU, nUp, w->sc, va, vb, brow, att + (tb - t0) * (long)ld + h * dh, ld);
+                             K - base, K, nU, nUp, w->sc, va, vb, brow, att + (tb - t0) * (long)ld + h * dh, ld);
             }
         }
         return;
@@ -793,8 +796,8 @@ static void attention_frames(const dcws_model *m, const layer_w *L, layer_s *s, 
                 w->sc[j] = rel[off];
             }
             for (int i = 0; i < dh; i++) w->qs[i] = q[h * dh + i] * scale;
-            attn_head(w->qs, s->kT + (size_t)h * dh * 2 * K + base, 2 * K, s->v + (size_t)base * d + h * dh, d, dh,
-                      nk, w->sc, o + h * dh);
+            attn_head(w->qs, s->kT + (size_t)h * dh * 2 * K + base, 2 * K, s->v + (size_t)base * d + h * dh, d,
+                      K - base, K, dh, nk, w->sc, o + h * dh);
         }
     }
 }
@@ -876,7 +879,6 @@ static int pass(dcws_chan **ch, int n, work *w) {
                     memcpy(RG(s->q, m->rS, d, t), qkv, d * sizeof(float));
                     idx[i] = (int)rmod(m->rK, t);
                     memcpy(s->v + (size_t)idx[i] * d, qkv + 2 * d, d * sizeof(float));
-                    memcpy(s->v + (size_t)(idx[i] + K) * d, qkv + 2 * d, d * sizeof(float));
                 }
                 /* keys transposed: per dimension a run of the segment's frames (contiguous but for one wrap) */
                 for (int i2 = 0; i2 < d; i2++) {
@@ -1182,7 +1184,7 @@ DCWS_API void dcws_info(const dcws_model *m, int *out) {
 
 /* bytes of state per channel */
 DCWS_API long dcws_state_bytes(const dcws_model *m) {
-    long per_layer = (long)m->rK.cap * 4 * m->d + (long)m->rS.cap * 4 * m->d, mr = 0;
+    long per_layer = (long)m->rK.cap * 3 * m->d + (long)m->rS.cap * 4 * m->d, mr = 0;
     for (int l = 0; l < m->layers; l++) mr += m->L[l].rate == 2 ? (long)m->rX.cap * 2 * m->d : 0;
     return 4 * (per_layer * m->layers + mr + (long)m->rM.cap * m->nf + (long)m->rI.cap * m->in_ch * m->nf +
                 (long)m->rC1.cap * m->c1 * m->f1);
@@ -1203,7 +1205,7 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
     c->S = calloc(m->layers, sizeof(layer_s));
     for (int l = 0; c->S && l < m->layers; l++) {
         c->S[l].kT = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
-        c->S[l].v = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
+        c->S[l].v = calloc((size_t)m->rK.cap * m->d + 32, sizeof(float));
         c->S[l].x1 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
         c->S[l].q = calloc((size_t)m->rS.cap * m->d, sizeof(float));
         c->S[l].x2 = calloc((size_t)m->rS.cap * m->d, sizeof(float));

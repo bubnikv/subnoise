@@ -66,7 +66,7 @@ State 0.96 MB per open channel at d96 (0.64 MB at d64) before the planned halvin
   AArch32 (32-bit Raspberry Pi OS, `-mfpu=neon-vfpv4`), every hot loop vectorised; portable C elsewhere. ARM
   parity checked under qemu (docs/KERNEL_PROFILE.md); speed on devices: the benchmark pack
   (scripts/make_benchpack.py, `sh run.sh` on the target).
-- **Memory.** 0.96 MB per open channel at d96 (halving planned: values without the doubled ring, float16 K/V); at
+- **Memory.** 0.82 MB per open channel at d96 (values in a single ring since 27 Dec; float16 K/V would halve it again, needs a CER check); at
   300 keyed channels ≈ 290 MB now.
 - **Licences (user's decision).** IonoSpotter is GPL-3.0-or-later. dcws.c's SIMD structure follows SDRIAK's kernel
   (GPL-3.0-or-later): compatible. Weights: q7_m1b was trained on our simulator plus cw-morse1 clips (owner-
