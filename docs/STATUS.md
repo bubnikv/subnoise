@@ -1,10 +1,24 @@
-# Status and next steps (2026-12-26 evening)
+# Status and next steps (2026-12-27 morning)
 
 Goal (user): improve decoding as much as possible while staying comparable to DeepCW v2 narrow (e04). Three target
 models (docs/EVALUATION_AND_ROADMAP.md): **M1** IonoSpotter model (e04's CPU or less, better, stream-ready
 posteriors), **M2** DX / contest operator assist, **M3** annotation model (self- / spot-supervised). The full
 record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
 data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
+
+**Morning 27 Dec** (q7_m1b variants, each a single change; q7_m1b_s2 = seed 2, the spread):
+
+| | cut | padded | calls cut / padded | bench vs e04 | false calls / reports per h (noise rec.) |
+|---|---|---|---|---|---|
+| q7_m1b | 10.4 % | 4.9 % | 84.5 / 94.2 % | −1.14 dB | 0.0 / 3.6 |
+| q7_m1b_s2 (seed 2) | 10.7 % | 4.9 % | 85.4 / 95.0 % | −0.95 dB | 0.0 / 1.8 |
+| **q7_m1b_kd256** (online KD, q7_t256s) | **9.1 %** | **4.8 %** | **88.9** / 95.0 % | **−1.57 dB** | 0.0 / 1.8 |
+| **q7_m1b_mr** (layer rates 1,2,2,1) | **9.2 %** | 4.9 % | 87.5 / **95.1 %** | **−1.56 dB** | 0.0 / 3.6 |
+
+- Both changes beat the seed spread (cut −1.2 to −1.5 points, bench −0.4 dB); padded CER is flat. KD from a
+  teacher that is better on real air works (q7_m1b_kd from q7_t128s did not). q7_m1b_mr also halves the middle
+  layers' frame rate (cheaper on CPU).
+- Queued their combination, **q7_m1b_mr_kd256**, before q7_gru_b (queue ends ~06:00 Monday).
 
 **Evening 26 Dec:**
 - **q7_m1a_kd** (online KD from q7_t256s): synthetic bench −0.24 dB vs q7_m1a, fewer false exchange tokens on noise
