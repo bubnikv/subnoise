@@ -35,6 +35,13 @@ paired against q7_m1b (test 1.68 %, validation 2.93 %):
 | q7_t256s (teacher) | −0.39 [−0.51, −0.27] | −0.60 [−0.90, −0.31] |
 | e04 | +1.74 [+1.45, +2.06] | +3.21 [+2.54, +3.90] |
 
+**Unlabeled real air (q7_m1b_unl: KD on 167k unlabeled OK1HRA windows, q7_t256s's stored top-8 posteriors, 25 % of
+each batch):** test padded −0.06 (letters only −0.13 [−0.24, −0.04]), cut −0.99 [−1.25, −0.74]; validation padded
+−0.20 [−0.52, +0.08] (letters −0.26 [−0.54, +0.00]), cut −1.01 [−1.43, −0.63]; bench −1.37 dB (q7_m1b −1.14); false
+characters on noise recordings 18 vs 47 per hour; calls padded 97.0 %. About half of online KD's padded gain, at full
+training speed (1,000 vs 550 samples/s). Queued: q7_m1b_kd256_unl (online KD + the unlabeled rows) in place of
+KD seed 2.
+
 **Noise beds (q7_m1b_bed, OK1HRA band noise under 0.5 of scenes):** decoding neutral everywhere (test padded −0.04,
 validation padded −0.06, letters only within ±0.1, per recording −0.03 / −0.05 / 0.00; cut −0.48 on test, +0.21 on
 validation: seed-level noise), calls padded 97.1 vs 96.2 %, bench −1.24 vs −1.14 dB, and false characters on
