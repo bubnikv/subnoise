@@ -35,6 +35,12 @@ paired against q7_m1b (test 1.68 %, validation 2.93 %):
 | q7_t256s (teacher) | −0.39 [−0.51, −0.27] | −0.60 [−0.90, −0.31] |
 | e04 | +1.74 [+1.45, +2.06] | +3.21 [+2.54, +3.90] |
 
+**Noise beds (q7_m1b_bed, OK1HRA band noise under 0.5 of scenes):** decoding neutral everywhere (test padded −0.04,
+validation padded −0.06, letters only within ±0.1, per recording −0.03 / −0.05 / 0.00; cut −0.48 on test, +0.21 on
+validation: seed-level noise), calls padded 97.1 vs 96.2 %, bench −1.24 vs −1.14 dB, and false characters on
+cw-morse1's own receiver-noise recordings (independent of OK1HRA) 9 vs 47 per hour (0.56 h, small sample, large
+effect). Recommended for the full teacher run and the next students (the screen stays architecture-only).
+
 **Broad text (q7_m1b_broad, 0.5 of scenes):** test split neutral on padded (+0.02), better on cut clips (−1.10
 [−1.43, −0.76]), calls padded 96.8 vs 96.2 %, bench −1.24 vs −1.14 dB, fewer false exchange tokens on noise; but on
 the independent validation recordings padded CER is worse (4.69 vs 4.34 %, +0.35 [+0.02, +0.68]) and cut is

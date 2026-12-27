@@ -92,7 +92,8 @@ lists or spot policies in decoder comparisons.
   student closes about half of the gap to its teacher (teacher −0.46 / −0.75): a better teacher is the lever.
 - q7_m1b_mr's gain did not reproduce on the validation recordings. Broad text (q7_m1b_broad, 0.5) helps on cut
   test clips (−1.10), calls, false text and the bench, but padded CER on the validation recordings is worse (+0.35):
-  not in the teacher screen.
+  not in the teacher screen. Noise beds (q7_m1b_bed, 0.5): decoding neutral on every recording, false characters
+  on independent receiver-noise recordings 47 -> 9 per hour, calls +0.9: for the full teacher run and students.
 - Evaluation: the cw-morse1 front end tuned to the strongest peak copied another station in 2.8 % of test clips
   (~42 % of padded errors); results are now reported tuned to the labelled station as well.
 
