@@ -1,7 +1,9 @@
 #!/bin/sh
 # Build the streaming kernel into engine/kernel/build/ (install by rename):
-#   libdcws.so          optimised, AVX2+FMA (x86-64-v3) or NEON on ARM (AArch64; AArch32 with VFPv4)
-#   libdcws_generic.so  optimised code, portable C GEMM (no SIMD flags)
+#   libdcws.so          optimised: on x86-64 AVX2+FMA or SSE2 picked at load (dcws_dispatch.c; DCWS_ISA=sse forces
+#                       SSE), NEON on ARM (AArch64; AArch32 with VFPv4)
+#   libdcws_sse.so      x86-64: the SSE2 variant alone
+#   libdcws_generic.so  optimised code in portable C (no SIMD: DCWS_NO_SIMD)
 #   libdcws_ref.so      the scalar reference (parity tests)
 #   libdcwt.so          stream-native text decoding of the kernel's output (no fast-math: same text as Python)
 set -eu
@@ -17,8 +19,20 @@ case "$($CC -dumpmachine)" in
   arm*hf*) ISA="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard" ;;   # Pi 2 v1.2 / 3 / 4 / 5 on 32-bit OS
   *) ISA="" ;;
 esac
-$CC -O3 $ISA -ffast-math $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws.c" -lm
-$CC -O3 -ffast-math $F -o "$OUT/libdcws_generic.so.tmp" "$HERE/dcws.c" -lm
+case "$($CC -dumpmachine)" in
+  x86_64*)   # one library for every x86-64 PC: AVX2+FMA and SSE2 variants, picked at load (dcws_dispatch.c)
+    TMP=$(mktemp -d)
+    $CC -O3 -march=x86-64-v3 -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_avx2_ -include "$HERE/dcws_rename.h" \
+        -c "$HERE/dcws.c" -o "$TMP/avx2.o"
+    $CC -O3 -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_sse_ -include "$HERE/dcws_rename.h" \
+        -c "$HERE/dcws.c" -o "$TMP/sse.o"
+    $CC -O2 $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws_dispatch.c" "$TMP/avx2.o" "$TMP/sse.o" -lm
+    $CC -O3 -ffast-math $F -o "$OUT/libdcws_sse.so.tmp" "$HERE/dcws.c" -lm
+    mv "$OUT/libdcws_sse.so.tmp" "$OUT/libdcws_sse.so"
+    rm -r "$TMP" ;;
+  *) $CC -O3 $ISA -ffast-math $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws.c" -lm ;;
+esac
+$CC -O3 -ffast-math -DDCWS_NO_SIMD $F -o "$OUT/libdcws_generic.so.tmp" "$HERE/dcws.c" -lm
 $CC -O2 $F -o "$OUT/libdcws_ref.so.tmp" "$HERE/dcws_ref.c" -lm
 $CC -O2 $F -o "$OUT/libdcwt.so.tmp" "$HERE/dcwt.c" -lm
 for l in libdcws libdcws_generic libdcws_ref libdcwt; do mv "$OUT/$l.so.tmp" "$OUT/$l.so"; done

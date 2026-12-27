@@ -97,4 +97,19 @@ throttling), state per channel, CPU frequencies and temperatures before and afte
 (all cores busy). Here (i5-13400 P-core, loaded machine): d64 0.26, d96 0.46, d128 0.74 ms per channel-second with
 AVX2; portable C 1.27 / 2.40 / 3.68 (an SSE build gains nothing by auto-vectorisation: 2.3 ms at d96).
 NEON (27 Dec): micro-kernels for every row count (the remainder rows were scalar C), a 6 x 8 tile on AArch32
-(16 vector registers) and an FMA fallback (vfmaq_n_f32 is AArch64-only); not yet compiled or run on ARM.
+(16 vector registers) and an FMA fallback (vfmaq_n_f32 is AArch64-only); fastmod without __uint128_t on 32-bit.
+
+## Every ISA vectorised, x86 runtime dispatch (27 Dec)
+
+- One vector layer for all SIMD ISAs: 8-float vectors (AVX2 natively; SSE2 and NEON as two 128-bit registers) for
+  attention, exponentials, SiLU / GLU and softmax sums, which ran as scalar C on ARM; 4-float micro-kernels for the
+  GEMM on NEON and SSE2. The AVX2 macros are the previous intrinsics in the same order: AVX2 outputs are
+  byte-identical to the previous build.
+- x86-64: libdcws.so holds an AVX2+FMA and an SSE2 variant and picks one at load (dcws_dispatch.c,
+  `__builtin_cpu_supports`; `DCWS_ISA=sse` forces SSE2; `dcws_isa()` names the choice). Pre-2013 PCs get SSE2
+  instead of portable C. `DCWS_NO_SIMD` builds portable C (libdcws_generic.so, the parity reference).
+- Speed here (d96, P-core, loaded machine): AVX2 0.44, SSE2 1.05, portable C 1.65 ms per channel-second.
+- Parity: tests/test_kernel_stream.py (31 tests, SSE2 included); cross builds (gcc-aarch64-linux-gnu,
+  gcc-arm-linux-gnueabihf) run under qemu-user against the AVX2 reference outputs of the benchmark pack:
+  AArch64 NEON, AArch32 NEON with VFPv4 FMA and without, all within 2e-6 (top class identical in all 16,010
+  frames). qemu gives correctness only; ARM speed needs the benchmark pack on a device.

@@ -35,19 +35,20 @@ state() {   # frequencies (MHz) and temperatures (C) where readable
 }
 {
   info
-  echo "build: $CC -O3 $ISA -ffast-math ($ISA_NAME) and portable C"
+  echo "build: $CC -O3 $ISA -ffast-math ($ISA_NAME); compiler defaults (baseline: SSE2 on x86-64); portable C"
 } | tee "$REP"
 $CC -O3 $ISA -ffast-math -o dcwsbench dcwsbench.c -lm
-$CC -O3 -ffast-math -o dcwsbench_generic dcwsbench.c -lm
+$CC -O3 -ffast-math -o dcwsbench_baseline dcwsbench.c -lm               # compiler defaults: SSE2 on x86-64
+$CC -O3 -ffast-math -DDCWS_NO_SIMD -o dcwsbench_c dcwsbench.c -lm      # portable C
 MODELS=${MODELS:-$(ls models/*.dcws | sed 's#models/##; s#\.dcws##')}
 REPS=5
 [ "${QUICK:-0}" = 1 ] && { MODELS=d96; REPS=3; }
 state before | tee -a "$REP"
 fail=0
 for m in $MODELS; do
-  for b in dcwsbench dcwsbench_generic; do
+  for b in dcwsbench dcwsbench_baseline dcwsbench_c; do
     for c in 1 16; do
-      [ $b = dcwsbench_generic ] && [ $c = 16 ] && continue
+      [ $b != dcwsbench ] && [ $c = 16 ] && continue
       line=$(./$b models/$m.dcws mags.bin --nch $c --reps $REPS --ref ref/$m.bin 2>&1) || fail=1
       printf '%s %s nch %s: %s\n' "$m" "$b" "$c" "$(echo "$line" | tr '\n' ' ')" | tee -a "$REP"
     done

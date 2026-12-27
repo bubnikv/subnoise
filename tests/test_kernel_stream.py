@@ -10,6 +10,7 @@ from subnoise.config import ModelConfig
 from subnoise.model import NarrowConformer
 
 ROOT = Path(__file__).resolve().parents[1]
+SSE = ["sse"] if (ROOT / "engine/kernel/build/libdcws_sse.so").exists() else []   # x86-64 builds
 ST = dict(in_channels=2, input_norm="running", frontend_norm="batch", pos_enc="rel", attn_left=20, attn_right=5,
           aux_heads=True)
 
@@ -55,13 +56,29 @@ def _check(m, tmp_path, T=333, blocks=(1, 7, 16, 64), lib="opt"):
         assert np.abs(key - key_ref).max() < 1e-3, blk
 
 
-@pytest.mark.parametrize("lib", ["opt", "generic", "ref"])
+@pytest.mark.parametrize("lib", ["opt", "generic", "ref"] + SSE)
 def test_matches_pytorch_d64(tmp_path, lib):
     _check(_model(), tmp_path, lib=lib)
 
 
-def test_matches_pytorch_d96(tmp_path):
-    _check(_model(d_model=96, ff_dim=192), tmp_path, blocks=(16,))
+@pytest.mark.parametrize("lib", ["opt"] + SSE)
+def test_matches_pytorch_d96(tmp_path, lib):
+    _check(_model(d_model=96, ff_dim=192), tmp_path, blocks=(16,), lib=lib)
+
+
+@pytest.mark.skipif(not SSE, reason="x86-64 runtime dispatch only")
+def test_x86_dispatch_picks_and_can_be_forced():
+    """libdcws.so on x86-64 picks AVX2+FMA where the CPU has it, else SSE2; DCWS_ISA=sse forces SSE2."""
+    import os
+    import sys
+    code = ("import ctypes, sys; L = ctypes.CDLL(sys.argv[1]); L.dcws_isa.restype = ctypes.c_char_p; "
+            "print(L.dcws_isa().decode())")
+    lib = str(ROOT / "engine/kernel/build/libdcws.so")
+    run = lambda env: subprocess.run([sys.executable, "-c", code, lib], env=env, capture_output=True,
+                                     text=True, check=True).stdout.strip()
+    has_avx2 = "avx2" in open("/proc/cpuinfo").read() and " fma" in open("/proc/cpuinfo").read()
+    assert run(dict(os.environ)) == ("avx2" if has_avx2 else "sse")
+    assert run(dict(os.environ, DCWS_ISA="sse")) == "sse"
 
 
 def test_short_and_odd_streams(tmp_path):
@@ -153,7 +170,7 @@ def test_binding_runs_under_python_O(tmp_path):
     assert out == ["600", "600"]
 
 
-@pytest.mark.parametrize("lib", ["ref", "opt", "generic"])
+@pytest.mark.parametrize("lib", ["ref", "opt", "generic"] + SSE)
 @pytest.mark.parametrize("T", [333, 334, 401, 1203])
 def test_matches_pytorch_multirate(tmp_path, lib, T):
     m = _model(n_layers=4, layer_rates="1,2,2,1")

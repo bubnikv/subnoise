@@ -1,6 +1,7 @@
 """ctypes binding of the streaming kernel (engine/kernel/stream/build.sh builds it).
 
-libdcws.so: optimised (AVX2+FMA / NEON); libdcws_generic.so: the same code with the portable GEMM;
+libdcws.so: optimised (x86-64: AVX2+FMA or SSE2 picked at load; NEON on ARM); libdcws_sse.so (x86-64): the SSE2
+variant alone; libdcws_generic.so: the same code in portable C;
 libdcws_ref.so: the scalar reference (one channel, features input only).
 """
 from __future__ import annotations
@@ -12,7 +13,8 @@ import numpy as np
 
 BUILD = Path(__file__).resolve().parent.parent / "engine/kernel/build"
 LIB = BUILD / "libdcws.so"
-LIBS = {"opt": BUILD / "libdcws.so", "generic": BUILD / "libdcws_generic.so", "ref": BUILD / "libdcws_ref.so"}
+LIBS = {"opt": BUILD / "libdcws.so", "generic": BUILD / "libdcws_generic.so", "ref": BUILD / "libdcws_ref.so",
+        "sse": BUILD / "libdcws_sse.so"}
 _f = ctypes.POINTER(ctypes.c_float)
 _fp = ctypes.POINTER(_f)
 _l = ctypes.POINTER(ctypes.c_long)

@@ -1,0 +1,88 @@
+/* x86 runtime dispatch for the streaming kernel: one library for every x86-64 PC. dcws.c is compiled twice into
+ * the same library, once for AVX2+FMA (x86-64-v3, Haswell 2013 and later) and once for the x86-64 baseline (SSE2),
+ * each with its public functions renamed (dcws_rename.h); the public dcws_* functions here forward to the variant
+ * the CPU supports, chosen once at load. DCWS_ISA=sse in the environment forces the baseline (tests, comparisons).
+ * Results: AVX2 as libdcws.so built for x86-64-v3; SSE within float rounding of it (tests/test_kernel_stream.py).
+ *
+ *   cc -O3 -march=x86-64-v3 -ffast-math -fPIC -DDCWS_VARIANT=dcws_avx2_ -include dcws_rename.h -c dcws.c -o a.o
+ *   cc -O3 -ffast-math -fPIC -DDCWS_VARIANT=dcws_sse_ -include dcws_rename.h -c dcws.c -o s.o
+ *   cc -O2 -fPIC -shared -o libdcws.so dcws_dispatch.c a.o s.o -lm         (engine/kernel/stream/build.sh)
+ */
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct dcws_model dcws_model;
+typedef struct dcws_chan dcws_chan;
+#define DCWS_API __attribute__((visibility("default")))
+
+#define DCWS_DECL(P)                                                                                                \
+    void P##release_workspace(void);                                                                                \
+    void P##free(dcws_model *m);                                                                                    \
+    dcws_model *P##load(const char *path);                                                                          \
+    void P##info(const dcws_model *m, int *out);                                                                    \
+    long P##state_bytes(const dcws_model *m);                                                                       \
+    dcws_chan *P##open(const dcws_model *m, int mag_input);                                                         \
+    void P##close(dcws_chan *c);                                                                                    \
+    long P##out_capacity(const dcws_chan *c, long frames);                                                          \
+    long P##flush_capacity(const dcws_chan *c);                                                                     \
+    long P##push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,            \
+                       float **key, const long *max_out, long *n_out);                                              \
+    long P##flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out);        \
+    long P##push(dcws_chan *c, const float *in, long frames, float *logp, float *key, long max_out);                \
+    long P##flush(dcws_chan *c, float *logp, float *key, long max_out);
+DCWS_DECL(dcws_avx2_)
+DCWS_DECL(dcws_sse_)
+
+typedef struct {
+    const char *name;
+    void (*release_workspace)(void);
+    void (*free_)(dcws_model *);
+    dcws_model *(*load)(const char *);
+    void (*info)(const dcws_model *, int *);
+    long (*state_bytes)(const dcws_model *);
+    dcws_chan *(*open)(const dcws_model *, int);
+    void (*close)(dcws_chan *);
+    long (*out_capacity)(const dcws_chan *, long);
+    long (*flush_capacity)(const dcws_chan *);
+    long (*push_multi)(dcws_chan **, int, const float *const *, const long *, float **, float **, const long *, long *);
+    long (*flush_multi)(dcws_chan **, int, float **, float **, const long *, long *);
+    long (*push)(dcws_chan *, const float *, long, float *, float *, long);
+    long (*flush)(dcws_chan *, float *, float *, long);
+} dcws_vt;
+
+#define DCWS_VT(P, N) {N, P##release_workspace, P##free, P##load, P##info, P##state_bytes, P##open, P##close,     \
+                       P##out_capacity, P##flush_capacity, P##push_multi, P##flush_multi, P##push, P##flush}
+static const dcws_vt VT_AVX2 = DCWS_VT(dcws_avx2_, "avx2");
+static const dcws_vt VT_SSE = DCWS_VT(dcws_sse_, "sse");
+static const dcws_vt *vt = &VT_SSE;
+
+__attribute__((constructor)) static void dcws_pick(void) {
+    const char *f = getenv("DCWS_ISA");
+    __builtin_cpu_init();
+    if (f && !strcmp(f, "sse")) vt = &VT_SSE;
+    else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) vt = &VT_AVX2;
+}
+
+DCWS_API const char *dcws_isa(void) { return vt->name; }
+DCWS_API void dcws_release_workspace(void) { vt->release_workspace(); }
+DCWS_API void dcws_free(dcws_model *m) { vt->free_(m); }
+DCWS_API dcws_model *dcws_load(const char *path) { return vt->load(path); }
+DCWS_API void dcws_info(const dcws_model *m, int *out) { vt->info(m, out); }
+DCWS_API long dcws_state_bytes(const dcws_model *m) { return vt->state_bytes(m); }
+DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) { return vt->open(m, mag_input); }
+DCWS_API void dcws_close(dcws_chan *c) { vt->close(c); }
+DCWS_API long dcws_out_capacity(const dcws_chan *c, long frames) { return vt->out_capacity(c, frames); }
+DCWS_API long dcws_flush_capacity(const dcws_chan *c) { return vt->flush_capacity(c); }
+DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,
+                              float **key, const long *max_out, long *n_out) {
+    return vt->push_multi(ch, n, in, frames, logp, key, max_out, n_out);
+}
+DCWS_API long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out) {
+    return vt->flush_multi(ch, n, logp, key, max_out, n_out);
+}
+DCWS_API long dcws_push(dcws_chan *c, const float *in, long frames, float *logp, float *key, long max_out) {
+    return vt->push(c, in, frames, logp, key, max_out);
+}
+DCWS_API long dcws_flush(dcws_chan *c, float *logp, float *key, long max_out) {
+    return vt->flush(c, logp, key, max_out);
+}

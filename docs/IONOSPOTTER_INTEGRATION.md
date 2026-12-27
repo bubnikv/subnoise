@@ -62,9 +62,10 @@ State 0.96 MB per open channel at d96 (0.64 MB at d64) before the planned halvin
   short fine-tune on channelizer frames (SDRIAK's port of the channelizer can render them).
 - **Lookahead.** ~2.2 s algorithmic (attention band 0.5 s right + conv, per layer) plus the word gate's up to 3 s
   for isolated words: text 2-5 s behind the air, as v4's.
-- **ISAs.** dcws has AVX2+FMA, NEON and generic; no SSE path (v4 has one: older x86 without AVX2 would run generic,
-  ~3× slower) and no runtime dispatch yet. NEON is built but not yet tested on ARM (Red Pitaya Zynq-7010/7020 is
-  ARMv7: check the NEON v7 build and the per-channel cost there before promising the boards anything).
+- **ISAs.** dcws: AVX2+FMA and SSE2 on x86-64 in one library, picked at load (27 Dec); NEON on AArch64 and on
+  AArch32 (32-bit Raspberry Pi OS, `-mfpu=neon-vfpv4`), every hot loop vectorised; portable C elsewhere. ARM
+  parity checked under qemu (docs/KERNEL_PROFILE.md); speed on devices: the benchmark pack
+  (scripts/make_benchpack.py, `sh run.sh` on the target).
 - **Memory.** 0.96 MB per open channel at d96 (halving planned: values without the doubled ring, float16 K/V); at
   300 keyed channels ≈ 290 MB now.
 - **Licences (user's decision).** IonoSpotter is GPL-3.0-or-later. dcws.c's SIMD structure follows SDRIAK's kernel

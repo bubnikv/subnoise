@@ -5,10 +5,11 @@
  *  - many channels per call (dcws_push_multi): every position-independent step (front-end convolutions as im2col
  *    products, projections, FFNs, q/k/v, GLU, output head) runs as ONE GEMM over the ready frames of all channels;
  *  - GEMM micro-kernels for every row count 1..6, each with enough columns for 8-12 independent FMA chains
- *    (AVX2+FMA; NEON 6x16 on AArch64, 6x8 on AArch32; portable C), so a pass's last rows do not fall back to a latency-bound loop;
+ *    (AVX2+FMA; NEON 6x16 on AArch64, 6x8 on AArch32 and SSE; portable C), so a pass's last rows do not fall back to a latency-bound loop;
  *  - attention in blocks of consecutive queries of one head over their common key window (keys transposed in a
  *    doubled ring: contiguous, no modulo), the relative bias read in place, values accumulated in registers;
- *  - the depthwise convolution vectorised over channels; exponentials by an inline Cephes polynomial (AVX2);
+ *  - the depthwise convolution vectorised over channels; exponentials by an inline Cephes polynomial (8-float
+ *    vectors on every SIMD ISA: AVX2, SSE, NEON);
  *  - the running input normalisation in C (exactly features.running_normalize: q90 level and q20 floor of the
  *    trailing 3 s by selection, recomputed every 8 frames; the first second uses the first second);
  *  - ring indices by Lemire's fastmod (no division); bounded state: each stage takes at most MAXP frames per pass,
@@ -27,15 +28,24 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(DCWS_NO_SIMD)                             /* portable C only (parity reference) */
+#elif defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #define ISA_AVX2 1
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
 #define ISA_NEON 1
+#elif defined(__SSE2__)                                /* every x86-64; 32-bit x86 with -msse2 */
+#include <emmintrin.h>
+#define ISA_SSE 1
+#endif
+#if ISA_AVX2 || ISA_NEON || ISA_SSE
+#define ISA_V8 1
 #endif
 
+#ifndef DCWS_API
 #define DCWS_API __attribute__((visibility("default")))
+#endif
 #define INLINE static inline __attribute__((always_inline))
 #ifndef MAXP
 #define MAXP 16        /* frames per stage per pass */
@@ -104,28 +114,148 @@ INLINE float *RG(float *ring, ring_t r, int w, long t) { return ring + (size_t)r
 
 /* ---------------- exp / sigmoid ---------------- */
 
+/* 8-float vectors on every SIMD ISA: AVX2 natively; SSE and NEON as pairs of 128-bit registers (AArch32: no
+ * FMA instruction for every op, no round-to-nearest conversion; done with the equivalents below). The AVX2 macros are
+ * the intrinsics the kernel used before, in the same order: AVX2 results are unchanged. */
 #if ISA_AVX2
-INLINE __m256 vexp8(__m256 x) {                          /* Cephes expf: ~1 ulp (as SDRIAK's window kernel) */
-    x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
-    x = _mm256_max_ps(x, _mm256_set1_ps(-87.33654f));
-    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
-                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    x = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
-    x = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), x);
-    __m256 y = _mm256_set1_ps(1.9875691500E-4f);
-    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.3981999507E-3f));
-    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(8.3334519073E-3f));
-    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(4.1665795894E-2f));
-    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.6666665459E-1f));
-    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(5.0000001201E-1f));
-    y = _mm256_fmadd_ps(y, _mm256_mul_ps(x, x), _mm256_add_ps(x, _mm256_set1_ps(1.0f)));
-    const __m256i e = _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23);
-    return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(y), e));
+typedef __m256 v8;
+#define V8_LD(p) _mm256_loadu_ps(p)
+#define V8_ST(p, a) _mm256_storeu_ps(p, a)
+#define V8_SET(x) _mm256_set1_ps(x)
+#define V8_BC(p) _mm256_broadcast_ss(p)
+#define V8_ZERO() _mm256_setzero_ps()
+#define V8_ADD(a, b) _mm256_add_ps(a, b)
+#define V8_SUB(a, b) _mm256_sub_ps(a, b)
+#define V8_MUL(a, b) _mm256_mul_ps(a, b)
+#define V8_MIN(a, b) _mm256_min_ps(a, b)
+#define V8_MAX(a, b) _mm256_max_ps(a, b)
+#define V8_FMA(a, b, c) _mm256_fmadd_ps(a, b, c)       /* a b + c */
+#define V8_FNMA(a, b, c) _mm256_fnmadd_ps(a, b, c)     /* c - a b */
+#define V8_RCP(a) _mm256_rcp_ps(a)                     /* ~12 bits */
+#define V8_RNDN(a) _mm256_round_ps(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
+/* y * 2^n for an integral float vector n (exponent field add) */
+#define V8_LDEXP(y, n) _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(y), _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23)))
+INLINE float v8_hsum(v8 a) {
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+    h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    h = _mm_add_ss(h, _mm_movehdup_ps(h));
+    return _mm_cvtss_f32(h);
 }
-INLINE __m256 vsigm8(__m256 x) {                         /* 1 / (1 + e^-x), the division as rcp + Newton */
-    const __m256 d = _mm256_add_ps(_mm256_set1_ps(1.0f), vexp8(_mm256_sub_ps(_mm256_setzero_ps(), x)));
-    const __m256 r = _mm256_rcp_ps(d);
-    return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+#elif ISA_SSE || ISA_NEON
+#if ISA_SSE
+typedef __m128 v4;
+#define V4_LD(p) _mm_loadu_ps(p)
+#define V4_ST(p, a) _mm_storeu_ps(p, a)
+#define V4_SET(x) _mm_set1_ps(x)
+#define V4_ADD(a, b) _mm_add_ps(a, b)
+#define V4_SUB(a, b) _mm_sub_ps(a, b)
+#define V4_MUL(a, b) _mm_mul_ps(a, b)
+#define V4_MIN(a, b) _mm_min_ps(a, b)
+#define V4_MAX(a, b) _mm_max_ps(a, b)
+#define V4_FMA(a, b, c) _mm_add_ps(_mm_mul_ps(a, b), c)
+#define V4_FNMA(a, b, c) _mm_sub_ps(c, _mm_mul_ps(a, b))
+#define V4_FMAS(acc, w, x) _mm_add_ps(acc, _mm_mul_ps(w, _mm_set1_ps(x)))   /* acc + w x (scalar x) */
+#define V4_RCP(a) _mm_rcp_ps(a)
+#define V4_RNDN(a) _mm_cvtepi32_ps(_mm_cvtps_epi32(a))   /* nearest (MXCSR default) */
+#define V4_LDEXP(y, n) _mm_castsi128_ps(_mm_add_epi32(_mm_castps_si128(y), _mm_slli_epi32(_mm_cvtps_epi32(n), 23)))
+INLINE float v4_hsum(v4 a) {
+    a = _mm_add_ps(a, _mm_movehl_ps(a, a));
+    a = _mm_add_ss(a, _mm_shuffle_ps(a, a, 1));
+    return _mm_cvtss_f32(a);
+}
+#else
+typedef float32x4_t v4;
+#define V4_LD(p) vld1q_f32(p)
+#define V4_ST(p, a) vst1q_f32(p, a)
+#define V4_SET(x) vdupq_n_f32(x)
+#define V4_ADD(a, b) vaddq_f32(a, b)
+#define V4_SUB(a, b) vsubq_f32(a, b)
+#define V4_MUL(a, b) vmulq_f32(a, b)
+#define V4_MIN(a, b) vminq_f32(a, b)
+#define V4_MAX(a, b) vmaxq_f32(a, b)
+#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA)
+#define V4_FMA(a, b, c) vfmaq_f32(c, a, b)
+#define V4_FNMA(a, b, c) vfmsq_f32(c, a, b)
+#else
+#define V4_FMA(a, b, c) vmlaq_f32(c, a, b)
+#define V4_FNMA(a, b, c) vmlsq_f32(c, a, b)
+#endif
+#if defined(__aarch64__)
+#define V4_FMAS(acc, w, x) vfmaq_n_f32(acc, w, x)
+#define V4_RNDN(a) vcvtq_f32_s32(vcvtnq_s32_f32(a))
+#define V4_LDEXP(y, n) vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(y), vshlq_n_s32(vcvtnq_s32_f32(n), 23)))
+INLINE float v4_hsum(v4 a) { return vaddvq_f32(a); }
+#else
+#if defined(__ARM_FEATURE_FMA)
+#define V4_FMAS(acc, w, x) vfmaq_f32(acc, w, vdupq_n_f32(x))
+#else
+#define V4_FMAS(acc, w, x) vmlaq_n_f32(acc, w, x)
+#endif
+/* n is integral when it reaches V4_LDEXP (rounded by V4_RNDN), so truncation converts it exactly */
+INLINE v4 v4_rndn(v4 a) {
+    const uint32x4_t neg = vcltq_f32(a, vdupq_n_f32(0.f));
+    const v4 h = vbslq_f32(neg, vdupq_n_f32(-0.5f), vdupq_n_f32(0.5f));
+    return vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(a, h)));
+}
+#define V4_RNDN(a) v4_rndn(a)
+#define V4_LDEXP(y, n) vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(y), vshlq_n_s32(vcvtq_s32_f32(n), 23)))
+INLINE float v4_hsum(v4 a) {
+    const float32x2_t h = vadd_f32(vget_low_f32(a), vget_high_f32(a));
+    return vget_lane_f32(vpadd_f32(h, h), 0);
+}
+#endif
+INLINE v4 v4_rcp(v4 a) { const v4 r = vrecpeq_f32(a); return vmulq_f32(r, vrecpsq_f32(a, r)); }   /* ~16 bits */
+#define V4_RCP(a) v4_rcp(a)
+#endif
+typedef struct { v4 l, h; } v8;
+INLINE v8 v8_mk(v4 l, v4 h) { v8 r; r.l = l; r.h = h; return r; }
+#define V8_LD(p) v8_mk(V4_LD(p), V4_LD((p) + 4))
+#define V8_ST(p, a) do { v8 v8_t_ = (a); V4_ST(p, v8_t_.l); V4_ST((p) + 4, v8_t_.h); } while (0)
+#define V8_SET(x) v8_mk(V4_SET(x), V4_SET(x))
+#define V8_BC(p) V8_SET(*(p))
+#define V8_ZERO() V8_SET(0.f)
+#define V8_OP2(name, OP) INLINE v8 name(v8 a, v8 b) { return v8_mk(OP(a.l, b.l), OP(a.h, b.h)); }
+V8_OP2(v8_add, V4_ADD) V8_OP2(v8_sub, V4_SUB) V8_OP2(v8_mul, V4_MUL) V8_OP2(v8_min, V4_MIN) V8_OP2(v8_max, V4_MAX)
+#define V8_ADD(a, b) v8_add(a, b)
+#define V8_SUB(a, b) v8_sub(a, b)
+#define V8_MUL(a, b) v8_mul(a, b)
+#define V8_MIN(a, b) v8_min(a, b)
+#define V8_MAX(a, b) v8_max(a, b)
+INLINE v8 v8_fma(v8 a, v8 b, v8 c) { return v8_mk(V4_FMA(a.l, b.l, c.l), V4_FMA(a.h, b.h, c.h)); }
+INLINE v8 v8_fnma(v8 a, v8 b, v8 c) { return v8_mk(V4_FNMA(a.l, b.l, c.l), V4_FNMA(a.h, b.h, c.h)); }
+INLINE v8 v8_rcp(v8 a) { return v8_mk(V4_RCP(a.l), V4_RCP(a.h)); }
+INLINE v8 v8_rndn(v8 a) { return v8_mk(V4_RNDN(a.l), V4_RNDN(a.h)); }
+INLINE v8 v8_ldexp(v8 y, v8 n) { return v8_mk(V4_LDEXP(y.l, n.l), V4_LDEXP(y.h, n.h)); }
+#define V8_FMA(a, b, c) v8_fma(a, b, c)
+#define V8_FNMA(a, b, c) v8_fnma(a, b, c)
+#define V8_RCP(a) v8_rcp(a)
+#define V8_RNDN(a) v8_rndn(a)
+#define V8_LDEXP(y, n) v8_ldexp(y, n)
+INLINE float v8_hsum(v8 a) { return v4_hsum(V4_ADD(a.l, a.h)); }
+#endif
+
+/* ---------------- exp / sigmoid ---------------- */
+
+#if ISA_V8
+INLINE v8 vexp8(v8 x) {                                /* Cephes expf: ~1 ulp (as SDRIAK's window kernel) */
+    x = V8_MIN(x, V8_SET(88.0f));
+    x = V8_MAX(x, V8_SET(-87.33654f));
+    const v8 n = V8_RNDN(V8_MUL(x, V8_SET(1.44269504088896341f)));
+    x = V8_FNMA(n, V8_SET(0.693359375f), x);
+    x = V8_FNMA(n, V8_SET(-2.12194440e-4f), x);
+    v8 y = V8_SET(1.9875691500E-4f);
+    y = V8_FMA(y, x, V8_SET(1.3981999507E-3f));
+    y = V8_FMA(y, x, V8_SET(8.3334519073E-3f));
+    y = V8_FMA(y, x, V8_SET(4.1665795894E-2f));
+    y = V8_FMA(y, x, V8_SET(1.6666665459E-1f));
+    y = V8_FMA(y, x, V8_SET(5.0000001201E-1f));
+    y = V8_FMA(y, V8_MUL(x, x), V8_ADD(x, V8_SET(1.0f)));
+    return V8_LDEXP(y, n);
+}
+INLINE v8 vsigm8(v8 x) {                               /* 1 / (1 + e^-x), the division as rcp + Newton */
+    const v8 d = V8_ADD(V8_SET(1.0f), vexp8(V8_SUB(V8_ZERO(), x)));
+    const v8 r = V8_RCP(d);
+    return V8_MUL(r, V8_FNMA(d, r, V8_SET(2.0f)));
 }
 #endif
 
@@ -134,10 +264,10 @@ static inline float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 
 static void silu_n(float *p, int n) {                   /* n a multiple of 8 on AVX2 */
     int i = 0;
-#if ISA_AVX2
+#if ISA_V8
     for (; i + 8 <= n; i += 8) {
-        const __m256 v = _mm256_loadu_ps(p + i);
-        _mm256_storeu_ps(p + i, _mm256_mul_ps(v, vsigm8(v)));
+        const v8 v = V8_LD(p + i);
+        V8_ST(p + i, V8_MUL(v, vsigm8(v)));
     }
 #endif
     for (; i < n; i++) p[i] = silu(p[i]);
@@ -146,8 +276,8 @@ static void silu_n(float *p, int n) {                   /* n a multiple of 8 on 
 /* g = a * sigmoid(b) over n */
 static void glu_n(const float *a, const float *b, float *g, int n) {
     int i = 0;
-#if ISA_AVX2
-    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(g + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), vsigm8(_mm256_loadu_ps(b + i))));
+#if ISA_V8
+    for (; i + 8 <= n; i += 8) V8_ST(g + i, V8_MUL(V8_LD(a + i), vsigm8(V8_LD(b + i))));
 #endif
     for (; i < n; i++) g[i] = a[i] * sigm(b[i]);
 }
@@ -156,18 +286,15 @@ static void glu_n(const float *a, const float *b, float *g, int n) {
 static float exp_sum(float *s, int n, float mx) {
     int j = 0;
     float z = 0.f;
-#if ISA_AVX2
-    __m256 acc = _mm256_setzero_ps();
-    const __m256 m = _mm256_set1_ps(mx);
+#if ISA_V8
+    v8 acc = V8_ZERO();
+    const v8 m = V8_SET(mx);
     for (; j + 8 <= n; j += 8) {
-        const __m256 e = vexp8(_mm256_sub_ps(_mm256_loadu_ps(s + j), m));
-        _mm256_storeu_ps(s + j, e);
-        acc = _mm256_add_ps(acc, e);
+        const v8 e = vexp8(V8_SUB(V8_LD(s + j), m));
+        V8_ST(s + j, e);
+        acc = V8_ADD(acc, e);
     }
-    __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-    h = _mm_add_ps(h, _mm_movehl_ps(h, h));
-    h = _mm_add_ss(h, _mm_movehdup_ps(h));
-    z = _mm_cvtss_f32(h);
+    z = v8_hsum(acc);
 #endif
     for (; j < n; j++) z += (s[j] = expf(s[j] - mx));
     return z;
@@ -209,39 +336,33 @@ ROWS_FN(6, 1) ROWS_FN(5, 1) ROWS_FN(4, 1) ROWS_FN(3, 2) ROWS_FN(2, 2) ROWS_FN(1,
 #ifndef GEMM_PANEL
 #define GEMM_PANEL 32      /* columns per weight panel: k x 32 floats stay in L1 across the row tiles */
 #endif
-#elif ISA_NEON
+#elif ISA_NEON || ISA_SSE
 /* AArch64: 32 vector registers, 6 rows x 16 columns = 24 accumulators. AArch32 (32-bit Raspberry Pi OS, older
  * Android): 16 registers, 6 x 8 = 12. vfmaq_n_f32 exists only on AArch64; AArch32 fuses with vfmaq_f32 where the
  * FPU has VFPv4 (-mfpu=neon-vfpv4) and multiplies-adds unfused otherwise. One or two rows take twice the columns
  * (more independent chains without spilling). */
 #if defined(__aarch64__)
 #define NEON_NV 4
-#define NFMA(a, w, x) vfmaq_n_f32(a, w, x)
-#else
+#else                                                   /* AArch32 and SSE: 16 vector registers */
 #define NEON_NV 2
-#if defined(__ARM_FEATURE_FMA)
-#define NFMA(a, w, x) vfmaq_f32(a, w, vdupq_n_f32(x))
-#else
-#define NFMA(a, w, x) vmlaq_n_f32(a, w, x)
-#endif
 #endif
 /* R rows x 4 NV columns from column j0: R * NV accumulators */
 INLINE void mk_neon(const int R, const int NV, const float *X, int ldx, int k, const float *W, int np,
                     const float *B, float *Y, int ldy, int j0) {
-    float32x4_t acc[6][8];
+    v4 acc[6][8];
     for (int r = 0; r < R; r++)
-        for (int v = 0; v < NV; v++) acc[r][v] = vld1q_f32(B + j0 + 4 * v);
+        for (int v = 0; v < NV; v++) acc[r][v] = V4_LD(B + j0 + 4 * v);
     const float *w = W + j0;
     for (int kk = 0; kk < k; kk++, w += np) {
-        float32x4_t wv[8];
-        for (int v = 0; v < NV; v++) wv[v] = vld1q_f32(w + 4 * v);
+        v4 wv[8];
+        for (int v = 0; v < NV; v++) wv[v] = V4_LD(w + 4 * v);
         for (int r = 0; r < R; r++) {
             const float x = X[(size_t)r * ldx + kk];
-            for (int v = 0; v < NV; v++) acc[r][v] = NFMA(acc[r][v], wv[v], x);
+            for (int v = 0; v < NV; v++) acc[r][v] = V4_FMAS(acc[r][v], wv[v], x);
         }
     }
     for (int r = 0; r < R; r++)
-        for (int v = 0; v < NV; v++) vst1q_f32(Y + (size_t)r * ldy + j0 + 4 * v, acc[r][v]);
+        for (int v = 0; v < NV; v++) V4_ST(Y + (size_t)r * ldy + j0 + 4 * v, acc[r][v]);
 }
 
 /* columns [j0, j1) of R rows (j1 - j0 a multiple of 16: every layer's columns are padded to 16) */
@@ -264,7 +385,7 @@ static void gemm(const lin *L, const float *X, int ldx, int rows, float *Y, int 
     const int k = L->k, np = L->np;
     const float *W = L->wt, *B = L->b;
     int r = 0;
-#if ISA_AVX2 || ISA_NEON
+#if ISA_V8
     typedef void (*rk)(const float *, int, int, const float *, int, const float *, float *, int, int, int);
     static const rk tail[6] = {0, rows1, rows2, rows3, rows4, rows5};
     for (int j0 = 0; j0 < np; j0 += GEMM_PANEL) {
@@ -307,7 +428,7 @@ static void attn_head(const float *q, const float *kT, int ks, const float *V, i
     for (int i = 0; i < dh; i++) out[i] = acc[i] * iz;
 }
 
-#if ISA_AVX2
+#if ISA_V8
 /* R consecutive queries of one head (NV = head dim / 8) over their common window of nU keys (nUp = nU rounded
  * up to 16; keys beyond nU are read but masked). Row r: valid keys [va[r], vb[r]), bias brow[r][j] there.
  * qs [R][dh] scaled; sc [R][nUp] scratch; out rows of stride ldo. */
@@ -316,20 +437,20 @@ INLINE void attn_blk(const int R, const int NV, const float *qs, const float *kT
                      int ldo) {
     const int dh = 8 * NV;
     for (int jb = 0; jb < nUp; jb += 16) {
-        __m256 a0[6], a1[6];
-        for (int r = 0; r < R; r++) a0[r] = a1[r] = _mm256_setzero_ps();
+        v8 a0[6], a1[6];
+        for (int r = 0; r < R; r++) a0[r] = a1[r] = V8_ZERO();
         for (int i = 0; i < dh; i++) {
             const float *kr = kT + (size_t)i * ks + jb;
-            const __m256 k0 = _mm256_loadu_ps(kr), k1 = _mm256_loadu_ps(kr + 8);
+            const v8 k0 = V8_LD(kr), k1 = V8_LD(kr + 8);
             for (int r = 0; r < R; r++) {
-                const __m256 q = _mm256_broadcast_ss(qs + r * dh + i);
-                a0[r] = _mm256_fmadd_ps(q, k0, a0[r]);
-                a1[r] = _mm256_fmadd_ps(q, k1, a1[r]);
+                const v8 q = V8_BC(qs + r * dh + i);
+                a0[r] = V8_FMA(q, k0, a0[r]);
+                a1[r] = V8_FMA(q, k1, a1[r]);
             }
         }
         for (int r = 0; r < R; r++) {
-            _mm256_storeu_ps(sc + (size_t)r * nUp + jb, a0[r]);
-            _mm256_storeu_ps(sc + (size_t)r * nUp + jb + 8, a1[r]);
+            V8_ST(sc + (size_t)r * nUp + jb, a0[r]);
+            V8_ST(sc + (size_t)r * nUp + jb + 8, a1[r]);
         }
     }
     float inv[6];
@@ -346,21 +467,21 @@ INLINE void attn_blk(const int R, const int NV, const float *qs, const float *kT
         for (int j = 0; j < a; j++) s[j] = 0.f;
         for (int j = e; j < nU; j++) s[j] = 0.f;
     }
-    __m256 o[6][4];
+    v8 o[6][4];
     for (int r = 0; r < R; r++)
-        for (int v = 0; v < NV; v++) o[r][v] = _mm256_setzero_ps();
+        for (int v = 0; v < NV; v++) o[r][v] = V8_ZERO();
     const float *vp = V;
     for (int j = 0; j < nU; j++, vp += ldv) {
-        __m256 vv[4];
-        for (int v = 0; v < NV; v++) vv[v] = _mm256_loadu_ps(vp + 8 * v);
+        v8 vv[4];
+        for (int v = 0; v < NV; v++) vv[v] = V8_LD(vp + 8 * v);
         for (int r = 0; r < R; r++) {
-            const __m256 p = _mm256_broadcast_ss(sc + (size_t)r * nUp + j);
-            for (int v = 0; v < NV; v++) o[r][v] = _mm256_fmadd_ps(p, vv[v], o[r][v]);
+            const v8 p = V8_BC(sc + (size_t)r * nUp + j);
+            for (int v = 0; v < NV; v++) o[r][v] = V8_FMA(p, vv[v], o[r][v]);
         }
     }
     for (int r = 0; r < R; r++) {
-        const __m256 s = _mm256_set1_ps(inv[r]);
-        for (int v = 0; v < NV; v++) _mm256_storeu_ps(out + (size_t)r * ldo + 8 * v, _mm256_mul_ps(o[r][v], s));
+        const v8 s = V8_SET(inv[r]);
+        for (int v = 0; v < NV; v++) V8_ST(out + (size_t)r * ldo + 8 * v, V8_MUL(o[r][v], s));
     }
 }
 
@@ -379,7 +500,11 @@ static const attn_fn ATTN[5][7] = {
     {0, attn_1_3, attn_2_3, attn_3_3, attn_4_3, 0, 0},
     {0, attn_1_4, attn_2_4, attn_3_4, 0, 0, 0},
 };
+#if ISA_SSE || (ISA_NEON && !defined(__aarch64__))
+static const int ATTN_RMAX[5] = {0, 0, 3, 2, 1};      /* 16 128-bit registers: fewer queries per block */
+#else
 static const int ATTN_RMAX[5] = {0, 0, 6, 4, 3};
+#endif
 #endif
 
 static void ln_rows(const float *X, int ldx, float *Y, int ldy, int rows, int n, const float *g, const float *b) {
@@ -611,7 +736,7 @@ static void attention_frames(const dcws_model *m, const layer_w *L, layer_s *s, 
                              work *w) {
     const int d = m->d, dh = d / m->heads, K = (int)m->rK.cap;
     const float scale = 1.f / sqrtf((float)dh);
-#if ISA_AVX2
+#if ISA_V8
     const int NV = dh / 8;
     if (dh % 8 == 0 && NV >= 2 && NV <= 4) {
         const int Rm = ATTN_RMAX[NV];
