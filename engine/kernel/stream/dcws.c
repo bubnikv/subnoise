@@ -92,7 +92,14 @@ typedef struct {
 } dcws_chan;
 
 static ring_t mkring(uint32_t cap) { ring_t r = {cap, UINT64_C(0xFFFFFFFFFFFFFFFF) / cap + 1}; return r; }
+#if defined(__SIZEOF_INT128__)
 INLINE uint32_t rmod(ring_t r, long t) { return (uint32_t)(((__uint128_t)(r.M * (uint32_t)t) * r.cap) >> 64); }
+#else   /* 32-bit targets: the same high word, exactly, from two 32 x 32 -> 64 products */
+INLINE uint32_t rmod(ring_t r, long t) {
+    const uint64_t lo = r.M * (uint32_t)t;
+    return (uint32_t)(((lo >> 32) * r.cap + (((lo & 0xffffffffu) * r.cap) >> 32)) >> 32);
+}
+#endif
 INLINE float *RG(float *ring, ring_t r, int w, long t) { return ring + (size_t)rmod(r, t) * w; }
 
 /* ---------------- exp / sigmoid ---------------- */
