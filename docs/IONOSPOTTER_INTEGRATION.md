@@ -57,9 +57,12 @@ State 0.96 MB per open channel at d96 (0.64 MB at d64) before the planned halvin
 - **Front end.** Our models train on e04's input: 3200 Hz audio, 256-point STFT (12.5 Hz bins, 80 ms window),
   15 ms hop (docs: decision-training-input). IonoSpotter's channel frames have the same bin spacing and window
   length but a **16 ms hop** and the channelizer's prototype response; v4 already feeds e04's model this way. For
-  our model the 16/15 hop reads every speed 6.7 % faster. Measure first (bench with the channelizer path, or
-  audio time-compressed by 15/16, which is the same thing); if it costs, either a 15 ms frame path in the bank or a
-  short fine-tune on channelizer frames (SDRIAK's port of the channelizer can render them).
+  our model the 16/15 hop reads every speed 6.7 % faster. **Measured (27 Dec)** on the cw-morse1 test split, padded,
+  front end on the labelled station, audio time-compressed by 15/16 (`eval_offair --time-scale 1.0667`): e04
+  7.02 -> 7.10 % (+0.08, within noise), q7_m1b 2.96 -> 3.01 % (+0.04, within noise), q7_m1b_kd256 2.80 -> 2.93 %
+  (+0.13 [+0.01, +0.25]); calls copied 96-97 % either way. At most ~0.1 point: the 16 ms frames can feed our models
+  as they are; a 15 ms path or a fine-tune on channelizer frames only if the replay shows more. The channelizer's
+  prototype response (window shape) is not part of this test.
 - **Pre-roll matters** (lifecycle step 1): our models are clearly worse on audio that starts or stops at the signal
   (cw-morse1 cut vs padded clips: 8.6 vs 3.0 % CER for q7_m1b, label-tuned; first / last characters and the running
   normalisation's warm-up), so the 3 s pre-roll and the flush after the trailing silence are not optional.
