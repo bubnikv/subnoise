@@ -71,6 +71,16 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Taught truncation (27 Dec evening; user: pre-roll will exist but cannot be relied on):** simulator `trunc_rule`
+(labels: a character with < 2 dits of silence to the window edge, or to a cut neighbour, is not labelled; the
+first / last labelled word is truncated with < 5 dits), `--trunc-prob` scenes whose window cuts the transmission
+anywhere, and a word-completeness head (`--aux-trunc`: two logits per frame, start / end truncated; BCE on the
+first / last word's frames, real rows masked). Real cw-morse1 shards rebuilt with >= 6 of the clip's dits of
+padding on both sides (`prep_real_clips.py --min-pad-dits 6`, no edge placement), so their words are complete
+under the rule. Pilot **q7_m1b_trunc** (q7_m1b + 40 % cut scenes + head 0.2, padded real shards) queued after
+q7_t256w_scr (~04:35 Monday, behind a wait on the shards). Scored by `scripts/edge_tests/rule_test.py` (lead / tail
+in dits against the rule) plus the usual padded test, validation recordings and false text.
+
 **Evaluation finding (27 Dec):** in 153 of 5,556 cw-morse1 test clips (2.8 %) the front end's strongest peak is
 another station, > 40 Hz from the labelled tone, and every decoder copies that one (~100 % CER there): ~20 % of cut
 and ~42 % of padded errors. Re-scored with the front end on the labelled station (`eval_offair --tune label`,
