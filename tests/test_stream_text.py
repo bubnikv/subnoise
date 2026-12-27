@@ -143,11 +143,20 @@ def test_aux_c_matches_reference_random(gate):
         T = len(lp)
         aux = np.cumsum(rng.normal(0, 1.2, (T, 3)), 0).astype(np.float32) / 3.0
         kw = dict(word_gap_s=1.0, word_gate=gate, word_gate_ctx_s=1.0 if gate else 0.0)
-        outs = []
+        outs, evs = [], []
         for impl in (StreamText, CStreamText):
             st = impl(**kw)
             outs.append(st.push(lp, k, aux) + st.flush())
+            evs.append(st.take_events())
             st = impl(**kw)
             ch = int(rng.integers(1, 30))
             outs.append("".join(st.push(lp[i:i + ch], k[i:i + ch], aux[i:i + ch]) for i in range(0, T, ch)) + st.flush())
         assert len(set(outs)) == 1, (trial, outs)
+        assert len(evs[0]) == len(evs[1]) and len(evs[0]) > 0, trial      # word events: the same, field by field
+        for a, b in zip(*evs):
+            for f in ("text", "first_frame", "last_frame", "truncated_start", "truncated_end", "joins", "printed"):
+                assert a[f] == b[f], (trial, f, a, b)
+            assert abs(a["conf_mean"] - b["conf_mean"]) < 1e-5 and abs(a["conf_min"] - b["conf_min"]) < 1e-5
+        printed = " ".join(("~" if e["truncated_start"] else "") + e["text"] + ("~" if e["truncated_end"] else "")
+                           for e in evs[0] if e["printed"])
+        assert printed == outs[0], (trial, printed, outs[0])          # events carry exactly the printed text

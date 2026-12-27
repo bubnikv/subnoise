@@ -50,8 +50,11 @@ One record per closed word, in order:
 | conf_mean, conf_min | mean / minimum character posterior (dilated, as the word gate) |
 | truncated_start, truncated_end | the word-completeness head (section 2), only for the stream's first / last word |
 | joins | the positions inside the word that were run together (prosigns: `<AR>` = A + R joined) |
-| gated | whether the word gate printed it |
-| break_after | a blank of >= break_s followed (an over break) |
+| printed | whether the word gate printed it (suppressed words are reported too) |
+
+Over breaks follow from consecutive events (the next word's first_frame). API: `dcwt_events(state, &n)` after each
+`dcwt_push` / `dcwt_push_aux` / `dcwt_flush` (the words decided in that call), available on the word path (a word
+gate or the auxiliary heads on); Python reference `StreamText.take_events()`.
 
 ## 5. Status (27 Dec)
 
@@ -61,5 +64,5 @@ One record per closed word, in order:
 | prosigns in training (simulator symbols, `--prosign-prob`, head `--aux-join`; real cw-morse1 tags as letter pairs) | built, tested; pilot q7_m1b_trunc_join Monday ~07:05-09:35 |
 | kernel output of the new heads | done (27 Dec): blob n_aux 4 (key-down, truncated start / end, run together), `dcws_push_multi_aux` / `dcws_flush_multi_aux`; PyTorch parity on AVX2, SSE2, portable C |
 | text decoder: `~` and `<XY>` from the heads | done (27 Dec): `dcwt_push_aux` and its reference `StreamText.push(..., aux)`; identical text (randomized parity, gated and not, chunked) |
-| word events (section 4) | to do (after the pilots show the heads work) |
+| word events (section 4) | done (27 Dec): `dcwt_events`, reference `take_events()`; identical events (randomized parity) |
 | IonoSpotter: pre-roll from a look-ahead buffer, flush after the hangover | IonoSpotter side (decode_cw_v2.c already keeps a ~2 s pre-roll ring) |

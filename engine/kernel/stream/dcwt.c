@@ -35,6 +35,17 @@
 
 static const char CHARS[] = ",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
 
+/* a decided word (word path: gate or aux on; docs/DECODER_OUTPUT_CONTRACT.md section 4) */
+typedef struct {
+    long first_frame, last_frame;            /* output frames of its first / last character */
+    float conf_mean, conf_min;               /* its characters' max dilated posteriors */
+    int truncated_start, truncated_end;      /* aux: the stream's first / an open last word read truncated */
+    int printed;                             /* the word gate let it through */
+    int njoins;
+    int joins[MAX_WORD];                     /* indices of characters run together with the previous one */
+    char text[3 * MAX_WORD + 1];             /* characters and run-together tags, no '~' */
+} dcwt_event;
+
 typedef struct { int cls; long start, end; double conf; } span;
 
 typedef struct {
@@ -58,6 +69,7 @@ typedef struct {
     long *conf; long nconf, capconf;            /* end frames of confident characters */
     int out_any, space_due;
     char *buf; long nbuf, capbuf;
+    dcwt_event *ev; long nev, capev;                    /* word events of the current call */
 } dcwt;
 
 static int grow(void **p, long *cap, long need, size_t el) {
@@ -121,25 +133,44 @@ static double aux_mean(const dcwt *s, long i0, long i1, int j) {
     return z / (double)(i1 - i0 + 1);
 }
 
-/* aux: a decided word's text with run-together tags and truncation marks (stream_text.StreamText._word_text) */
-static int word_text(dcwt *s, long a, long b, int first, int last) {
-    if (first && aux_mean(s, 0, s->sp[b - 1].end, 0) > 0.5 && put(s, '~')) return -1;
+/* a decided word's event: text with run-together tags (aux), joins, truncation (stream_text.StreamText._word_parts) */
+static void build_word(const dcwt *s, long a, long b, int first, int last, dcwt_event *e) {
+    int n = 0;
+    e->njoins = 0;
+    e->truncated_start = e->truncated_end = 0;
+    double cs = 0.0, cm = 1.0;
+    for (long q = a; q < b; q++) {
+        const double c = exp(s->sp[q].conf);
+        cs += c;
+        if (c < cm) cm = c;
+    }
+    e->conf_mean = (float)(cs / (double)(b - a));
+    e->conf_min = (float)cm;
+    e->first_frame = s->sp[a].start;
+    e->last_frame = s->sp[b - 1].end;
+    if (!s->auxm) {
+        for (long q = a; q < b; q++) e->text[n++] = CHARS[s->sp[q].cls];
+        e->text[n] = 0;
+        return;
+    }
     long i = a;
     while (i < b) {
-        long e = i;                                   /* the run i .. e joined at every junction */
-        while (e + 1 < b) {
-            long g0 = s->sp[e].end + 1, g1 = s->sp[e + 1].start - 1;
-            if (g1 < g0) { g0 = s->sp[e].end; g1 = s->sp[e + 1].start; }
+        long k = i;                                   /* the run i .. k joined at every junction */
+        while (k + 1 < b) {
+            long g0 = s->sp[k].end + 1, g1 = s->sp[k + 1].start - 1;
+            if (g1 < g0) { g0 = s->sp[k].end; g1 = s->sp[k + 1].start; }
             if (!(aux_mean(s, g0, g1, 2) > 0.5)) break;
-            e++;
+            k++;
+            e->joins[e->njoins++] = (int)(k - a);
         }
-        if (e > i && put(s, '<')) return -1;
-        for (long q = i; q <= e; q++) if (put(s, CHARS[s->sp[q].cls])) return -1;
-        if (e > i && put(s, '>')) return -1;
-        i = e + 1;
+        if (k > i) e->text[n++] = '<';
+        for (long q = i; q <= k; q++) e->text[n++] = CHARS[s->sp[q].cls];
+        if (k > i) e->text[n++] = '>';
+        i = k + 1;
     }
-    if (last && aux_mean(s, s->sp[a].start, s->aux_off + s->naux - 1, 1) > 0.5 && put(s, '~')) return -1;
-    return 0;
+    e->text[n] = 0;
+    e->truncated_start = first && aux_mean(s, 0, s->sp[b - 1].end, 0) > 0.5;
+    e->truncated_end = last && aux_mean(s, s->sp[a].start, s->aux_off + s->naux - 1, 1) > 0.5;
 }
 
 static int decide(dcwt *s, long now, int final) {
@@ -152,10 +183,15 @@ static int decide(dcwt *s, long now, int final) {
         for (long i = a; i < b && !ok; i++) ok = s->sp[i].conf >= s->lg;
         if (!ok && s->ctx)
             for (long i = 0; i < s->nconf && !ok; i++) ok = s->conf[i] >= start - s->ctx && s->conf[i] <= end + s->ctx;
+        if (grow((void **)&s->ev, &s->capev, s->nev + 1, sizeof(dcwt_event))) return -1;
+        dcwt_event *e = &s->ev[s->nev++];
+        build_word(s, a, b, !s->first_done, s->wlast[k], e);
+        e->printed = ok;
         if (ok) {
             if (s->space_due && s->out_any && put(s, ' ')) return -1;
-            if (s->auxm) { if (word_text(s, a, b, !s->first_done, s->wlast[k])) return -1; }
-            else for (long i = a; i < b; i++) if (put(s, CHARS[s->sp[i].cls])) return -1;
+            if (e->truncated_start && put(s, '~')) return -1;
+            for (const char *c = e->text; *c; c++) if (put(s, *c)) return -1;
+            if (e->truncated_end && put(s, '~')) return -1;
             s->out_any = 1; s->space_due = 0;
         }
         s->first_done = 1;
@@ -262,7 +298,8 @@ DCWT_API dcwt *dcwt_open(int gap_rule, double word_gap_s, double silence_s, doub
 
 DCWT_API void dcwt_close(dcwt *s) {
     if (!s) return;
-    free(s->sp); free(s->wend); free(s->wspaced); free(s->wlast); free(s->aux); free(s->conf); free(s->buf); free(s);
+    free(s->sp); free(s->wend); free(s->wspaced); free(s->wlast); free(s->aux); free(s->ev); free(s->conf); free(s->buf);
+    free(s);
 }
 
 static long push_frames(dcwt *s, const float *logp, const float *key, long n);
@@ -286,7 +323,7 @@ DCWT_API long dcwt_push_aux(dcwt *s, const float *logp, const float *key, const 
 }
 
 static long push_frames(dcwt *s, const float *logp, const float *key, long n) {
-    s->nbuf = 0; s->buf[0] = 0;
+    s->nbuf = 0; s->buf[0] = 0; s->nev = 0;
     for (long i = 0; i < n; i++) {
         const float *lp = logp + i * NCLS;
         if (s->have_cur) {
@@ -302,7 +339,7 @@ static long push_frames(dcwt *s, const float *logp, const float *key, long n) {
 }
 
 DCWT_API long dcwt_flush(dcwt *s) {
-    s->nbuf = 0; s->buf[0] = 0;
+    s->nbuf = 0; s->buf[0] = 0; s->nev = 0;
     if (s->have_cur) {
         if (frame(s, s->have_prev ? s->prev : NULL, s->cur, NULL, s->cur_k)) return -1;
         s->have_cur = 0;
@@ -317,3 +354,7 @@ DCWT_API long dcwt_flush(dcwt *s) {
 }
 
 DCWT_API const char *dcwt_text(const dcwt *s) { return s->buf; }
+
+/* the word events of the latest push / flush (valid until the next call; word path only: gate or aux on) */
+DCWT_API const dcwt_event *dcwt_events(const dcwt *s, long *n) { *n = s->nev; return s->ev; }
+DCWT_API long dcwt_event_size(void) { return (long)sizeof(dcwt_event); }

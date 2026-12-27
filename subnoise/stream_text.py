@@ -22,6 +22,13 @@ junction reads run together (mean probability > 0.5 over the junction's frames) 
 stream's first word gets a leading '~' when the truncated-start probability over its frames (from the stream's
 start to its end) is > 0.5, and a word still open at the flush a trailing '~' by the truncated-end head over its
 frames (to the stream's end). Without aux the text is exactly as before.
+
+Word events (take_events(): the words decided since the last call, docs/DECODER_OUTPUT_CONTRACT.md section 4):
+with the word path on (a word gate or aux), one dict per decided word, printed or not: text (characters, prosign
+tags, no '~'), first_frame / last_frame (output frames of its first / last character), conf_mean / conf_min (its
+characters' max dilated posteriors), truncated_start / truncated_end (aux: the stream's first / an open last word
+read truncated; else False), joins (indices of the characters run together with the previous one), printed (the
+gate let it through). Over breaks follow from consecutive events' frames.
 """
 from __future__ import annotations
 
@@ -62,6 +69,7 @@ class StreamText:
         self.buf = []
         self.aux = None                  # per received frame (truncated start, truncated end, run together) probabilities
         self.first_done = False          # the stream's first word decided
+        self.events = []                 # word events since the last take_events()
 
     # --- frames ------------------------------------------------------------------------------------------------
     def push(self, logp: np.ndarray, key_logit: np.ndarray, aux: np.ndarray | None = None) -> str:
@@ -174,29 +182,32 @@ class StreamText:
             self.pending[-1] = (self.pending[-1][0], True)
 
     # --- output ------------------------------------------------------------------------------------------------
-    def _word_text(self, w, first: bool, last: bool) -> str:
-        """A decided word's text: plain, or with the auxiliary heads' tags and truncation marks."""
+    def _word_parts(self, w, first: bool, last: bool):
+        """A decided word: (text with run-together tags, joined character indices, truncated start, truncated end)."""
         if self.aux is None:
-            return "".join(CHARS[s[0]] for s in w)
+            return "".join(CHARS[s[0]] for s in w), [], False, False
         a = self.aux
         mean = lambda i0, i1, j: sum(a[f][j] for f in range(i0, i1 + 1)) / (i1 - i0 + 1)   # noqa: E731
-        parts, run = [], [CHARS[w[0][0]]]
-        for prev, cur in zip(w, w[1:]):
+        parts, run, joins = [], [CHARS[w[0][0]]], []
+        for q, (prev, cur) in enumerate(zip(w, w[1:]), 1):
             g0, g1 = prev[2] + 1, cur[1] - 1                  # the junction: blank frames between the two spans
             if g1 < g0:
                 g0, g1 = prev[2], cur[1]
             if mean(g0, g1, 2) > 0.5:
                 run.append(CHARS[cur[0]])
+                joins.append(q)
             else:
                 parts.append(run)
                 run = [CHARS[cur[0]]]
         parts.append(run)
         txt = "".join(("<" + "".join(r) + ">") if len(r) > 1 else r[0] for r in parts)
-        if first and mean(0, w[-1][2], 0) > 0.5:
-            txt = "~" + txt
-        if last and mean(w[0][1], len(a) - 1, 1) > 0.5:
-            txt = txt + "~"
-        return txt
+        ts = bool(first and mean(0, w[-1][2], 0) > 0.5)
+        te = bool(last and mean(w[0][1], len(a) - 1, 1) > 0.5)
+        return txt, joins, ts, te
+
+    def take_events(self) -> list[dict]:
+        ev, self.events = self.events, []
+        return ev
 
     def _decide(self, now, final):
         out = self.buf
@@ -207,13 +218,19 @@ class StreamText:
             if self.lg is not None and not final and now <= end + self.ctx:
                 break
             self.pending.pop(0)
-            if self.lg is None or max(s[3] for s in w) >= self.lg or (
-                    self.ctx and any(w[0][1] - self.ctx <= f <= end + self.ctx for f in self.conf_ends)):
+            printed = self.lg is None or max(s[3] for s in w) >= self.lg or bool(
+                self.ctx and any(w[0][1] - self.ctx <= f <= end + self.ctx for f in self.conf_ends))
+            txt, joins, ts, te = self._word_parts(w, not self.first_done, last)
+            if printed:
                 if self.space_due and self.out_any:
                     out.append(" ")
-                out.append(self._word_text(w, not self.first_done, last))
+                out.append(("~" if ts else "") + txt + ("~" if te else ""))
                 self.out_any = True
                 self.space_due = False
+            conf = [math.exp(s[3]) for s in w]
+            self.events.append(dict(text=txt, first_frame=w[0][1], last_frame=end, conf_mean=sum(conf) / len(conf),
+                                    conf_min=min(conf), truncated_start=ts, truncated_end=te, joins=joins,
+                                    printed=printed))
             self.first_done = True
             if spaced:
                 self.space_due = True
@@ -223,9 +240,21 @@ class StreamText:
             self.conf_ends = [f for f in self.conf_ends if f >= first - self.ctx]
 
 
+def _event_type():
+    import ctypes
+
+    class DcwtEvent(ctypes.Structure):
+        _fields_ = [("first_frame", ctypes.c_long), ("last_frame", ctypes.c_long), ("conf_mean", ctypes.c_float),
+                    ("conf_min", ctypes.c_float), ("truncated_start", ctypes.c_int), ("truncated_end", ctypes.c_int),
+                    ("printed", ctypes.c_int), ("njoins", ctypes.c_int), ("joins", ctypes.c_int * MAX_WORD),
+                    ("text", ctypes.c_char * (3 * MAX_WORD + 1))]
+    return DcwtEvent
+
+
 class CStreamText:
     """libdcwt (engine/kernel/stream/dcwt.c, built by engine/kernel/stream/build.sh): the same decoder in C."""
     _lib = None
+    _ev = None
 
     def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 1.2,
                  word_gate: float = 0.0, word_gate_ctx_s: float = 0.0):
@@ -245,16 +274,36 @@ class CStreamText:
             lib.dcwt_text.restype = ctypes.c_char_p
             lib.dcwt_text.argtypes = [ctypes.c_void_p]
             lib.dcwt_close.argtypes = [ctypes.c_void_p]
+            CStreamText._ev = _event_type()
+            lib.dcwt_events.restype = ctypes.POINTER(CStreamText._ev)
+            lib.dcwt_events.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+            lib.dcwt_event_size.restype = ctypes.c_long
+            if lib.dcwt_event_size() != ctypes.sizeof(CStreamText._ev):
+                raise RuntimeError("libdcwt's event layout differs from the binding's")
             CStreamText._lib = lib
         self.s = self._lib.dcwt_open(1 if gap_rule == "silence" else 0, word_gap_s, silence_s, word_gate,
                                      word_gate_ctx_s)
         if not self.s:
             raise MemoryError("dcwt_open")
+        self.events = []
 
     def _text(self, n: int) -> str:
+        import ctypes
         if n < 0:
             raise MemoryError("dcwt")
+        k = ctypes.c_long()
+        ev = self._lib.dcwt_events(self.s, ctypes.byref(k))
+        for i in range(k.value):
+            e = ev[i]
+            self.events.append(dict(text=e.text.decode(), first_frame=e.first_frame, last_frame=e.last_frame,
+                                    conf_mean=e.conf_mean, conf_min=e.conf_min,
+                                    truncated_start=bool(e.truncated_start), truncated_end=bool(e.truncated_end),
+                                    joins=list(e.joins[:e.njoins]), printed=bool(e.printed)))
         return self._lib.dcwt_text(self.s).decode() if n else ""
+
+    def take_events(self) -> list[dict]:
+        ev, self.events = self.events, []
+        return ev
 
     def push(self, logp: np.ndarray, key_logit: np.ndarray, aux: np.ndarray | None = None) -> str:
         lp = np.ascontiguousarray(logp, np.float32)
