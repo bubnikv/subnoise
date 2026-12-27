@@ -101,12 +101,17 @@ class CppStream:
                  n_ant: int = 1, difficulty: float = 1.0, snr_range=(-12.0, 30.0), p_empty: float = 0.04,
                  pin_memory: bool = False, p_agc: float = 0.0, p_pauses: float = 0.0, feat_norm: str = "window",
                  p_short: float = 0.0, feat_repr: str = "mag", p_phase: float = 0.0, p_edge: float = 0.0,
-                 p_farnsworth: float = 0.0, p_broad: float = 0.0, beds: np.ndarray | None = None, p_bed: float = 0.0):
+                 p_farnsworth: float = 0.0, p_broad: float = 0.0, beds: np.ndarray | None = None, p_bed: float = 0.0,
+                 p_trunc: float = 0.0, trunc_rule: bool = False):
         args = (seed, batch, threads, depth, duration_s, n_ant, snr_range[0], snr_range[1], p_empty,
                 _csim.RENDERED_IMPAIRMENTS, difficulty, p_agc, p_pauses, {"window": 0, "running": 1}[feat_norm], p_short,
                 REPRS[feat_repr], p_phase, p_edge, p_farnsworth)
         # p_broad only when used: a library built before it (still mapped by a running trainer) takes 19 arguments
-        if p_bed > 0 and beds is not None:       # recorded noise beds [n, duration_s * 3200] (copied into the stream)
+        if trunc_rule or p_trunc > 0:            # truncation rule (labels + word-completeness targets)
+            use_beds = p_bed > 0 and beds is not None
+            self._s = _csim.BatchStream(*args, p_broad, np.ascontiguousarray(beds, np.float32) if use_beds else None,
+                                        p_bed if use_beds else 0.0, p_trunc, bool(trunc_rule))
+        elif p_bed > 0 and beds is not None:     # recorded noise beds [n, duration_s * 3200] (copied into the stream)
             self._s = _csim.BatchStream(*args, p_broad, np.ascontiguousarray(beds, np.float32), p_bed)
         else:
             self._s = _csim.BatchStream(*args, p_broad) if p_broad else _csim.BatchStream(*args)
@@ -123,10 +128,10 @@ class CppStream:
     def __iter__(self):
         import torch
         while True:
-            f, t, n, s, k, si = self._s.next()
+            f, t, n, s, k, si, *tr = self._s.next()     # tr: trunc_rule's (start, end) targets [B, T']
             f = torch.from_numpy(f)
             yield ((f.pin_memory() if self.pin_memory else f), torch.from_numpy(t), torch.from_numpy(n),
-                   torch.from_numpy(s), torch.from_numpy(k), torch.from_numpy(si))
+                   torch.from_numpy(s), torch.from_numpy(k), torch.from_numpy(si)) + tuple(torch.from_numpy(x) for x in tr)
 
 
 def rendered_impairments() -> list[str]:

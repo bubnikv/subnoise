@@ -131,6 +131,16 @@ def main():
                     help="share of scenes whose text comes from the broad generator (csim/src/text_broad.cpp: "
                          "structural call signs, ragchew, pile-ups, many contest exchanges, references, EN/DE/CZ "
                          "words, non-words; no station list); 0 = the scenes of earlier runs")
+    ap.add_argument("--trunc-prob", type=float, default=0.0,
+                    help="share of simulated scenes whose window cuts across the target's transmission anywhere "
+                         "(implies --trunc-rule)")
+    ap.add_argument("--trunc-rule", action="store_true",
+                    help="truncation rule for the simulator's labels (C++ Scene::trunc_rule): characters with < 2 dits "
+                         "of silence to the window edge are not labelled; the first / last word is 'truncated' with "
+                         "< 5 dits; targets for --aux-trunc")
+    ap.add_argument("--aux-trunc", type=float, default=0.0,
+                    help="weight of the word-completeness head (two logits per frame: first word truncated at its "
+                         "start, last word at its end; BCE on the simulator's trunc_rule targets, real rows masked)")
     ap.add_argument("--short-prob", type=float, default=0.0,
                     help="share of training scenes whose target sends one short message (1-3 exchange pieces) "
                          "placed anywhere in the clip, with noise around it")
@@ -200,8 +210,15 @@ def main():
     if args.coh_bank > 0:
         args.input_repr = "linear"
     per = (2 if args.input_norm == "running" else 1) + (2 if args.input_repr != "mag" else 0)
+    if args.trunc_prob > 0:
+        args.trunc_rule = True
+    if args.trunc_rule and args.sim != "cpp":
+        sys.exit("--trunc-rule / --trunc-prob: the C++ simulator only (--sim cpp)")
+    if args.aux_trunc > 0 and not (args.trunc_rule and use_aux):
+        sys.exit("--aux-trunc needs --trunc-rule (or --trunc-prob) and the auxiliary heads (--aux-key)")
     cfg = ModelConfig(in_channels=args.n_ant * per, aux_heads=use_aux, input_norm=args.input_norm,
-                      input_repr=args.input_repr, coh_bank=args.coh_bank, elem_head=args.aux_elem > 0)
+                      input_repr=args.input_repr, coh_bank=args.coh_bank, elem_head=args.aux_elem > 0,
+                      trunc_head=args.aux_trunc > 0)
     feature = FeatureConfig(normalization=args.input_norm, input_repr=args.input_repr)
     for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads), ("n_layers", args.layers)):
         if v is not None:
@@ -225,9 +242,10 @@ def main():
             sys.exit(f"--init-ckpt: the checkpoint takes (norm, repr, channels) = {(cfg.input_norm, cfg.input_repr, cfg.in_channels)}; "
                      f"the command line gives {(args.input_norm, args.input_repr, args.n_ant * per)}: pass matching --input-norm / --input-repr / --n-ant")
         cfg.elem_head = cfg.elem_head or args.aux_elem > 0
+        cfg.trunc_head = cfg.trunc_head or args.aux_trunc > 0
         model = NarrowConformer(cfg)
         missing, unexpected = model.load_state_dict(ick["model"], strict=False)
-        if unexpected or any(not k.startswith("aux_elem") for k in missing):
+        if unexpected or any(not k.startswith(("aux_elem", "aux_trunc")) for k in missing):
             sys.exit(f"--init-ckpt: state dict mismatch (missing {missing}, unexpected {unexpected})")
         print(f"fine-tuning from {args.init_ckpt} (step {ick.get('step')})")
     elif args.init_from_onnx:
@@ -289,7 +307,8 @@ def main():
                                         p_phase=args.phase_prob, p_edge=args.edge_prob,
                                         p_farnsworth=args.farnsworth_prob, p_empty=args.empty_prob,
                                         p_broad=args.broad_text_prob, beds=beds, p_bed=args.noise_bed_prob if
-                                        beds is not None else 0.0)
+                                        beds is not None else 0.0, p_trunc=args.trunc_prob,
+                                        trunc_rule=args.trunc_rule)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
         if beds is not None:
             print(f"noise beds: {len(beds):,} from {args.noise_bed}, {args.noise_bed_prob:.0%} of the scenes")
@@ -412,8 +431,13 @@ def main():
         model.use_flex = args.flex and device == "cuda"       # off again below: evaluation runs SDPA
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None and device == "cuda"), \
                 sdpa_kernel(attn_backends):
-            if args.aux_elem > 0:
-                lp, key_logit, snr_pred, elem_lp = train_fwd(feats, return_aux=True, return_elem=True)
+            if args.aux_elem > 0 or args.aux_trunc > 0:
+                outs = train_fwd(feats, return_aux=True, return_elem=args.aux_elem > 0,
+                                 return_trunc=args.aux_trunc > 0)
+                lp, key_logit, snr_pred = outs[:3]
+                rest = list(outs[3:])
+                elem_lp = rest.pop(0) if args.aux_elem > 0 else None
+                trunc_logit = rest.pop(0) if args.aux_trunc > 0 else None
             elif use_aux:
                 lp, key_logit, snr_pred = train_fwd(feats, return_aux=True)
             else:
@@ -476,6 +500,14 @@ def main():
                 tgt = (snr_t.clamp(-30, 50) / 10.0)[has]
                 loss_snr = F.smooth_l1_loss(snr_pred.float()[has], tgt)
                 loss = loss + args.aux_snr * loss_snr
+            loss_trunc = None
+            if args.aux_trunc > 0:       # word completeness: frames of the first / last word, NaN elsewhere
+                tt = torch.stack([batch[6], batch[7]], -1).to(device, non_blocking=True)
+                on = torch.isfinite(tt)
+                loss_trunc = F.binary_cross_entropy_with_logits(
+                    trunc_logit.float(), torch.nan_to_num(tt), reduction="none")
+                loss_trunc = (loss_trunc * on).sum() / on.sum().clamp(min=1)
+                loss = loss + args.aux_trunc * loss_trunc
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -496,6 +528,8 @@ def main():
                 parts["elem"] = loss_elem
             if args.aux_key > 0:
                 parts["key"] = loss_key
+            if args.aux_trunc > 0 and loss_trunc is not None:
+                parts["trunc"] = loss_trunc
             if args.aux_snr > 0 and has.any():
                 parts["snr"] = loss_snr
             parts = {k: v.detach().float() for k, v in parts.items()}

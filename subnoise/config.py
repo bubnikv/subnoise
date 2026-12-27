@@ -72,6 +72,10 @@ class ModelConfig:
     # training-only element head (CWformer's auxiliary): a second CTC over Morse elements (blank, dit, dah,
     # letter gap, word gap) on the final features; not part of the deployed model
     elem_head: bool = False
+    # word-completeness head (train.py --aux-trunc, simulator trunc_rule): two logits per output frame, whether the
+    # stream's first word is truncated at its start / its last word at its end (the audio cannot show the word's
+    # beginning or end: < 5 dits of silence to the stream edge); the text decoder marks such words
+    trunc_head: bool = False
     # the input features' normalisation (FeatureConfig.normalization); "running" doubles the input channels
     input_norm: str = "window"
     # Streaming options (track B; the defaults are DeepCW's graph). A model computes each output frame

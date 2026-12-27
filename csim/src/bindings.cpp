@@ -143,6 +143,7 @@ Scene scene_from(const nb::dict &d) {
     sc.fs = get(d, "fs", sc.fs);
     sc.n_ant = get(d, "n_ant", sc.n_ant);
     sc.has_target = d.contains("target") && !d["target"].is_none();
+    sc.trunc_rule = d.contains("trunc_rule") && nb::cast<bool>(d["trunc_rule"]);
     if (sc.has_target) sc.target = station_from(nb::cast<nb::dict>(d["target"]));
     if (d.contains("qrm"))
         for (nb::handle h : nb::cast<nb::list>(d["qrm"])) sc.qrm.push_back(station_from(nb::cast<nb::dict>(h)));
@@ -187,6 +188,9 @@ NB_MODULE(_csim, m) {
                                                    static_cast<size_t>(r.bins)});
         auto audio = to_numpy(std::move(r.audio), {keep_audio ? na : 0, keep_audio ? n : 0});
         const size_t To = static_cast<size_t>(r.out_frames);
+        if (sc.trunc_rule)                      // + word-completeness targets (start, end) per output frame
+            return nb::make_tuple(feats, r.label, audio, to_numpy(std::move(r.key), {To}), to_numpy(std::move(r.snr), {To}),
+                                  to_numpy(std::move(r.trunc_s), {To}), to_numpy(std::move(r.trunc_e), {To}));
         return nb::make_tuple(feats, r.label, audio, to_numpy(std::move(r.key), {To}), to_numpy(std::move(r.snr), {To}));
     }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false, nb::arg("feat_norm") = 0,
        nb::arg("bed") = nb::none(),
@@ -327,7 +331,7 @@ NB_MODULE(_csim, m) {
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
                             double p_agc, double p_pauses, int feat_norm, double p_short, int feat_repr,
                             double p_phase, double p_edge, double p_farnsworth, double p_broad, nb::object bed,
-                            double p_bed) {
+                            double p_bed, double p_trunc, bool trunc_rule) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -344,6 +348,8 @@ NB_MODULE(_csim, m) {
             cfg.p_edge = p_edge;
             cfg.p_farnsworth = p_farnsworth;
             cfg.p_broad = p_broad;
+            cfg.p_trunc = p_trunc;
+            cfg.trunc_rule = trunc_rule;
             if (!bed.is_none() && p_bed > 0) {        // [n_beds, n] float32: copied, owned by the stream
                 const F32x2 b = nb::cast<F32x2>(bed);
                 const size_t n = static_cast<size_t>(std::lround(duration_s * 3200));
@@ -360,7 +366,7 @@ NB_MODULE(_csim, m) {
            nb::arg("p_pauses") = 0.0, nb::arg("feat_norm") = 0, nb::arg("p_short") = 0.0,
            nb::arg("feat_repr") = 0, nb::arg("p_phase") = 0.0,
            nb::arg("p_edge") = 0.0, nb::arg("p_farnsworth") = 0.0, nb::arg("p_broad") = 0.0,
-           nb::arg("bed") = nb::none(), nb::arg("p_bed") = 0.0)
+           nb::arg("bed") = nb::none(), nb::arg("p_bed") = 0.0, nb::arg("p_trunc") = 0.0, nb::arg("trunc_rule") = false)
         .def("next", [](BatchStream &st) {
             Batch b;
             {
@@ -371,6 +377,11 @@ NB_MODULE(_csim, m) {
             auto feats = to_numpy(std::move(b.feats), {B, static_cast<size_t>(b.n_ant), static_cast<size_t>(b.frames),
                                                        static_cast<size_t>(b.bins)});
             const size_t To = static_cast<size_t>(b.out_frames);
+            if (!b.trunc_s.empty())              // trunc_rule: + word-completeness targets [B, To] (start, end)
+                return nb::make_tuple(feats, to_numpy(std::move(b.targets), {ntg}), to_numpy(std::move(b.lengths), {B}),
+                                      to_numpy(std::move(b.snr), {B}), to_numpy(std::move(b.key), {B, To}),
+                                      to_numpy(std::move(b.snr_inst), {B, To}), to_numpy(std::move(b.trunc_s), {B, To}),
+                                      to_numpy(std::move(b.trunc_e), {B, To}));
             return nb::make_tuple(feats, to_numpy(std::move(b.targets), {ntg}), to_numpy(std::move(b.lengths), {B}),
                                   to_numpy(std::move(b.snr), {B}), to_numpy(std::move(b.key), {B, To}),
                                   to_numpy(std::move(b.snr_inst), {B, To}));

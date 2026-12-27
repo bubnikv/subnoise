@@ -33,6 +33,10 @@ struct SamplerCfg {
                                             // 0: no draw at all, the default scenes stay byte-identical)
     double p_edge = 0.0;                    // scenes whose target text starts (or ends) right at the window edge
     double p_farnsworth = 0.0;              // scenes whose target sends Farnsworth (whole transmission or whole words)
+    double p_trunc = 0.0;                   // scenes cut across the target's transmission at a random point
+                                            // (fit off, lead -5..0.6 s): truncated characters and words at both
+                                            // edges; 0: no draw at all
+    bool trunc_rule = false;                // Scene::trunc_rule for every scene (labels + targets)
     double p_phase = 0.0;                   // scenes whose target has phase impairments (keyed oscillator,
                                             // oscillator wander, a frequency step): coherent input's robustness
     int feat_norm = 0;                      // FeatureCfg::norm

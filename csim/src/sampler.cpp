@@ -278,6 +278,11 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         t.fit = false;
         t.lead_s = rng.uniform(-3.0, 1.0);
     }
+    if (cfg.p_trunc > 0 && rng.uniform() < cfg.p_trunc) {   // the window cuts across the transmission anywhere
+        t.fit = false;                                       // (trunc_rule labels it: truncated characters
+        t.lead_s = rng.uniform(-5.0, 0.6);                   // dropped, truncated words flagged)
+    }
+    sc.trunc_rule = cfg.trunc_rule;
     sc.has_target = !(rng.uniform() < cfg.p_empty);
 
     auto other = [&](double off, double snr) {

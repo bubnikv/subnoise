@@ -67,10 +67,16 @@ def shaped_noise(x: np.ndarray, n: int, rng) -> np.ndarray:
     return y.astype(np.float32)
 
 
-def window(x: np.ndarray, rng, edge_prob: float) -> tuple[np.ndarray, int]:
+def window(x: np.ndarray, rng, edge_prob: float, min_pad_s: float = 0.0) -> tuple[np.ndarray, int]:
+    """The clip placed in a 12 s window of its own shaped noise. min_pad_s > 0 (--min-pad-dits): at least that much
+    padding on both sides (edge_prob is then ignored), so a decoder trained under the simulator's truncation rule
+    sees the clip's first and last words as complete."""
     n = int(WIN_S * FS)
     room = n - len(x)
-    if rng.random() < edge_prob:
+    if min_pad_s > 0:
+        p = int(np.ceil(min_pad_s * FS))
+        lead = int(rng.uniform(p, max(p + 1, room - p)))
+    elif rng.random() < edge_prob:
         lead = int(rng.uniform(0, 0.03) * FS) if rng.random() < 0.5 else room - int(rng.uniform(0, 0.03) * FS)
     else:
         lead = int(rng.uniform(0.05 * FS, max(0.05 * FS + 1, room - 0.15 * FS)))
@@ -103,10 +109,10 @@ def key_share(marks, lead_s: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 def process(job):
-    path, copies, max_s, edge_prob, out, seed, aug, feat_norm = job
+    path, copies, max_s, edge_prob, out, seed, aug, feat_norm, min_pad_dits = job
     import pyarrow.parquet as pq
     db = sqlite3.connect(f"file:{CW / 'annotations.sqlite'}?mode=ro", uri=True)
-    cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz"]
+    cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz", "dit_ms", "character_wpm"]
     feats, keys, kmasks, has, tg, off, snrs, nominal, ids = [], [], [], [], [], [0], [], [], []
     for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=cols):
         for r in batch.to_pylist():
@@ -124,13 +130,20 @@ def process(job):
                                                   "symbol_index, mark_index", (row[0],))] if row else []
             if aug and (not marks or r["snr_250hz_db"] is None or r["snr_250hz_db"] < aug["min_snr"]):
                 continue                                    # channel augmentation needs a strong, marked donor
+            min_pad_s = 0.0
+            if min_pad_dits > 0:     # the clip's dit (annotated, else from its speed, else 12 WPM)
+                dit_s = (r["dit_ms"] / 1000.0 if r["dit_ms"] else
+                         1.2 / r["character_wpm"] if r["character_wpm"] else 0.1)
+                min_pad_s = min_pad_dits * dit_s
+                if len(x) + 2 * min_pad_s * FS > WIN_S * FS:
+                    continue                                # too long for the padding
             tone = r["tone_hz"]
             if not tone or not 300 < tone < 1500:
                 pk = dw.spectrum_peaks(x, FS, 400, 1000, 1)
                 tone = pk[0][0] if pk else 700.0
             for c in range(copies):
                 rng = np.random.default_rng([seed, zlib.crc32(r["clip_id"].encode()), c])
-                y, lead = window(x, rng, edge_prob)
+                y, lead = window(x, rng, edge_prob, min_pad_s)
                 snr_out = r["snr_250hz_db"]
                 target = np.nan
                 if aug:                                     # real fist, simulated channel and noise (Stage A3)
@@ -183,13 +196,16 @@ def main():
                          "clip's own added to a random SNR (eval_faded_real.render); labels unchanged")
     ap.add_argument("--aug-snr", type=float, nargs=2, default=[-3.0, 15.0], help="--channel-aug: SNR range, 250 Hz")
     ap.add_argument("--aug-min-snr", type=float, default=15.0, help="--channel-aug: donors at least this strong")
+    ap.add_argument("--min-pad-dits", type=float, default=0.0,
+                    help="> 0: at least this many of the clip's dits of padding on both sides (no edge placement): "
+                         "complete first / last words under the simulator's truncation rule (train.py --trunc-rule)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     files = sorted(glob.glob(str(CW / "clips" / a.split / "*.parquet")))
     files = files[:a.limit] if a.limit else files
     aug = {"snr": a.aug_snr, "min_snr": a.aug_min_snr} if a.channel_aug else None
-    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug, a.input_norm) for f in files]
+    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug, a.input_norm, a.min_pad_dits) for f in files]
     total = 0
     with Pool(a.workers) as pool:
         for name, n in pool.imap_unordered(process, jobs):
@@ -198,6 +214,7 @@ def main():
     (Path(a.out) / "ABOUT.md").write_text(
         f"# cw-morse1 {a.split} clips as 12 s training windows\n\nscripts/prep_real_clips.py --split {a.split} "
         f"--copies {a.copies} --max-s {a.max_s} --edge-prob {a.edge_prob} --seed {a.seed}"
+        f"{' --min-pad-dits %g' % a.min_pad_dits if a.min_pad_dits else ''}"
         f"{' --channel-aug --aug-snr %g %g --aug-min-snr %g' % (*a.aug_snr, a.aug_min_snr) if a.channel_aug else ''}"
         f"; {total} windows.\n"
         "Derived from parsimo2010/cw-morse1 (owner-authorised for training/evaluating CW receivers; CC0; CC BY 4.0 "

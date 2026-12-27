@@ -318,3 +318,35 @@ def test_noise_beds():
     q, w = (np.abs(np.fft.rfft(x[0])) ** 2 for x in (quiet, white))
     tone = (f > 790) & (f < 810)                           # (the receiver normalises the level: ratios only)
     assert q[band].sum() / q[tone].sum() < 1e-3 * w[band].sum() / w[tone].sum()   # no floor, sidebands only
+
+
+def test_trunc_rule_labels_and_targets():
+    """Scene trunc_rule (train.py --trunc-rule): characters with < 2 dits of silence to the window edge (or to a
+    cut neighbour's visible end) are not labelled; the first / last word is truncated with < 5 dits. 20 WPM, no
+    jitter: a dit is 60 ms. Without the rule the render is unchanged (5 values)."""
+    from subnoise.sim.morse import KeyerStyle
+    from subnoise.sim.scene import Station
+    dit = 1.2 / 20
+
+    def run(text, lead, dur=12.0, rule=True):
+        st = Station(text=text, style=KeyerStyle(wpm=20, jitter=0.0), snr_db=30.0, lead_s=lead, fit=False)
+        d = sim_cpp.spec(SceneConfig(duration_s=dur, target=st), np.random.default_rng(0))
+        if rule:
+            d["trunc_rule"] = True
+        out = sim_cpp._csim.render(d, 1)
+        if not rule:
+            return out
+        first = lambda a: int(a[np.isfinite(a)][0]) if np.isfinite(a).any() else None   # noqa: E731
+        return out[1], first(out[5]), first(out[6])
+
+    t = "CQ DE OK1IAK"
+    assert run(t, 1.0) == (t, 0, 0)
+    assert run(t, 0.0) == ("Q DE OK1IAK", 1, 0)              # first mark at the edge: undecidable
+    assert run(t, 1 * dit) == ("Q DE OK1IAK", 1, 0)
+    assert run(t, 3 * dit) == (t, 1, 0)                       # a character space: kept, word maybe cut
+    assert run(t, 6 * dit) == (t, 0, 0)
+    assert run(t, -0.03) == ("Q DE OK1IAK", 1, 0)             # inside C's first dah
+    assert run(t, -(34 - 2) * dit) == ("DE OK1IAK", 1, 0)    # 2 dits before DE: in the word gap
+    lab, s, e = run("CQ CQ CQ DE OK1IAK OK1IAK K", 0.5, dur=4.0)
+    assert (s, e) == (0, 1) and lab.startswith("CQ") and len(lab) < 12
+    assert len(run(t, 1.0, rule=False)) == 5                 # the rule off: render as before

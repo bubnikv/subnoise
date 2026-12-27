@@ -150,6 +150,10 @@ def mix_batch(batch, pool: RealPool, n_real: int, real_key: bool, key_mask=None,
         key_mask[keep:end] = (hk.float()[:, None] * km if real_key else 0.0)   # frames at mark edges masked
         key_mask[keep:end][kd >= 1] = 0.0                                  # call-only / unlabeled: key unknown
         out += [key_t, snr_t]
+        for x in batch[6:]:          # word-completeness targets (trunc_rule): unknown on real rows
+            x = x.clone()
+            x[keep:end] = float("nan")
+            out.append(x)
     return tuple(out) + (key_mask, kinds)
 
 

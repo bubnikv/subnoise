@@ -674,7 +674,9 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
     const double lead = std::max(st.lead_s, 0.0);
     Keying k = key_text(text, st.style, fs, rng, lead, sc.duration_s + static_cast<double>(pre) / fs);
     if (st.fit) {   // the estimate can be off for ragged keying: drop characters that run past the end
-        const int64_t end_limit = n - static_cast<int64_t>(0.15 * fs);
+        int64_t end_limit = n - static_cast<int64_t>(0.15 * fs);
+        if (sc.trunc_rule)   // a fitted text ends with a word space (>= 5 dits: a complete last word)
+            end_limit = std::min(end_limit, n - static_cast<int64_t>(5.5 * 1.2 / st.style.wpm * fs));
         while (!k.spans.empty() && k.spans.back().b > end_limit) {
             text.pop_back();
             while (!text.empty() && text.back() == ' ') text.pop_back();
@@ -704,11 +706,59 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
             last = static_cast<int>(j);
         }
     }
+    // spans are in character order and one per coded character, as char_pos for coded text
+    std::vector<size_t> coded;
+    for (size_t i = 0; i < text.size(); i++) if (text[i] != ' ' && morse_code(text[i])) coded.push_back(i);
+    if (truth && sc.trunc_rule) {
+        // the truncation rule (Scene::trunc_rule): silence to the window edge, or to the visible end of a cut
+        // neighbour, < 2 dits: the character may be the rest of a cut one (not labelled); < 5 dits: the word may
+        // have begun (ended) outside the window (truncated)
+        const double dit = 1.2 / st.style.wpm * fs;
+        const int64_t W0 = pre, W1 = pre + n;
+        const int ns = static_cast<int>(k.spans.size());
+        int f2 = -1, l2 = -1;
+        double sil0 = 0, sil1 = 0;
+        for (int j = 0; j < ns; j++) {
+            const Span &sp = k.spans[j];
+            if (sp.b <= W0) continue;                       // wholly before the window
+            if (sp.a < W0 || sp.b > W1) {                   // cut by an edge
+                if (sp.a >= W1 || sp.b > W1) break;
+                continue;
+            }
+            const int64_t prev = (j > 0 && k.spans[j - 1].b > W0) ? k.spans[j - 1].b : W0;
+            const double sil = static_cast<double>(sp.a - prev);
+            if (sil < 2.0 * dit) continue;
+            f2 = j; sil0 = sil;
+            break;
+        }
+        for (int j = ns - 1; j >= 0; j--) {
+            const Span &sp = k.spans[j];
+            if (sp.a >= W1) continue;                       // wholly after the window
+            if (sp.a < W0 || sp.b > W1) {
+                if (sp.b <= W0 || sp.a < W0) break;
+                continue;
+            }
+            const int64_t next = (j + 1 < ns && k.spans[j + 1].a < W1) ? k.spans[j + 1].a : W1;
+            const double sil = static_cast<double>(next - sp.b);
+            if (sil < 2.0 * dit) continue;
+            l2 = j; sil1 = sil;
+            break;
+        }
+        if (f2 >= 0 && l2 >= f2) {
+            first = f2; last = l2;
+            truth->trunc_start = sil0 < 5.0 * dit ? 1 : 0;
+            truth->trunc_end = sil1 < 5.0 * dit ? 1 : 0;
+            int fe = first, ls = last;                      // the first word's last / the last word's first span
+            while (fe < last && text.find(' ', coded[fe]) > coded[fe + 1]) fe++;
+            while (ls > first && text.find(' ', coded[ls - 1]) > coded[ls]) ls--;
+            truth->first_word_end = k.spans[fe].b - pre;
+            truth->last_word_start = k.spans[ls].a - pre;
+        } else {
+            first = last = -1;
+        }
+    }
     std::string label;
     if (first >= 0) {
-        // spans are in character order and one per coded character, as char_pos for coded text
-        std::vector<size_t> coded;
-        for (size_t i = 0; i < text.size(); i++) if (text[i] != ' ' && morse_code(text[i])) coded.push_back(i);
         const size_t i0 = coded[first], i1 = coded[last];
         bool sp = false;
         for (size_t i = i0; i <= i1; i++) {
@@ -793,6 +843,18 @@ Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool 
             a = std::max<int64_t>(c - smooth, 0), b = std::min<int64_t>(c + smooth, N);
             const double gp = b > a ? (cp[b] - cp[a]) / static_cast<double>(b - a) : 1.0;
             r.snr[t] = static_cast<float>(sc.target.snr_db + 10.0 * std::log10(std::max(gp, 1e-6)));
+        }
+    }
+    if (sc.trunc_rule) {        // word-completeness targets on the first / last word's frames (Rendered)
+        r.trunc_s.assign(static_cast<size_t>(r.out_frames), std::nanf(""));
+        r.trunc_e.assign(static_cast<size_t>(r.out_frames), std::nanf(""));
+        if (sc.has_target && truth.trunc_start >= 0) {
+            const int64_t hop = 2 * f.hop_length;
+            for (int t = 0; t < r.out_frames; t++) {
+                const int64_t c = static_cast<int64_t>(t) * hop;
+                if (c <= truth.first_word_end) r.trunc_s[t] = static_cast<float>(truth.trunc_start);
+                if (c >= truth.last_word_start) r.trunc_e[t] = static_cast<float>(truth.trunc_end);
+            }
         }
     }
     if (keep_audio) {

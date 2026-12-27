@@ -155,6 +155,12 @@ struct Scene {
     // A recorded noise bed per antenna (n samples at fs, scaled to the white floor's density; real band noise
     // without a keyed line at the centre) in place of the white Gaussian floor; empty: the white floor.
     std::vector<const float *> bed;        // one per antenna (render) or per antenna drawn (stream)
+    // Truncation rule (labels and the word-completeness targets; off: the labels of every earlier run). The
+    // target's characters are labelled from the first one with >= 2 dits of silence after the window start (or
+    // after the visible end of a cut character) to the last with >= 2 dits before the window end; the first
+    // (last) labelled word is "truncated" when that silence is < 5 dits: the audio cannot show whether it began
+    // (ended) there. Fitted texts then end >= 5.5 dits before the window end. Dits of the target's speed.
+    bool trunc_rule = false;
 };
 
 double snr_to_amplitude(double snr500_db, double fs);
@@ -163,6 +169,10 @@ double snr_to_amplitude(double snr500_db, double fs);
 struct StationTruth {
     std::vector<uint8_t> gate;             // key down
     std::vector<float> gain_pow;           // the channel's power gain (1 on a static channel)
+    // trunc_rule: whether the first / last labelled word is truncated (-1: no labelled character), and the
+    // window samples where the first word ends and the last word begins
+    int trunc_start = -1, trunc_end = -1;
+    int64_t first_word_end = -1, last_word_start = -1;
 };
 std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out,
                            StationTruth *truth = nullptr);
@@ -176,6 +186,10 @@ struct Rendered {
     int out_frames = 0;
     std::vector<float> key;                // key-down share of the frame (0 without a target)
     std::vector<float> snr;                // instantaneous SNR500, dB, ~100 ms smoothed (NaN without a target)
+    // trunc_rule only (else empty): per output frame, 1 / 0 whether the first word is truncated at its start on the
+    // frames up to that word's end (trunc_s), the same for the last word's end from that word's start (trunc_e);
+    // NaN elsewhere and without a labelled character
+    std::vector<float> trunc_s, trunc_e;
 };
 
 Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool keep_audio);
