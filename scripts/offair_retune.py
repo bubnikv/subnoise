@@ -58,7 +58,8 @@ def main():
         out.mkdir(exist_ok=True)
         n_re = 0
         with open(out / "predictions.jsonl", "w") as fo:
-            for i, r in enumerate(clips(conf["split"], conf["limit"], conf["stride"])):
+            for i, r in enumerate(clips(conf["split"], conf["limit"], conf["stride"],
+                                        conf.get("exclude_train_recordings", False))):
                 row = rows.get(r["clip_id"])
                 if row is None:
                     continue

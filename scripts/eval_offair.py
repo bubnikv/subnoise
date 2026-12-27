@@ -59,8 +59,27 @@ def norm(s: str) -> str:
     return " ".join("".join(ch for ch in s if ch in OK).split())
 
 
-def clips(split: str, limit: int | None, stride: int = 1):
+def train_recordings() -> set:
+    """Recordings that have clips in the train split (validation shares some: those clips are not independent of
+    training). Cached in DATA/train_recordings.txt."""
+    cache = DATA / "train_recordings.txt"
+    if cache.exists():
+        return set(cache.read_text().splitlines())
     import pyarrow.parquet as pq
+    recs = set()
+    for f in sorted(glob.glob(str(DATA / "train" / "*.parquet"))):
+        for b in pq.ParquetFile(f).iter_batches(batch_size=8192, columns=["recording"]):
+            recs.update(r for r in b.column(0).to_pylist() if r)
+    try:
+        cache.write_text("\n".join(sorted(recs)) + "\n")
+    except OSError:
+        pass
+    return recs
+
+
+def clips(split: str, limit: int | None, stride: int = 1, exclude_train: bool = False):
+    import pyarrow.parquet as pq
+    skip = train_recordings() if exclude_train else set()
     cols = ["clip_id", "source_id", "recording", "text", "verified", "wav_bytes", "snr_250hz_db", "character_wpm",
             "tone_hz"]
     n = k = 0
@@ -68,7 +87,7 @@ def clips(split: str, limit: int | None, stride: int = 1):
         pack = Path(f).name.split("__")[0]
         for batch in pq.ParquetFile(f).iter_batches(batch_size=64, columns=cols):
             for r in batch.to_pylist():
-                if not r["verified"] or not norm(r["text"]):
+                if not r["verified"] or not norm(r["text"]) or r["recording"] in skip:
                     continue
                 k += 1
                 if (k - 1) % stride:
@@ -173,6 +192,8 @@ def run(a):
     # resume only into a run with the same settings (CODEX follow-up: clip ids alone mixed incompatible rows)
     conf = {"split": a.split, "pad": a.pad, "pad_noise": a.pad_noise, "models": list(a.models), "limit": a.limit,
             "stride": a.stride}
+    if a.exclude_train_recordings:
+        conf["exclude_train_recordings"] = True
     if a.tune != "peak":                         # older runs (no key) tuned to the peak
         conf["tune"] = a.tune
     conf_path = Path(a.out) / "run_config.json"
@@ -183,7 +204,7 @@ def run(a):
     conf_path.write_text(json.dumps(conf, indent=1) + "\n")
     t0 = time.time()
     with open(pred_path, "a") as fo:
-        for i, r in enumerate(clips(a.split, a.limit, a.stride)):
+        for i, r in enumerate(clips(a.split, a.limit, a.stride, a.exclude_train_recordings)):
             if r["clip_id"] in done:
                 continue
             x, fs = read_wav(r["wav_bytes"])
@@ -274,6 +295,9 @@ def main():
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS, help="name=checkpoint.pt or name=onnx:path")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--stride", type=int, default=1, help="every Nth verified clip (a deterministic subsample)")
+    ap.add_argument("--exclude-train-recordings", action="store_true",
+                    help="skip clips of recordings that also have train clips (validation: 2 of 15 recordings, 3,281 "
+                         "of 5,198 clips; what remains is independent of training like the test split)")
     ap.add_argument("--tune", choices=("peak", "label"), default="peak",
                     help="front-end frequency: the strongest peak (default, as before) or the labelled tone where the "
                          "peak is > 40 Hz off it (another signal: 2.8 %% of test clips, ~40 %% of padded errors)")
