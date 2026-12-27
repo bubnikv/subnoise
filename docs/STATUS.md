@@ -25,6 +25,9 @@ data, a large full-context teacher, distillation on unlabeled real air; call lab
   13.8 %. Padded clips are flat, so the gain is robustness to audio that starts or stops at the signal (no noise
   around it, the running normalisation still warming up). It counts in a skimmer whose channels open at the onset
   without pre-roll or end without a flush after silence; with ~1 s of pre-roll and a flush it is small.
+  IonoSpotter keeps a ~2 s pre-roll ring (src/engine/decode_cw_v2.c, "squelch attack fix") and 12 s of history in
+  its DeepCW stitcher: fed to dcws at channel open, deployment is closer to the padded test, where all three are
+  equal. The padded test, calls and false text stay the deciding numbers for M1.
 - Queued their combination, **q7_m1b_mr_kd256**, before q7_gru_b (queue ends ~06:00 Monday).
 
 **Evening 26 Dec:**
