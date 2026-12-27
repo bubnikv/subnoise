@@ -16,8 +16,9 @@ data, a large full-context teacher, distillation on unlabeled real air; call lab
 | **q7_m1b_mr** (layer rates 1,2,2,1) | **9.2 %** | 4.9 % | 87.5 / **95.1 %** | **−1.56 dB** | 0.0 / 3.6 |
 
 - Both changes beat the seed spread (cut −1.2 to −1.5 points, bench −0.4 dB); padded CER is flat. KD from a
-  teacher that is better on real air works (q7_m1b_kd from q7_t128s did not). q7_m1b_mr also halves the middle
-  layers' frame rate (cheaper on CPU).
+  teacher that is better on real air works (q7_m1b_kd from q7_t128s did not). q7_m1b_mr is 4 layers (2 at half
+  rate) against q7_m1b's 3: 619k vs 439k parameters, about the same CPU (~+4 % multiply-adds per frame, counted;
+  the optimised C kernel does not run rate-2 layers yet, only the scalar reference does). Not a cheaper decoder.
 - Queued their combination, **q7_m1b_mr_kd256**, before q7_gru_b (queue ends ~06:00 Monday).
 
 **Evening 26 Dec:**
