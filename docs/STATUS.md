@@ -6,6 +6,21 @@ posteriors), **M2** DX / contest operator assist, **M3** annotation model (self-
 record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
 data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
 
+**Spacing vs letters (27 Dec):** after label tuning, word spaces are 44-56 % of the remaining padded errors (deleted
+spaces 5x inserted). Many are the references following the sender's timing inside words and calls ("W7 G KF",
+"A L S O", "5 6 9 E M 2 6") where the model writes the word ("W7GKF"): partly the reference's convention, so
+letters-only CER (`offair_compare.py --no-spaces`) is the second decision metric. Padded, label-tuned, letters only,
+paired against q7_m1b (test 1.68 %, validation 2.93 %):
+
+| | test | validation |
+|---|---|---|
+| q7_m1b_s2 (seed 2) | −0.10 [−0.20, +0.00] | −0.09 [−0.36, +0.16] |
+| q7_m1b_kd256 | **−0.25** [−0.36, −0.16] | **−0.42** [−0.66, −0.18] |
+| q7_m1b_mr | −0.05 [−0.17, +0.06] | −0.19 [−0.43, +0.07] |
+| q7_m1b_broad | +0.01 [−0.10, +0.11] | **+0.46** [+0.21, +0.71] |
+| q7_t256s (teacher) | −0.39 [−0.51, −0.27] | −0.60 [−0.90, −0.31] |
+| e04 | +1.74 [+1.45, +2.06] | +3.21 [+2.54, +3.90] |
+
 **Broad text (q7_m1b_broad, 0.5 of scenes):** test split neutral on padded (+0.02), better on cut clips (−1.10
 [−1.43, −0.76]), calls padded 96.8 vs 96.2 %, bench −1.24 vs −1.14 dB, fewer false exchange tokens on noise; but on
 the independent validation recordings padded CER is worse (4.69 vs 4.34 %, +0.35 [+0.02, +0.68]) and cut is

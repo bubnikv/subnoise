@@ -40,6 +40,10 @@ def main():
     ap.add_argument("--boot", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--block", type=int, default=25, help="consecutive clips of a recording per resampling unit")
+    ap.add_argument("--no-spaces", action="store_true",
+                    help="letters only (spaces removed from reference and output): many cw-morse1 references follow the "
+                         "sender's timing inside words and calls ('W7 G KF'), so spacing differences are partly the "
+                         "reference's convention")
     a = ap.parse_args()
     from eval_offair import norm
     from subnoise.eval.score import lev
@@ -54,11 +58,12 @@ def main():
         groups[(rec, seen[rec] // a.block)].append(k)
         seen[rec] += 1
     gidx = list(groups.values())
-    refs = [norm(base_rows[i]["ref"]) for i in ids]
+    sq = (lambda t: t.replace(" ", "")) if a.no_spaces else (lambda t: t)       # noqa: E731
+    refs = [sq(norm(base_rows[i]["ref"])) for i in ids]
     n_ch = np.array([len(r) for r in refs], float)
     errs = []
     for model, rows in sets:
-        errs.append(np.array([lev(refs[k], norm(rows[i]["hyp"][model])) for k, i in enumerate(ids)], float))
+        errs.append(np.array([lev(refs[k], sq(norm(rows[i]["hyp"][model]))) for k, i in enumerate(ids)], float))
     rng = np.random.default_rng(a.seed)
     G = len(gidx)
     gl = [np.array(g) for g in gidx]
