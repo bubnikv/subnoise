@@ -59,6 +59,7 @@ One record per closed word, in order:
 |---|---|
 | edge rule in training (simulator `trunc_rule`, `--trunc-prob`, head `--aux-trunc`) | built, tested; pilot q7_m1b_trunc Monday ~04:35-07:05 |
 | prosigns in training (simulator symbols, `--prosign-prob`, head `--aux-join`; real cw-morse1 tags as letter pairs) | built, tested; pilot q7_m1b_trunc_join Monday ~07:05-09:35 |
-| kernel output of the new heads (dcws: today 42 log-probs + key-down logit per frame) | to do after the pilots: + 2 truncation logits + 1 run-together logit |
-| text decoder (dcwt + subnoise/stream_text.py): `~` and `<XY>` from the heads, word events | to do after the pilots |
+| kernel output of the new heads | done (27 Dec): blob n_aux 4 (key-down, truncated start / end, run together), `dcws_push_multi_aux` / `dcws_flush_multi_aux`; PyTorch parity on AVX2, SSE2, portable C |
+| text decoder: `~` and `<XY>` from the heads | done (27 Dec): `dcwt_push_aux` and its reference `StreamText.push(..., aux)`; identical text (randomized parity, gated and not, chunked) |
+| word events (section 4) | to do (after the pilots show the heads work) |
 | IonoSpotter: pre-roll from a look-ahead buffer, flush after the hangover | IonoSpotter side (decode_cw_v2.c already keeps a ~2 s pre-roll ring) |
