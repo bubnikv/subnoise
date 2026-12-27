@@ -6,6 +6,11 @@ posteriors), **M2** DX / contest operator assist, **M3** annotation model (self-
 record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
 data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
 
+**Broad text (q7_m1b_broad, 0.5 of scenes):** test split neutral on padded (+0.02), better on cut clips (−1.10
+[−1.43, −0.76]), calls padded 96.8 vs 96.2 %, bench −1.24 vs −1.14 dB, fewer false exchange tokens on noise; but on
+the independent validation recordings padded CER is worse (4.69 vs 4.34 %, +0.35 [+0.02, +0.68]) and cut is
+within noise. Not adopted for the teacher screen (architecture only against q7_t256s).
+
 **Evaluation finding (27 Dec):** in 153 of 5,556 cw-morse1 test clips (2.8 %) the front end's strongest peak is
 another station, > 40 Hz from the labelled tone, and every decoder copies that one (~100 % CER there): ~20 % of cut
 and ~42 % of padded errors. Re-scored with the front end on the labelled station (`eval_offair --tune label`,

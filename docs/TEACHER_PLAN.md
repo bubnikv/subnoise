@@ -90,16 +90,19 @@ lists or spot policies in decoder comparisons.
 - Online KD from q7_t256s (q7_m1b_kd256) is the one robust gain: padded CER −0.16 points on the test split and
   −0.43 on the independent validation recordings (label-tuned, paired block bootstrap), beyond seed spread. The
   student closes about half of the gap to its teacher (teacher −0.46 / −0.75): a better teacher is the lever.
-- q7_m1b_mr's gain did not reproduce on the validation recordings; broad text (q7_m1b_broad, 0.5) is neutral on
-  padded audio, better on cut clips (−1.10 on test, beyond the 0.34 seed spread), calls, false text and the bench.
+- q7_m1b_mr's gain did not reproduce on the validation recordings. Broad text (q7_m1b_broad, 0.5) helps on cut
+  test clips (−1.10), calls, false text and the bench, but padded CER on the validation recordings is worse (+0.35):
+  not in the teacher screen.
 - Evaluation: the cw-morse1 front end tuned to the strongest peak copied another station in 2.8 % of test clips
   (~42 % of padded errors); results are now reported tuned to the labelled station as well.
 
 ## Schedule (updated 27 Dec 09:40)
 
 1. Sunday: q7_m1b_bed, q7_m1b_unl, q7_m1b_unlp (pilots, single changes against q7_m1b).
-2. Sunday ~16:15 -> ~22:15: **q7_t256f_scr** (75k steps; broad text 0.5; noise-bed share from q7_m1b_bed, set
-   before it starts). Compared with q7_t256s on the label-tuned test and validation recordings.
+2. Sunday ~16:15 -> ~22:15: **q7_t256f_scr** (75k steps, architecture only against q7_t256s: same data, no broad
+   text; noise beds only if q7_m1b_bed clearly helps). Compared with q7_t256s on the label-tuned test and
+   validation recordings (q7_t256s had 250k steps: the screen is at a disadvantage) and on the simulator curve at
+   equal steps.
 3. Then q7_m1b_kd256_s2 (KD seed 2, compiled teacher), q7_m1b_empty, q7_m1b_nb (queue ends ~07:00 Monday).
 4. Monday: if t256f beats q7_t256s on real air, its full run (~20 h) and a student distilled from it (online KD,
    plus the unlabeled pool if q7_m1b_unl / unlp help); otherwise d384 or renting is not worth it yet.
