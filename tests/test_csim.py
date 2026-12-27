@@ -325,7 +325,7 @@ def test_trunc_rule_labels_and_targets():
     cut neighbour's visible end) are not labelled; the first / last word is truncated with < 5 dits. 20 WPM, no
     jitter: a dit is 60 ms. Without the rule the render is unchanged (5 values)."""
     from subnoise.sim.morse import KeyerStyle
-    from subnoise.sim.scene import Station
+    from subnoise.sim.scene import SceneConfig, Station
     dit = 1.2 / 20
 
     def run(text, lead, dur=12.0, rule=True):
