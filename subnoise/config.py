@@ -76,6 +76,9 @@ class ModelConfig:
     # stream's first word is truncated at its start / its last word at its end (the audio cannot show the word's
     # beginning or end: < 5 dits of silence to the stream edge); the text decoder marks such words
     trunc_head: bool = False
+    # run-together head (train.py --aux-join, simulator p_prosign): one logit per output frame, whether the character
+    # at a letter junction follows without a letter gap (a prosign: the text decoder prints <AR> for "AR")
+    join_head: bool = False
     # the input features' normalisation (FeatureConfig.normalization); "running" doubles the input channels
     input_norm: str = "window"
     # Streaming options (track B; the defaults are DeepCW's graph). A model computes each output frame

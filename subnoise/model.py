@@ -399,6 +399,8 @@ class NarrowConformer(nn.Module):
             self.aux_elem = nn.Linear(cfg.d_model, N_ELEM)
         if getattr(cfg, "trunc_head", False):
             self.aux_trunc = nn.Linear(cfg.d_model, 2)
+        if getattr(cfg, "join_head", False):
+            self.aux_join = nn.Linear(cfg.d_model, 1)
         if cfg.edge_taper > 0:
             self.edge = nn.Parameter(torch.zeros(2, cfg.d_model))   # [start, end]
 
@@ -462,7 +464,8 @@ class NarrowConformer(nn.Module):
         return torch.div(in_frames - 1, 2, rounding_mode="floor") + 1
 
     def forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None, return_aux: bool = False,
-                edges: tuple[bool, bool] = (True, True), return_elem: bool = False, return_trunc: bool = False):
+                edges: tuple[bool, bool] = (True, True), return_elem: bool = False, return_trunc: bool = False,
+                return_join: bool = False):
         """spec [B, C, T, F] -> log_probs [B, T', classes]. `lengths` = valid input frames.
         return_aux (aux_heads only): (log_probs, key-down logit [B, T'], SNR500 / 10 [B, T']).
         edges (edge_taper only): whether the input's (start, end) are the stream's real edges; a crop of a
@@ -502,5 +505,7 @@ class NarrowConformer(nn.Module):
                 out = out + (F.log_softmax(self.aux_elem(h), dim=-1),)
             if return_trunc:    # trunc_head: + word-completeness logits [B, T', 2] (start, end truncated)
                 out = out + (self.aux_trunc(h),)
+            if return_join:     # join_head: + run-together logit [B, T']
+                out = out + (self.aux_join(h).squeeze(-1),)
             return out
         return lp

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <array>
 #include <vector>
 
 #include "fft.h"
@@ -161,7 +162,14 @@ struct Scene {
     // (last) labelled word is "truncated" when that silence is < 5 dits: the audio cannot show whether it began
     // (ended) there. Fitted texts then end >= 5.5 dits before the window end. Dits of the target's speed.
     bool trunc_rule = false;
+    // Run-together targets: per output frame whether the second letter of a junction follows without a letter
+    // gap (a prosign symbol, prosign_letters) or after one (Rendered::joined); off: nothing computed
+    bool join_targets = false;
 };
+// prosign symbols of the text (one character each, sent run together): '+' <AR>, '=' <BT>, '*' <SK>, '(' <KN>,
+// '&' <AS>, '#' <BK>, '!' <SN>, '%' <HH>; their letters for the label (nullptr for other characters)
+const char *prosign_letters(char c);
+const char *morse_code(char c);
 
 double snr_to_amplitude(double snr500_db, double fs);
 // the station's real audio [n_ant][n] added into out; returns its label (characters wholly inside)
@@ -173,6 +181,10 @@ struct StationTruth {
     // window samples where the first word ends and the last word begins
     int trunc_start = -1, trunc_end = -1;
     int64_t first_word_end = -1, last_word_start = -1;
+    // join_targets: the junctions between consecutive labelled characters of a word, window samples (gap start,
+    // gap end) and 1 (run together, '^') / 0 (a letter gap)
+    std::vector<std::array<int64_t, 2>> join_gap;
+    std::vector<float> join_val;
 };
 std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out,
                            StationTruth *truth = nullptr);
@@ -190,6 +202,9 @@ struct Rendered {
     // frames up to that word's end (trunc_s), the same for the last word's end from that word's start (trunc_e);
     // NaN elsewhere and without a labelled character
     std::vector<float> trunc_s, trunc_e;
+    // join_targets only (else empty): per output frame 1 / 0 on a letter junction's frames (run together or not),
+    // NaN elsewhere
+    std::vector<float> joined;
 };
 
 Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool keep_audio);

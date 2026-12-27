@@ -37,6 +37,9 @@ struct SamplerCfg {
                                             // (fit off, lead -5..0.6 s): truncated characters and words at both
                                             // edges; 0: no draw at all
     bool trunc_rule = false;                // Scene::trunc_rule for every scene (labels + targets)
+    double p_prosign = 0.0;                 // scenes whose text gets run-together prosigns (<AR> <SK> <BT> <KN> <BK>
+                                            // <AS>, rarely <SN> <HH>: '^'); > 0 also turns Scene::join_targets on
+                                            // for every scene; 0: no draw at all
     double p_phase = 0.0;                   // scenes whose target has phase impairments (keyed oscillator,
                                             // oscillator wander, a frequency step): coherent input's robustness
     int feat_norm = 0;                      // FeatureCfg::norm

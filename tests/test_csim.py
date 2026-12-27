@@ -350,3 +350,32 @@ def test_trunc_rule_labels_and_targets():
     lab, s, e = run("CQ CQ CQ DE OK1IAK OK1IAK K", 0.5, dur=4.0)
     assert (s, e) == (0, 1) and lab.startswith("CQ") and len(lab) < 12
     assert len(run(t, 1.0, rule=False)) == 5                 # the rule off: render as before
+
+
+def test_prosign_symbols_labels_and_join_targets():
+    """Prosign symbols ('+' <AR>, '=' <BT>, '*' <SK>, ...) are keyed run together, labelled as their letters, and
+    with join_targets the junction inside them is 1, ordinary letter gaps 0, word gaps not targets."""
+    from subnoise.sim.morse import KeyerStyle
+    from subnoise.sim.scene import SceneConfig, Station
+
+    def run(text):
+        st = Station(text=text, style=KeyerStyle(wpm=20, jitter=0.0), snr_db=30.0, lead_s=1.0, fit=False)
+        d = sim_cpp.spec(SceneConfig(duration_s=12.0, target=st), np.random.default_rng(0))
+        d["join_targets"] = True
+        out = sim_cpp._csim.render(d, 1)
+        j = out[7]
+        return out[1], j[np.isfinite(j)], out[3]
+
+    lab, j, _ = run("W1AW = TEST +")
+    assert lab == "W1AW BT TEST AR" and (j == 1).sum() == 4 and (j == 0).sum() > 10   # 2 frames per 1-dit junction
+    assert run("A R")[1].size == 0                                               # a word gap: no target
+    lab, j, _ = run("AR")
+    assert lab == "AR" and set(j.tolist()) == {0.0}
+    s = sim_cpp.CppStream(seed=4, batch=32, threads=2, feat_norm="running", p_prosign=1.0)
+    b = next(iter(s))
+    assert len(b) == 9 and int((b[8] == 1).sum()) > 0 and not torch_isfinite_any(b[6])
+
+
+def torch_isfinite_any(x):
+    import torch
+    return bool(torch.isfinite(x).any())

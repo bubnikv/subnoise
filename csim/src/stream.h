@@ -27,6 +27,7 @@ struct Batch {
     std::vector<float> key;            // [batch][out_frames] key-down share per output frame
     std::vector<float> snr_inst;       // [batch][out_frames] instantaneous SNR500 (dB), NaN without a target
     std::vector<float> trunc_s, trunc_e;   // trunc_rule: [batch][out_frames] word-completeness targets (Rendered)
+    std::vector<float> joined;             // join_targets: [batch][out_frames] run-together targets (Rendered)
 };
 
 // subnoise.config.CHARS: ",./0123456789?A..Z" + " "; -1 for a character without a class

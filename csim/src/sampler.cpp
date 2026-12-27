@@ -105,6 +105,34 @@ Tx random_tx(Rng &rng, uint32_t kinds) {
     return tx;
 }
 
+// Run-together prosigns in a message (SamplerCfg::p_prosign): the words SK KN AR BK AS BT mostly sent as one
+// symbol (sim.h prosign_letters), and after one word in five a prosign (<BT> and <AR> most often, rarely <SN> / <HH>)
+std::string with_prosigns(const std::string &text, Rng &rng) {
+    std::vector<std::string> w;
+    {
+        std::string cur;
+        for (char c : text) {
+            if (c == ' ') { if (!cur.empty()) w.push_back(cur); cur.clear(); } else cur += c;
+        }
+        if (!cur.empty()) w.push_back(cur);
+    }
+    static const char *const pairs[][2] = {{"SK", "*"}, {"KN", "("}, {"AR", "+"}, {"BK", "#"}, {"AS", "&"}, {"BT", "="}};
+    for (auto &x : w)
+        for (const auto &p : pairs)
+            if (x == p[0] && rng.uniform() < 0.8) x = p[1];
+    // throughout the text (fitting it to the window keeps only part of it): after each word, one in five
+    std::vector<std::string> o;
+    static const char *const pool[] = {"=", "=", "=", "+", "+", "*", "(", "&", "#", "!", "%"};
+    for (const auto &x : w) {
+        o.push_back(x);
+        if (rng.uniform() < 0.2) o.push_back(pool[rng.integers(11)]);
+    }
+    w.swap(o);
+    std::string out;
+    for (size_t i = 0; i < w.size(); i++) out += (i ? " " : "") + w[i];
+    return out;
+}
+
 Receiver benign_receiver(Rng &rng, double pitch, double p_agc) {
     Receiver r;
     const double bw = log_uniform(rng, 250, 2700);
@@ -256,6 +284,7 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         const double room = cfg.duration_s - estimate_duration(t.text, t.style) - 0.5;
         t.lead_s = rng.uniform(0.05, std::max(0.1, room));
     }
+    if (cfg.p_prosign > 0 && rng.uniform() < cfg.p_prosign) t.text = with_prosigns(t.text, rng);
     if (cfg.p_edge > 0 && rng.uniform() < cfg.p_edge) {   // clips cut tight: the first mark at the start, or the
         if (rng.uniform() < 0.5) t.lead_s = rng.uniform(0.0, 0.03);         // last mark at the end of the window
         else t.end_margin_s = rng.uniform(0.0, 0.03);
@@ -283,6 +312,7 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         t.lead_s = rng.uniform(-5.0, 0.6);                   // dropped, truncated words flagged)
     }
     sc.trunc_rule = cfg.trunc_rule;
+    sc.join_targets = cfg.p_prosign > 0;
     sc.has_target = !(rng.uniform() < cfg.p_empty);
 
     auto other = [&](double off, double snr) {

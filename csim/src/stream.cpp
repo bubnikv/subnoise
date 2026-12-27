@@ -68,9 +68,17 @@ Batch BatchStream::render_batch(uint64_t index, double difficulty) const {
         b.snr_inst.insert(b.snr_inst.end(), r.snr.begin(), r.snr.end());
         b.trunc_s.insert(b.trunc_s.end(), r.trunc_s.begin(), r.trunc_s.end());
         b.trunc_e.insert(b.trunc_e.end(), r.trunc_e.begin(), r.trunc_e.end());
+        b.joined.insert(b.joined.end(), r.joined.begin(), r.joined.end());
         b.feats.insert(b.feats.end(), r.feats.begin(), r.feats.end());
         int64_t len = 0;
         for (char c : r.label) {
+            if (const char *pl = prosign_letters(c)) {     // a prosign symbol: its letters (sim.h)
+                for (; *pl; pl++) {
+                    b.targets.push_back(char_class(*pl));
+                    len++;
+                }
+                continue;
+            }
             const int k = char_class(c);
             if (k >= 0) {
                 b.targets.push_back(k);

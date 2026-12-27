@@ -25,6 +25,17 @@ const char *morse_code(char c) {
     case '2': return "..---"; case '3': return "...--"; case '4': return "....-"; case '5': return ".....";
     case '6': return "-...."; case '7': return "--..."; case '8': return "---.."; case '9': return "----.";
     case ',': return "--..--"; case '.': return ".-.-.-"; case '/': return "-..-."; case '?': return "..--..";
+    // prosigns, one symbol each (sent run together; the label writes their letters, prosign_letters)
+    case '+': return ".-.-.";   case '=': return "-...-";   case '*': return "...-.-";  case '(': return "-.--.";
+    case '&': return ".-...";   case '#': return "-...-.-"; case '!': return "...-.";   case '%': return "........";
+    default: return nullptr;
+    }
+}
+
+const char *prosign_letters(char c) {
+    switch (c) {
+    case '+': return "AR"; case '=': return "BT"; case '*': return "SK"; case '(': return "KN";
+    case '&': return "AS"; case '#': return "BK"; case '!': return "SN"; case '%': return "HH";
     default: return nullptr;
     }
 }
@@ -664,6 +675,33 @@ double snr_to_amplitude(double snr500_db, double fs) {
     return std::sqrt(2.0 * std::pow(10.0, snr500_db / 10) * n0 * 500.0);
 }
 
+// join targets (Scene::join_targets), kept out of line: the hot rendering code keeps its code generation (byte-identical
+// default scenes: with -march=native, inlining changes where multiply-adds are fused)
+__attribute__((noinline)) void join_truth(const std::string &text, const std::vector<size_t> &coded, const Keying &k,
+                                          int64_t pre, int first, int last, StationTruth *truth) {
+    for (int j = first; j <= last; j++) {
+        if (j > first && text.find(' ', coded[j - 1]) > coded[j]) {   // a letter gap (not a word gap): 0
+            truth->join_gap.push_back({k.spans[j - 1].b - pre, k.spans[j].a - pre});
+            truth->join_val.push_back(0.0f);
+        }
+        const char *pl = prosign_letters(text[coded[j]]);
+        if (!pl) continue;
+        // inside a prosign: the gap after its first letter's elements (the key-down gate's onsets in the span)
+        const int e1 = static_cast<int>(std::char_traits<char>::length(morse_code(pl[0])));
+        int marks = 0;
+        int64_t gap_a = -1;
+        for (int64_t q = k.spans[j].a; q < k.spans[j].b && q + 1 < static_cast<int64_t>(k.gate.size()); q++) {
+            if (k.gate[q] && !k.gate[q + 1] && ++marks == e1) gap_a = q + 1;
+            if (gap_a >= 0 && !k.gate[q] && k.gate[q + 1]) {
+                truth->join_gap.push_back({gap_a - pre, q + 1 - pre});
+                truth->join_val.push_back(1.0f);
+                break;
+            }
+        }
+    }
+
+}
+
 std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::vector<std::vector<float>> &out,
                            StationTruth *truth) {
     const int fs = sc.fs;
@@ -757,6 +795,7 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
             first = last = -1;
         }
     }
+    if (truth && sc.join_targets && first >= 0) join_truth(text, coded, k, pre, first, last, truth);
     std::string label;
     if (first >= 0) {
         const size_t i0 = coded[first], i1 = coded[last];
@@ -803,6 +842,19 @@ std::string render_station(const Station &st, const Scene &sc, Rng &rng, std::ve
     return label;
 }
 
+__attribute__((noinline)) void join_frames(const StationTruth &truth, int64_t hop, Rendered &r) {
+    // letter junctions: the frames whose centre lies in the gap, at least the nearest
+    r.joined.assign(static_cast<size_t>(r.out_frames), std::nanf(""));
+    for (size_t q = 0; q < truth.join_gap.size(); q++) {
+        const int64_t a = truth.join_gap[q][0], b = truth.join_gap[q][1];
+        const int64_t mid = (a + b) / 2;
+        const int tn = static_cast<int>(std::lround(static_cast<double>(mid) / hop));
+        if (tn >= 0 && tn < r.out_frames) r.joined[tn] = truth.join_val[q];
+        for (int t = std::max<int64_t>(0, a / hop); t < r.out_frames && t * hop <= b; t++)
+            if (t * hop >= a) r.joined[t] = truth.join_val[q];
+    }
+}
+
 Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool keep_audio) {
     Rng rng(seed);
     const size_t n = static_cast<size_t>(std::lround(sc.duration_s * sc.fs));
@@ -845,6 +897,7 @@ Rendered render_scene(const Scene &sc, uint64_t seed, const FeatureCfg &f, bool 
             r.snr[t] = static_cast<float>(sc.target.snr_db + 10.0 * std::log10(std::max(gp, 1e-6)));
         }
     }
+    if (sc.join_targets) join_frames(truth, 2 * f.hop_length, r);
     if (sc.trunc_rule) {        // word-completeness targets on the first / last word's frames (Rendered)
         r.trunc_s.assign(static_cast<size_t>(r.out_frames), std::nanf(""));
         r.trunc_e.assign(static_cast<size_t>(r.out_frames), std::nanf(""));
