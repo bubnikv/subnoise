@@ -1,0 +1,70 @@
+#!/bin/sh
+# Streaming kernel benchmark for any target: builds dcwsbench with the local C compiler (cc, gcc or clang; Termux:
+# pkg install clang), checks its outputs against the reference, measures speed, writes report.txt.
+#   sh run.sh            # all models, 1 and 16 channels per call, single thread
+#   QUICK=1 sh run.sh    # d96 only, fewer repetitions
+# Close other programs; on a Raspberry Pi or a phone keep it cool and on power (the report shows frequency and
+# temperature before and after, and whether the last repetition was slower than the first: throttling).
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+cd "$HERE"
+CC=${CC:-$(command -v cc || command -v clang || command -v gcc)}
+T=$($CC -dumpmachine)
+case "$T" in
+  x86_64*) ISA="-march=x86-64-v3"; ISA_NAME="AVX2+FMA" ;;
+  aarch64*|arm64*) ISA="-march=armv8-a"; ISA_NAME="NEON (AArch64)" ;;
+  arm*hf*|armv7*) ISA="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard"; ISA_NAME="NEON (AArch32, VFPv4)" ;;
+  *) ISA=""; ISA_NAME="portable C" ;;
+esac
+REP="$HERE/report.txt"
+info() {
+  echo "date: $(date -u +%FT%TZ)"
+  echo "uname: $(uname -a)"
+  echo "compiler: $CC ($T): $($CC --version 2>&1 | head -1)"
+  grep -m1 -E 'model name|Hardware|Model' /proc/cpuinfo 2>/dev/null || true
+  grep -m1 -E '^Features|^flags' /proc/cpuinfo 2>/dev/null | cut -c1-200 || true
+  echo "cpus: $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo ?)"
+  [ -r /proc/device-tree/model ] && echo "board: $(tr -d '\0' < /proc/device-tree/model)"
+  [ -r /sys/firmware/devicetree/base/model ] && echo "board: $(tr -d '\0' < /sys/firmware/devicetree/base/model)"
+  return 0
+}
+state() {   # frequencies (MHz) and temperatures (C) where readable
+  f=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null | awk '{printf "%d ", $1/1000}')
+  t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | awk '{printf "%.0f ", $1/1000}')
+  echo "$1: cpu MHz [${f:-n/a}] temp C [${t:-n/a}]"
+}
+{
+  info
+  echo "build: $CC -O3 $ISA -ffast-math ($ISA_NAME) and portable C"
+} | tee "$REP"
+$CC -O3 $ISA -ffast-math -o dcwsbench dcwsbench.c -lm
+$CC -O3 -ffast-math -o dcwsbench_generic dcwsbench.c -lm
+MODELS=${MODELS:-$(ls models/*.dcws | sed 's#models/##; s#\.dcws##')}
+REPS=5
+[ "${QUICK:-0}" = 1 ] && { MODELS=d96; REPS=3; }
+state before | tee -a "$REP"
+fail=0
+for m in $MODELS; do
+  for b in dcwsbench dcwsbench_generic; do
+    for c in 1 16; do
+      [ $b = dcwsbench_generic ] && [ $c = 16 ] && continue
+      line=$(./$b models/$m.dcws mags.bin --nch $c --reps $REPS --ref ref/$m.bin 2>&1) || fail=1
+      printf '%s %s nch %s: %s\n' "$m" "$b" "$c" "$(echo "$line" | tr '\n' ' ')" | tee -a "$REP"
+    done
+  done
+done
+# all cores at once (a skimmer's load): one copy per CPU, d96, 16 channels per call; shared caches, memory
+# bandwidth and heat show as a higher per-copy CPU time than the single-copy figure above
+N=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+[ "${QUICK:-0}" = 1 ] || {
+  i=0
+  while [ $i -lt "$N" ]; do ./dcwsbench models/d96.dcws mags.bin --nch 16 --reps 3 > par.$i.txt 2>&1 & i=$((i + 1)); done
+  wait
+  cat par.*.txt | awk -v n="$N" '{for (i = 1; i <= NF; i++) if ($i == "min") s += $(i + 1)} END {
+    printf "d96 all cores (%d copies at once, nch 16): mean cpu_ms_per_chs %.4f, channels_per_core %.0f, machine %.0f\n",
+           n, s / n, 1 / (s / n) * 1000, n * 1000 / (s / n)}' | tee -a "$REP"
+  rm -f par.*.txt
+}
+state after | tee -a "$REP"
+[ $fail = 0 ] && echo "all parity checks passed" | tee -a "$REP" || echo "SOME PARITY CHECKS FAILED" | tee -a "$REP"
+echo "report: $REP (send it back)"

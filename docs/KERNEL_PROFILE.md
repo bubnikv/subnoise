@@ -84,3 +84,17 @@ taskset -c 0-11 engine/kernel/build/kbench e04 engine/kernel/build/libdcwn.so <e
 taskset -c 0-11 engine/kernel/build/kbench stream engine/kernel/build/libdcws.so <d96.dcws> <mags.bin> --reps 5
 engine/kernel/bench/ab.sh stream <libA.so> <libB.so> <blob.dcws>      # A/B with output parity
 ```
+
+## Portable benchmark pack (27 Dec)
+
+`python scripts/make_benchpack.py --out DIR` writes DIR and DIR.tar.gz (12 MB): dcws.c, a standalone driver
+(engine/kernel/benchpack/dcwsbench.c: no dlopen, POSIX clocks, perf counters only where allowed), run.sh, 8 minutes
+of simulator magnitude streams, random-weight blobs in the M1 shapes (d64 / d96 / d128) and this machine's AVX2
+outputs as the reference. On a target (skimmer PC, Raspberry Pi, Android under Termux) `sh run.sh` needs only a C
+compiler; it builds the SIMD and the portable variants, checks parity (log-probabilities within 0.02, top class
+differing in at most 0.1 % of frames), reports CPU ms per channel-second (minimum, median, last/first for
+throttling), state per channel, CPU frequencies and temperatures before and after, and one copy per CPU at once
+(all cores busy). Here (i5-13400 P-core, loaded machine): d64 0.26, d96 0.46, d128 0.74 ms per channel-second with
+AVX2; portable C 1.27 / 2.40 / 3.68 (an SSE build gains nothing by auto-vectorisation: 2.3 ms at d96).
+NEON (27 Dec): micro-kernels for every row count (the remainder rows were scalar C), a 6 x 8 tile on AArch32
+(16 vector registers) and an FMA fallback (vfmaq_n_f32 is AArch64-only); not yet compiled or run on ARM.
