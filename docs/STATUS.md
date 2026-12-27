@@ -21,6 +21,20 @@ and ~42 % of padded errors. Re-scored with the front end on the labelled station
 | q7_t256s | 8.8 / 4.5 % | 7.0 / 2.5 % |
 | CWformer (own front end, ignores our tuning) | 4.3 / 6.5 % | 4.3 / 6.5 % |
 
+Paired against q7_m1b (scripts/offair_compare.py: same clips, 95 % block bootstrap over 224 blocks of 25 consecutive
+clips; the test split is only 3 recordings), label-tuned, CER difference in points:
+
+| | cut | padded |
+|---|---|---|
+| q7_m1b_s2 (seed 2) | +0.34 [+0.11, +0.58] | −0.06 [−0.19, +0.09] |
+| q7_m1b_kd256 | **−1.27** [−1.56, −0.96] | **−0.16** [−0.29, −0.04] |
+| q7_m1b_mr | **−1.21** [−1.70, −0.75] | −0.07 [−0.22, +0.08] |
+| q7_t256s (teacher) | −1.63 [−2.09, −1.21] | −0.46 [−0.61, −0.31] |
+
+Seed 2 alone moves cut CER by 0.34 (outside its clip-sampling interval): training-run spread is the stricter
+yardstick. kd256 and mr pass it on cut clips by ~4x; on padded clips only kd256 is beyond clip noise, by about
+the size of the seed spread.
+
 Rankings unchanged; differences between models are clearer (padded q7_m1b 3.0 vs kd256 2.8 vs teacher 2.5).
 Comparisons with CWformer stay on the peak columns (or both tuned alike). `scripts/collect_report.py` shows both;
 runs/retune_watch.sh re-scores each queue job after its evaluations.
