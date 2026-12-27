@@ -259,15 +259,25 @@ runs/retune_watch.sh re-scores each queue job after its evaluations.
 - `runs/pool_watch.sh` (unlabeled pool + q7_t256s posteriors, 72+ shards, 175k windows), `runs/bed_watch.sh`
   (beds_v2, 13k beds), downloads (4 lanes), `runs/pin_cores.sh`.
 
-## Open decisions for the user (Monday)
+## Open decisions for the user (updated 27 Dec evening)
 
-1. M1: d64 windowed vs d96 streaming (q7_m1a vs q7_m1b, plus the distilled, call-label and multirate variants);
-   so far d96 streaming leads on every real-air measure at e04's CPU.
-2. Word gate: 0.6 + 3 s (rule) or 0.5 + 3 s.
-3. Sunday GPU slots: second seeds of winners, narrow-band d96 (attention 1 s / 0.25 s), multirate conformer,
-   screening runs at 75k steps.
-4. Whether to start IonoSpotter integration of the streaming kernel (C greedy decoder with silence rule and gates,
-   halved state).
+1. **Teacher:** if q7_t256f_scr beats its matched control q7_t256s_75k on the label-tuned test and validation
+   recordings (Monday ~02:30), start the full run (`#train q7_t256f` draft: 250k steps, ~20 h, noise beds 0.5)
+   and then the distilled student (`#train q7_m1b_kdf`); otherwise d384 / renting is not worth it yet.
+2. **Broad text:** better on cut test clips, calls, false text and the synthetic bench, but worse on padded audio
+   of both HDSDR recordings (validation +0.35 / letters +0.46). Keep it out (real-air accuracy) or in at a lower
+   share (less contest / English bias)? Not in any queued job now.
+3. **Noise beds:** recommended (decoding neutral, false text on independent noise recordings 47 -> 9 chars/h);
+   in the drafts for the full teacher and the student.
+4. **M1:** q7_m1b (d96 streaming) + online KD; q7_m1b_kd256_unl (KD + unlabeled OK1HRA rows) is the queued
+   candidate (~08:30 Monday). Multirate (q7_m1b_mr) not adopted: same CPU, gain did not reproduce.
+5. **IonoSpotter integration** of the streaming kernel: now one x86 library (AVX2 / SSE2 at load), NEON on AArch64
+   and 32-bit Raspberry Pi OS (parity under qemu), 0.82 MB per channel, 16 ms hop measured harmless (~0.1 point),
+   2-3 s pre-roll needed. Remaining on our side: the word-event API (shapes IonoSpotter's interface: your call),
+   device numbers from the benchmark pack (a Pi and a phone), float16 K/V (halves memory; needs a CER check).
+6. **Word gate:** 0.6 + 3 s (rule) or 0.5 + 3 s (unchanged).
+7. **More independent real recordings:** every verdict rests on ~4 large recordings (cw-morse1 test 3 + 1
+   validation recording). Labelled recordings from other stations would firm up all decisions.
 
 ## Next (agent)
 
