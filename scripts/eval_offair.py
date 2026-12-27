@@ -105,6 +105,17 @@ def pad_noise(x: np.ndarray, fs: int, seconds: float, seed: int, shaped: bool = 
     return np.concatenate([rng.normal(0, lvl, n), x, rng.normal(0, lvl, n)]).astype(np.float32)
 
 
+def tune(x: np.ndarray, fs: int, tone, how: str = "peak", off_hz: float = 40.0) -> float:
+    """The frequency the front end centres on: the clip's strongest peak in 400-1000 Hz (peak: as every run before
+    27 Dec), or the labelled station's tone (label: when the peak is more than off_hz away from it, the peak is
+    another signal; a skimmer gives each signal its own channel). label falls back to the peak without a tone."""
+    pk = dw.spectrum_peaks(x, fs, 400, 1000, 1)
+    peak = pk[0][0] if pk else 700.0
+    if how == "label" and tone and 300.0 <= tone <= 1200.0 and abs(peak - tone) > off_hz:
+        return float(tone)
+    return peak
+
+
 def load_models(specs):
     """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,silence,kernel,onepass] | name=onnx:narrow.onnx (our tile decoder) |
     name=kernel:blob (a window-kernel blob, e04's: the C kernel) | name=deepcw:model.onnx[:mode][:L,G,S] (an external
@@ -162,6 +173,8 @@ def run(a):
     # resume only into a run with the same settings (CODEX follow-up: clip ids alone mixed incompatible rows)
     conf = {"split": a.split, "pad": a.pad, "pad_noise": a.pad_noise, "models": list(a.models), "limit": a.limit,
             "stride": a.stride}
+    if a.tune != "peak":                         # older runs (no key) tuned to the peak
+        conf["tune"] = a.tune
     conf_path = Path(a.out) / "run_config.json"
     if pred_path.exists():
         if conf_path.exists() and json.loads(conf_path.read_text()) != conf:
@@ -175,8 +188,7 @@ def run(a):
                 continue
             x, fs = read_wav(r["wav_bytes"])
             x = pad_noise(x, fs, a.pad, i, shaped=a.pad_noise == "shaped")
-            pk = dw.spectrum_peaks(x, fs, 400, 1000, 1)
-            pitch = pk[0][0] if pk else 700.0
+            pitch = tune(x, fs, r["tone_hz"], a.tune)
             z = stft_complex(dw.to_tile_rate(x, fs, pitch), WIDE)
             mag = np.abs(z).astype(np.float32)
             hyp = {}
@@ -262,6 +274,9 @@ def main():
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS, help="name=checkpoint.pt or name=onnx:path")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--stride", type=int, default=1, help="every Nth verified clip (a deterministic subsample)")
+    ap.add_argument("--tune", choices=("peak", "label"), default="peak",
+                    help="front-end frequency: the strongest peak (default, as before) or the labelled tone where the "
+                         "peak is > 40 Hz off it (another signal: 2.8 %% of test clips, ~40 %% of padded errors)")
     ap.add_argument("--threads", type=int, default=3)
     ap.add_argument("--out", default="runs/offair/test_cut")
     ap.add_argument("--summary", help="only summarise an existing predictions.jsonl")

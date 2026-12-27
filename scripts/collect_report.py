@@ -39,10 +39,13 @@ def tables(path: Path):
     return out
 
 
-def collect(glob: str, rows: list[str], skip_cols: int):
-    """{model: {row: (value, source)}} from the newest summary per model."""
+def collect(glob: str, rows: list[str], skip_cols: int, label: bool | None = False):
+    """{model: {row: (value, source)}} from the newest summary per model. label: only runs re-scored with the front
+    end tuned to the labelled station (<run>_label, scripts/offair_retune.py), False: only the others, None: all."""
     res: dict = collections.defaultdict(dict)
     for p in sorted(RUNS.glob(glob), key=lambda p: p.stat().st_mtime):
+        if label is not None and p.parent.name.endswith("_label") != label:
+            continue
         for hdr, tab in tables(p):
             for j, m in enumerate(hdr[skip_cols:], skip_cols):
                 for r in rows:
@@ -91,6 +94,10 @@ def main():
     pads = collect("offair/*test*padshaped*/summary.md", ["all", "SNR<10"], 2)
     for k, v in cut0.items():
         cut.setdefault(k, {}).update(v)
+    cutl = collect("offair/*test*cut*/summary.md", ["all", "SNR<10"], 2, label=True)
+    for k, v in collect("offair/*test*pad0*/summary.md", ["all", "SNR<10"], 2, label=True).items():
+        cutl.setdefault(k, {}).update(v)
+    padl = collect("offair/*test*pad1*/summary.md", ["all", "SNR<10"], 2, label=True)
     ft = collect("falsetext/*/summary.md", ["real", "noiserec", "sim"], 2)
     ok = collect("ok1hra/*/summary.md", ["all", "SNR 10-19", "SNR < 10"], 4)
     models = sorted(set(cut) | set(pad) | set(pads) | set(ft) | set(ok))
@@ -98,11 +105,14 @@ def main():
     L += ["## Real air\n",
           "Off air: cw-morse1 test CER, all / below 10 dB (as cut; padded 1 s; padded shaped). False text per hour on "
           "real noise and noise recordings: call-shaped / exchange tokens / characters. OK1HRA: CW Skimmer's call "
-          "copied, all / Skimmer SNR 10-19 (busts in brackets).\n",
-          "| model | as cut | padded | padded shaped | false text real | false text noiserec | OK1HRA all | OK1HRA 10-19 |",
-          "|---|---|---|---|---|---|---|---|"]
+          "copied, all / Skimmer SNR 10-19 (busts in brackets). Tuned to label: the same clips with the front end "
+          "on the labelled station where the strongest peak is another signal (offair_retune.py; 2.8 % of clips).\n",
+          "| model | as cut | padded | cut, tuned to label | padded, tuned to label | padded shaped | false text real | "
+          "false text noiserec | OK1HRA all | OK1HRA 10-19 |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
     for m in models:
         L.append(f"| {m} | {g(cut, m, 'all')} / {g(cut, m, 'SNR<10')} | {g(pad, m, 'all')} / {g(pad, m, 'SNR<10')} | "
+                 f"{g(cutl, m, 'all')} / {g(cutl, m, 'SNR<10')} | {g(padl, m, 'all')} / {g(padl, m, 'SNR<10')} | "
                  f"{g(pads, m, 'all')} / {g(pads, m, 'SNR<10')} | {g(ft, m, 'real')} | {g(ft, m, 'noiserec')} | "
                  f"{g(ok, m, 'all')} | {g(ok, m, 'SNR 10-19')} |")
     L += ["\nSources (newest summary per model and test: an exploratory view; release comparisons need one paired "
