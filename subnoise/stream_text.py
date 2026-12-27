@@ -14,6 +14,14 @@ evaluation's stitcher decoding (subnoise.eval.stitch.PosteriorStitcher on one wi
 Characters leave when their span closes (no gate) or when their word is decided (gate). The key and character
 gates
 of the stitcher are not implemented (unused by the M1 settings).
+
+Auxiliary heads (push(..., aux): per frame the logits of the word-completeness and run-together heads, libdcws's
+dcws_push_multi_aux: truncated start, truncated end, run together; docs/DECODER_OUTPUT_CONTRACT.md): characters
+then leave with their word (at its close; with the gate when it is decided). Inside a word, characters whose
+junction reads run together (mean probability > 0.5 over the junction's frames) print as one tag, <AR>; the
+stream's first word gets a leading '~' when the truncated-start probability over its frames (from the stream's
+start to its end) is > 0.5, and a word still open at the flush a trailing '~' by the truncated-end head over its
+frames (to the stream's end). Without aux the text is exactly as before.
 """
 from __future__ import annotations
 
@@ -52,9 +60,20 @@ class StreamText:
         self.out_any = False
         self.space_due = False
         self.buf = []
+        self.aux = None                  # per received frame (truncated start, truncated end, run together) probabilities
+        self.first_done = False          # the stream's first word decided
 
     # --- frames ------------------------------------------------------------------------------------------------
-    def push(self, logp: np.ndarray, key_logit: np.ndarray) -> str:
+    def push(self, logp: np.ndarray, key_logit: np.ndarray, aux: np.ndarray | None = None) -> str:
+        if aux is not None:
+            p = 1.0 / (1.0 + np.exp(-np.asarray(aux, np.float64).reshape(len(key_logit), 3)))
+            if self.aux is None:
+                if self.t or self.cur_lp is not None:
+                    raise ValueError("aux from the stream's first push on, or never")
+                self.aux = []
+            self.aux.extend(p.tolist())
+        elif self.aux is not None:
+            raise ValueError("aux missing: this stream was started with aux")
         for lp, k in zip(np.asarray(logp, np.float32), np.asarray(key_logit, np.float32)):
             if self.cur_lp is not None:
                 self._frame(self.prev_lp, self.cur_lp, lp, self.cur_k)
@@ -68,7 +87,10 @@ class StreamText:
             self.cur_lp = None
         self.prev_lp = None
         self._close_span()
+        open_at_flush = bool(self.word)
         self._close_word()
+        if open_at_flush and self.aux is not None and self.pending:
+            self.pending[-1] = self.pending[-1][:2] + (True,)     # the last word: no word gap after it
         self._decide(1 << 60, True)
         return self._take()
 
@@ -129,7 +151,7 @@ class StreamText:
         if self.lg is not None and sp[3] >= self.lg:
             self.conf_ends.append(sp[2])
             self.last_conf = max(self.last_conf, sp[2])
-        if self.lg is None:                                    # no gate: the character leaves now
+        if self.lg is None and self.aux is None:               # no gate: the character leaves now
             if self.space_due and self.out_any:
                 self.buf.append(" ")
             self.buf.append(CHARS[sp[0]])
@@ -142,7 +164,7 @@ class StreamText:
 
     def _close_word(self):
         """The open word ends at a word boundary (a space follows it)."""
-        if self.lg is None:
+        if self.lg is None and self.aux is None:
             self.space_due = self.space_due or self.out_any
             return
         if self.word:
@@ -152,10 +174,35 @@ class StreamText:
             self.pending[-1] = (self.pending[-1][0], True)
 
     # --- output ------------------------------------------------------------------------------------------------
+    def _word_text(self, w, first: bool, last: bool) -> str:
+        """A decided word's text: plain, or with the auxiliary heads' tags and truncation marks."""
+        if self.aux is None:
+            return "".join(CHARS[s[0]] for s in w)
+        a = self.aux
+        mean = lambda i0, i1, j: sum(a[f][j] for f in range(i0, i1 + 1)) / (i1 - i0 + 1)   # noqa: E731
+        parts, run = [], [CHARS[w[0][0]]]
+        for prev, cur in zip(w, w[1:]):
+            g0, g1 = prev[2] + 1, cur[1] - 1                  # the junction: blank frames between the two spans
+            if g1 < g0:
+                g0, g1 = prev[2], cur[1]
+            if mean(g0, g1, 2) > 0.5:
+                run.append(CHARS[cur[0]])
+            else:
+                parts.append(run)
+                run = [CHARS[cur[0]]]
+        parts.append(run)
+        txt = "".join(("<" + "".join(r) + ">") if len(r) > 1 else r[0] for r in parts)
+        if first and mean(0, w[-1][2], 0) > 0.5:
+            txt = "~" + txt
+        if last and mean(w[0][1], len(a) - 1, 1) > 0.5:
+            txt = txt + "~"
+        return txt
+
     def _decide(self, now, final):
         out = self.buf
         while self.pending:
-            w, spaced = self.pending[0]
+            w, spaced = self.pending[0][:2]
+            last = len(self.pending[0]) > 2 and self.pending[0][2]
             end = w[-1][2]
             if self.lg is not None and not final and now <= end + self.ctx:
                 break
@@ -164,9 +211,10 @@ class StreamText:
                     self.ctx and any(w[0][1] - self.ctx <= f <= end + self.ctx for f in self.conf_ends)):
                 if self.space_due and self.out_any:
                     out.append(" ")
-                out.append("".join(CHARS[s[0]] for s in w))
+                out.append(self._word_text(w, not self.first_done, last))
                 self.out_any = True
                 self.space_due = False
+            self.first_done = True
             if spaced:
                 self.space_due = True
         if self.lg is not None and self.conf_ends:       # keep only what a later decision can still use

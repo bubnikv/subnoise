@@ -69,3 +69,51 @@ def test_rounding_and_reuse_after_flush():
         second = st.push(lp[600:], kl[600:]) + st.flush()
         assert first == decode(lp[:600], kl[:600], word_gate=0.5, word_gate_ctx_s=1.0)
         assert second.strip() == decode(lp[600:], kl[600:], word_gate=0.5, word_gate_ctx_s=1.0).strip()
+
+
+def _frames(seq):
+    """seq of (symbol or None for blank, frames) -> log-probs [T, 42] (one class at ~1), key logits [T]."""
+    from subnoise.config import BLANK_INDEX, CHARS
+    rows = []
+    for sym, n in seq:
+        c = BLANK_INDEX if sym is None else CHARS.index(sym)
+        for _ in range(n):
+            r = np.full(42, -12.0, np.float32)
+            r[c] = -1e-4
+            rows.append(r)
+    lp = np.stack(rows)
+    return lp, np.where(lp.argmax(1) == BLANK_INDEX, -3.0, 3.0).astype(np.float32)
+
+
+def _aux(T, join=(), trunc_s=-5.0, trunc_e=-5.0):
+    """Aux logits [T, 3]: truncated start / end everywhere, run together +5 on the given frame ranges."""
+    a = np.full((T, 3), -5.0, np.float32)
+    a[:, 0], a[:, 1] = trunc_s, trunc_e
+    for i0, i1 in join:
+        a[i0:i1, 2] = 5.0
+    return a
+
+
+def test_aux_heads_tags_and_truncation_marks():
+    from subnoise.stream_text import StreamText
+    seq = [(None, 30), ("C", 3), (None, 3), ("Q", 3), (None, 80), ("A", 3), (None, 2), ("R", 3), (None, 2),
+           ("K", 3), (None, 30)]
+    lp, k = _frames(seq)
+    T = len(lp)
+    st = StreamText(word_gap_s=1.0)
+    assert st.push(lp, k) + st.flush() == "CQ ARK"                            # no aux: as before
+    j0 = 30 + 3 + 3 + 3 + 80 + 3                                              # the A-R junction's blank frames
+    for kw, want in ((dict(), "CQ ARK"), (dict(join=[(j0, j0 + 2)]), "CQ <AR>K"),
+                     (dict(join=[(j0, j0 + 2), (j0 + 5, j0 + 7)]), "CQ <ARK>"),
+                     (dict(trunc_s=5.0), "~CQ ARK"), (dict(trunc_e=5.0), "CQ ARK~")):   # ARK still open at the flush
+                                                                                # (0.9 s of blanks < the word gap)
+        st = StreamText(word_gap_s=1.0)
+        got = st.push(lp, k, _aux(T, **kw)) + st.flush()
+        assert got == want, (kw, got)
+    lp2, k2 = _frames(seq[:-1])                                               # the stream ends inside ARK's word
+    st = StreamText(word_gap_s=1.0)
+    assert st.push(lp2, k2, _aux(len(lp2), trunc_e=5.0)) + st.flush() == "CQ ARK~"
+    st = StreamText(word_gap_s=1.0)                                           # chunked pushes: the same text
+    a = _aux(T, join=[(j0, j0 + 2)], trunc_s=5.0)
+    out = "".join(st.push(lp[i:i + 7], k[i:i + 7], a[i:i + 7]) for i in range(0, T, 7)) + st.flush()
+    assert out == "~CQ <AR>K"
