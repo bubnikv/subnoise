@@ -63,6 +63,10 @@ State 0.96 MB per open channel at d96 (0.64 MB at d64) before the planned halvin
   (+0.13 [+0.01, +0.25]); calls copied 96-97 % either way. At most ~0.1 point: the 16 ms frames can feed our models
   as they are; a 15 ms path or a fine-tune on channelizer frames only if the replay shows more. The channelizer's
   prototype response (window shape) is not part of this test.
+- **Edge rule (agreed 27 Dec):** pre-roll >= 1 s (2-3 s preferred) from a look-ahead buffer ahead of the signal
+  detector, flush only after the hangover's trailing noise; a character with less than a character space of noise
+  to the stream edge is not decoded (decoder guard) and its word is flagged incomplete, so no shortened or
+  remainder call is spotted.
 - **Pre-roll matters** (lifecycle step 1): our models are clearly worse on audio that starts or stops at the signal
   (cw-morse1 cut vs padded clips: 8.6 vs 3.0 % CER for q7_m1b, label-tuned; first / last characters and the running
   normalisation's warm-up), so the 3 s pre-roll and the flush after the trailing silence are not optional.

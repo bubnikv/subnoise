@@ -58,6 +58,19 @@ effect). Recommended for the full teacher run and the next students (the screen 
 the independent validation recordings padded CER is worse (4.69 vs 4.34 %, +0.35 [+0.02, +0.68]) and cut is
 within noise. Not adopted for the teacher screen (architecture only against q7_t256s).
 
+**Edge characters (27 Dec evening; scripts/edge_tests/, synthetic Morse with exact element timing, 20 and 6 dB):**
+e04 and CWformer decode whatever touches the audio edge: intact characters 99-100 %, but a truncated character
+comes out as its visible remainder in ~98 % (a cut "I" reads "E": busted calls). Our streaming models drop
+anything at the edge (intact 1-11 %, truncated 0-2 % remainders); they switch at about one dit (intact 95-100 %
+with 50-100 ms of noise before / after the mark), every decoder is at 100 % beyond a character space.
+**Agreed rule (user):** a first / last character is decoded only when at least a character space (~3 dits, with
+jitter tolerance) of noise separates it from the stream edge; closer ones are not decoded and their word is
+flagged incomplete. Enforced by a decoder guard (stream text decoder: character frames + key-down, dit length
+from the stream's own marks), not by the model. IonoSpotter: pre-roll >= 1 s (2-3 s preferred) from a look-ahead
+buffer before the detector, flush only after the hangover. Consequence: the cw-morse1 "as cut" score (median
+52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
+q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
+
 **Evaluation finding (27 Dec):** in 153 of 5,556 cw-morse1 test clips (2.8 %) the front end's strongest peak is
 another station, > 40 Hz from the labelled tone, and every decoder copies that one (~100 % CER there): ~20 % of cut
 and ~42 % of padded errors. Re-scored with the front end on the labelled station (`eval_offair --tune label`,
