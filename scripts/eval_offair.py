@@ -54,6 +54,18 @@ DEFAULT_MODELS = ["e04=onnx:ref/deepcw-engine/model_narrow.onnx", "run5a=checkpo
                   "run12=checkpoints/run12/best.pt"]
 
 
+PROSIGN_TOKENS = {"+": "AR", "=": "BT"}         # decoders' own prosign tokens (CWformer, DeepFist), as letters
+
+
+def norm_prosigns(s: str) -> str:
+    """norm with prosigns kept as their letters: reference tags (<AR>, <BT>, ...) and decoders' tokens ('+' = AR,
+    '=' = BT, <SK> ...) become letter pairs, in place (as DeepCW prints them; the training labels since 27 Dec)."""
+    s = re.sub(r"<([A-Za-z]+)>", lambda m: m.group(1), (s or "").upper())
+    for k, v in PROSIGN_TOKENS.items():
+        s = s.replace(k, v)
+    return " ".join("".join(ch for ch in s if ch in OK).split())
+
+
 def norm(s: str) -> str:
     s = re.sub(r"<[^>]+>", " ", (s or "").upper())
     return " ".join("".join(ch for ch in s if ch in OK).split())

@@ -40,12 +40,17 @@ def main():
     ap.add_argument("--boot", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--block", type=int, default=25, help="consecutive clips of a recording per resampling unit")
+    ap.add_argument("--prosigns", action="store_true",
+                    help="prosigns scored as their letters (reference tags and decoders' tokens: eval_offair.norm_prosigns); "
+                         "default: deleted from both, as before")
     ap.add_argument("--no-spaces", action="store_true",
                     help="letters only (spaces removed from reference and output): many cw-morse1 references follow the "
                          "sender's timing inside words and calls ('W7 G KF'), so spacing differences are partly the "
                          "reference's convention")
     a = ap.parse_args()
-    from eval_offair import norm
+    from eval_offair import norm, norm_prosigns
+    if a.prosigns:
+        norm = norm_prosigns       # noqa: F811
     from subnoise.eval.score import lev
     sets = [load(s) for s in a.runs]
     common = set.intersection(*(set(r) for _, r in sets))

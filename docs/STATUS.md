@@ -71,6 +71,12 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**cw-morse1 cut clips under the rule (scripts/edge_tests/real_rule.py):** the dataset cut every clip about one dit
+from its first and last mark (test: median 51 / 52 ms, median dit 50 ms), so under the agreed rule every clip's
+first and last symbol is undecidable: the "as cut" test lies wholly in the "do not decode" zone. Decoders print the
+undecidable first / last symbol anyway: e04 94 / 95 %, CWformer 92 / 94 %, q7_m1b 94 / 88 %, kd256 94 / 90 %,
+q7_m1a 85 / 77 %. Not a target; the padded test and the synthetic sweep in dits are.
+
 **Prosigns (27 Dec evening; scripts/edge_tests/prosign_test.py):** run-together prosigns, synthetic: DeepCW prints
 letter pairs (AR SK BT KN BK 100 %, AS as A / L), CWformer its own tokens (+ <SK> = <KN> <AS>; BK as '-'), DeepFist
 mostly wrong letters, ours nothing (cw-morse1's 2,314 train tags were deleted from the labels; the simulator sends
