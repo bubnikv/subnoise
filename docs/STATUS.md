@@ -247,18 +247,17 @@ runs/retune_watch.sh re-scores each queue job after its evaluations.
   2.2-2.5 M cycles (0.58 ms); our streaming kernel d64 1.4 M (0.6×), **d96 2.3 M (≈1.0×: at budget, not under)**,
   d128 4.1 M (1.8×). Evaluation can run through the kernels (identical results, `@kernel`, `kernel:<blob>`).
 
-## Running (local; logs in runs/, gitignored)
+## Running (local; logs in runs/, gitignored) — 27 Dec 17:00
 
-- **Queue 7** (`runs/q7_runner.sh`, jobs `runs/q7_jobs.txt` reread before each job, `runs/queue7.log`): done
-  q7_t128s, q7_m1a, q7_m1b; running **q7_t256s** (d256 teacher, 250k, ~Sat 06:00; moved ahead of the call-harvest
-  wait at 19:28, the GPU had idled 1.7 h); then q7_m1a_calls (~08:30), q7_m1a_empty, q7_m1a_elem, q7_m1a_kd,
-  q7_m1b_kd, q7_tcn, q7_gru, q7_m1b_kd256, q7_m1b_mr (multirate): ends ~Sun 06:30. Sunday's free slots are filled on
-  Saturday afternoon from the results (second seed of the best M1 variant, narrow-band d96). Each finished job
-  gets its standard evaluations; `runs/ok1hra_watch.sh` scores each on OK1HRA v2.
-- `runs/pin_cores.sh`: training on P-cores 0-9, all other jobs on CPUs 10-15 (+18 % training throughput).
-- OK1HRA tier-1 call harvest (`scripts/ok1hra_harvest.py` → `/mnt/data/subnoise/derived/ok1hra_calls_{w,r}`),
-  A3 faded real shards (`cwm1_train_w12_fade`), second-pass replay (`runs/skimmer/v1_20m_1129_full`), confidence
-  ensemble (`runs/ensemble/conf_v1`), replay rescore with plausible / likely-false spots.
+- **Queue 7** (`runs/q7_runner2.sh`, jobs `runs/q7_jobs.txt` reread before each job, `runs/queue7.log`): done
+  through q7_m1b_unlp. Running **q7_t256f_scr** (full-context d256 x 6 teacher screen, 75k steps, 212 samples/s,
+  ~22:35 + evaluations), then q7_t256s_75k (matched control, ~01:35), q7_m1b_rbal (recording balance, ~04:00),
+  q7_m1b_kd256_unl (online KD + unlabeled rows, ~08:30), q7_m1b_empty, q7_m1b_nb (~13:30 Monday). Commented out:
+  q7_m1b_mr_kd256, q7_m1b_l4, q7_gru_b, KD seed 2; Monday drafts q7_t256f (full teacher) and q7_m1b_kdf (student).
+- `runs/retune_watch2.sh`: each finished job re-scored with the front end on the labelled station (test) and
+  evaluated on the independent validation recordings (`runs/offair/valclean_pad{0,1}_label_<job>`).
+- `runs/pool_watch.sh` (unlabeled pool + q7_t256s posteriors, 72+ shards, 175k windows), `runs/bed_watch.sh`
+  (beds_v2, 13k beds), downloads (4 lanes), `runs/pin_cores.sh`.
 
 ## Open decisions for the user (Monday)
 
