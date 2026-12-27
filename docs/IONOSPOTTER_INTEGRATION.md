@@ -67,7 +67,7 @@ State 0.96 MB per open channel at d96 (0.64 MB at d64) before the planned halvin
   parity checked under qemu (docs/KERNEL_PROFILE.md); speed on devices: the benchmark pack
   (scripts/make_benchpack.py, `sh run.sh` on the target).
 - **Memory.** 0.82 MB per open channel at d96 (values in a single ring since 27 Dec; float16 K/V would halve it again, needs a CER check); at
-  300 keyed channels ≈ 290 MB now.
+  300 keyed channels ≈ 250 MB.
 - **Licences (user's decision).** IonoSpotter is GPL-3.0-or-later. dcws.c's SIMD structure follows SDRIAK's kernel
   (GPL-3.0-or-later): compatible. Weights: q7_m1b was trained on our simulator plus cw-morse1 clips (owner-
   authorised "for training and evaluating CW receivers", CC0 / CC BY 4.0 parts; the data itself is not
