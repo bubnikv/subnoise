@@ -237,6 +237,9 @@ class CStreamText:
             lib.dcwt_open.argtypes = [ctypes.c_int] + [ctypes.c_double] * 4
             lib.dcwt_push.restype = ctypes.c_long
             lib.dcwt_push.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
+            lib.dcwt_push_aux.restype = ctypes.c_long
+            lib.dcwt_push_aux.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                          ctypes.c_long]
             lib.dcwt_flush.restype = ctypes.c_long
             lib.dcwt_flush.argtypes = [ctypes.c_void_p]
             lib.dcwt_text.restype = ctypes.c_char_p
@@ -253,12 +256,15 @@ class CStreamText:
             raise MemoryError("dcwt")
         return self._lib.dcwt_text(self.s).decode() if n else ""
 
-    def push(self, logp: np.ndarray, key_logit: np.ndarray) -> str:
+    def push(self, logp: np.ndarray, key_logit: np.ndarray, aux: np.ndarray | None = None) -> str:
         lp = np.ascontiguousarray(logp, np.float32)
         k = np.ascontiguousarray(key_logit, np.float32)
         if lp.ndim != 2 or lp.shape[1] != NUM_CLASSES or len(k) != len(lp):
             raise ValueError("logp [n, 42] and key_logit [n]")
-        return self._text(self._lib.dcwt_push(self.s, lp.ctypes.data, k.ctypes.data, len(lp)))
+        if aux is None:
+            return self._text(self._lib.dcwt_push(self.s, lp.ctypes.data, k.ctypes.data, len(lp)))
+        a = np.ascontiguousarray(aux, np.float32).reshape(len(lp), 3)
+        return self._text(self._lib.dcwt_push_aux(self.s, lp.ctypes.data, k.ctypes.data, a.ctypes.data, len(lp)))
 
     def flush(self) -> str:
         return self._text(self._lib.dcwt_flush(self.s))

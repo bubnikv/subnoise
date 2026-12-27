@@ -94,8 +94,11 @@ def _aux(T, join=(), trunc_s=-5.0, trunc_e=-5.0):
     return a
 
 
-def test_aux_heads_tags_and_truncation_marks():
-    from subnoise.stream_text import StreamText
+@pytest.mark.parametrize("impl", ["py", "c"])
+def test_aux_heads_tags_and_truncation_marks(impl):
+    from subnoise.stream_text import CStreamText, StreamText
+    if impl == "c":
+        StreamText = CStreamText      # noqa: N806
     seq = [(None, 30), ("C", 3), (None, 3), ("Q", 3), (None, 80), ("A", 3), (None, 2), ("R", 3), (None, 2),
            ("K", 3), (None, 30)]
     lp, k = _frames(seq)
@@ -117,3 +120,34 @@ def test_aux_heads_tags_and_truncation_marks():
     a = _aux(T, join=[(j0, j0 + 2)], trunc_s=5.0)
     out = "".join(st.push(lp[i:i + 7], k[i:i + 7], a[i:i + 7]) for i in range(0, T, 7)) + st.flush()
     assert out == "~CQ <AR>K"
+
+
+@pytest.mark.parametrize("gate", [0.0, 0.6])
+def test_aux_c_matches_reference_random(gate):
+    """Random streams (characters, blanks, spaces, junctions of varying length) with random smooth aux logits:
+    libdcwt's text equals the reference's, whole and in chunked pushes, gated and not."""
+    from subnoise.config import CHARS
+    from subnoise.stream_text import CStreamText, StreamText
+    rng = np.random.default_rng(7)
+    letters = [c for c in CHARS if c != " "]
+    for trial in range(40):
+        seq = [(None, int(rng.integers(0, 40)))]
+        for _ in range(int(rng.integers(1, 14))):
+            seq.append((str(rng.choice(letters)), int(rng.integers(1, 5))))
+            r = rng.random()
+            seq.append((None, int(rng.integers(1, 4)) if r < 0.6 else int(rng.integers(20, 90))))
+            if r > 0.9:
+                seq.append((" ", 2))
+        lp, k = _frames([s for s in seq if s[1] > 0])
+        lp = lp + rng.normal(0, 0.3, lp.shape).astype(np.float32)       # some confidence variation
+        T = len(lp)
+        aux = np.cumsum(rng.normal(0, 1.2, (T, 3)), 0).astype(np.float32) / 3.0
+        kw = dict(word_gap_s=1.0, word_gate=gate, word_gate_ctx_s=1.0 if gate else 0.0)
+        outs = []
+        for impl in (StreamText, CStreamText):
+            st = impl(**kw)
+            outs.append(st.push(lp, k, aux) + st.flush())
+            st = impl(**kw)
+            ch = int(rng.integers(1, 30))
+            outs.append("".join(st.push(lp[i:i + ch], k[i:i + ch], aux[i:i + ch]) for i in range(0, T, ch)) + st.flush())
+        assert len(set(outs)) == 1, (trial, outs)
