@@ -5,7 +5,7 @@
  *  - many channels per call (dcws_push_multi): every position-independent step (front-end convolutions as im2col
  *    products, projections, FFNs, q/k/v, GLU, output head) runs as ONE GEMM over the ready frames of all channels;
  *  - GEMM micro-kernels for every row count 1..6, each with enough columns for 8-12 independent FMA chains
- *    (AVX2+FMA; NEON 6x16; portable C), so a pass's last rows do not fall back to a latency-bound loop;
+ *    (AVX2+FMA; NEON 6x16 on AArch64, 6x8 on AArch32; portable C), so a pass's last rows do not fall back to a latency-bound loop;
  *  - attention in blocks of consecutive queries of one head over their common key window (keys transposed in a
  *    doubled ring: contiguous, no modulo), the relative bias read in place, values accumulated in registers;
  *  - the depthwise convolution vectorised over channels; exponentials by an inline Cephes polynomial (AVX2);
@@ -202,13 +202,62 @@ ROWS_FN(6, 1) ROWS_FN(5, 1) ROWS_FN(4, 1) ROWS_FN(3, 2) ROWS_FN(2, 2) ROWS_FN(1,
 #ifndef GEMM_PANEL
 #define GEMM_PANEL 32      /* columns per weight panel: k x 32 floats stay in L1 across the row tiles */
 #endif
+#elif ISA_NEON
+/* AArch64: 32 vector registers, 6 rows x 16 columns = 24 accumulators. AArch32 (32-bit Raspberry Pi OS, older
+ * Android): 16 registers, 6 x 8 = 12. vfmaq_n_f32 exists only on AArch64; AArch32 fuses with vfmaq_f32 where the
+ * FPU has VFPv4 (-mfpu=neon-vfpv4) and multiplies-adds unfused otherwise. One or two rows take twice the columns
+ * (more independent chains without spilling). */
+#if defined(__aarch64__)
+#define NEON_NV 4
+#define NFMA(a, w, x) vfmaq_n_f32(a, w, x)
+#else
+#define NEON_NV 2
+#if defined(__ARM_FEATURE_FMA)
+#define NFMA(a, w, x) vfmaq_f32(a, w, vdupq_n_f32(x))
+#else
+#define NFMA(a, w, x) vmlaq_n_f32(a, w, x)
+#endif
+#endif
+/* R rows x 4 NV columns from column j0: R * NV accumulators */
+INLINE void mk_neon(const int R, const int NV, const float *X, int ldx, int k, const float *W, int np,
+                    const float *B, float *Y, int ldy, int j0) {
+    float32x4_t acc[6][8];
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < NV; v++) acc[r][v] = vld1q_f32(B + j0 + 4 * v);
+    const float *w = W + j0;
+    for (int kk = 0; kk < k; kk++, w += np) {
+        float32x4_t wv[8];
+        for (int v = 0; v < NV; v++) wv[v] = vld1q_f32(w + 4 * v);
+        for (int r = 0; r < R; r++) {
+            const float x = X[(size_t)r * ldx + kk];
+            for (int v = 0; v < NV; v++) acc[r][v] = NFMA(acc[r][v], wv[v], x);
+        }
+    }
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < NV; v++) vst1q_f32(Y + (size_t)r * ldy + j0 + 4 * v, acc[r][v]);
+}
+
+/* columns [j0, j1) of R rows (j1 - j0 a multiple of 16: every layer's columns are padded to 16) */
+INLINE void rows_neon(const int R, const int NV, const float *X, int ldx, int k, const float *W, int np,
+                      const float *B, float *Y, int ldy, int j0, int j1) {
+    for (; j0 + 4 * NV <= j1; j0 += 4 * NV) mk_neon(R, NV, X, ldx, k, W, np, B, Y, ldy, j0);
+    for (; j0 < j1; j0 += 4) mk_neon(R, 1, X, ldx, k, W, np, B, Y, ldy, j0);
+}
+
+#define ROWS_FN(R, NV) static void rows##R(const float *X, int ldx, int k, const float *W, int np, const float *B, \
+                                           float *Y, int ldy, int j0, int j1) { rows_neon(R, NV, X, ldx, k, W, np, B, Y, ldy, j0, j1); }
+ROWS_FN(6, NEON_NV) ROWS_FN(5, NEON_NV) ROWS_FN(4, NEON_NV) ROWS_FN(3, NEON_NV)   /* 3 x 2 NV would spill */
+ROWS_FN(2, 2 * NEON_NV) ROWS_FN(1, 2 * NEON_NV)
+#ifndef GEMM_PANEL
+#define GEMM_PANEL 32
+#endif
 #endif
 
 static void gemm(const lin *L, const float *X, int ldx, int rows, float *Y, int ldy) {
     const int k = L->k, np = L->np;
     const float *W = L->wt, *B = L->b;
     int r = 0;
-#if ISA_AVX2
+#if ISA_AVX2 || ISA_NEON
     typedef void (*rk)(const float *, int, int, const float *, int, const float *, float *, int, int, int);
     static const rk tail[6] = {0, rows1, rows2, rows3, rows4, rows5};
     for (int j0 = 0; j0 < np; j0 += GEMM_PANEL) {
@@ -217,29 +266,8 @@ static void gemm(const lin *L, const float *X, int ldx, int rows, float *Y, int 
         if (r < rows) tail[rows - r](X + (size_t)r * ldx, ldx, k, W, np, B, Y + (size_t)r * ldy, ldy, j0, j1);
     }
     return;
-#elif ISA_NEON
-    for (; r + 6 <= rows; r += 6) {
-        const float *xs[6];
-        for (int i = 0; i < 6; i++) xs[i] = X + (size_t)(r + i) * ldx;
-        for (int j = 0; j < np; j += 16) {
-            float32x4_t a[6][4];
-            for (int i = 0; i < 6; i++)
-                for (int v = 0; v < 4; v++) a[i][v] = vld1q_f32(B + j + 4 * v);
-            const float *w = W + j;
-            for (int kk = 0; kk < k; kk++, w += np) {
-                float32x4_t w0 = vld1q_f32(w), w1 = vld1q_f32(w + 4), w2 = vld1q_f32(w + 8), w3 = vld1q_f32(w + 12);
-                for (int i = 0; i < 6; i++) {
-                    float xv = xs[i][kk];
-                    a[i][0] = vfmaq_n_f32(a[i][0], w0, xv); a[i][1] = vfmaq_n_f32(a[i][1], w1, xv);
-                    a[i][2] = vfmaq_n_f32(a[i][2], w2, xv); a[i][3] = vfmaq_n_f32(a[i][3], w3, xv);
-                }
-            }
-            for (int i = 0; i < 6; i++)
-                for (int v = 0; v < 4; v++) vst1q_f32(Y + (size_t)(r + i) * ldy + j + 4 * v, a[i][v]);
-        }
-    }
 #endif
-    for (; r < rows; r++) {                            /* portable C (and the NEON remainder) */
+    for (; r < rows; r++) {                            /* portable C */
         const float *x = X + (size_t)r * ldx;
         float *y = Y + (size_t)r * ldy;
         for (int j = 0; j < np; j++) y[j] = B[j];
