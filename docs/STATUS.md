@@ -6,6 +6,20 @@ posteriors), **M2** DX / contest operator assist, **M3** annotation model (self-
 record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
 data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
 
+**Caveat and per-recording check (27 Dec):** the evidence rests on few large recordings: test = kc2lrc (3,640
+clips), HDSDR 14046 kHz (1,855), forty.wav (61); the independent validation set is 91 % one recording (HDSDR
+7040 kHz, 1,741 of 1,915 clips) plus short websdr snippets. Padded, label-tuned, change against q7_m1b in points
+(letters only in brackets):
+
+| recording | q7_m1b | seed 2 | kd256 | mr | broad | t256s |
+|---|---|---|---|---|---|---|
+| kc2lrc (test) | 1.89 % | −0.09 (−0.10) | **−0.14 (−0.23)** | −0.09 (−0.08) | −0.07 (−0.01) | −0.33 (−0.25) |
+| HDSDR 14046 kHz (test) | 5.55 % | +0.02 (−0.09) | **−0.24 (−0.33)** | −0.03 (−0.02) | +0.22 (+0.02) | −0.78 (−0.74) |
+| HDSDR 7040 kHz (validation) | 4.21 % | −0.18 (−0.25) | **−0.46 (−0.48)** | −0.38 (−0.25) | +0.43 (+0.51) | −0.96 (−0.73) |
+
+kd256 beats q7_m1b on each large recording, each time by more than seed 2 does; broad text is neutral on
+kc2lrc and worse on both HDSDR recordings. More independent real recordings would make every verdict firmer.
+
 **Spacing vs letters (27 Dec):** after label tuning, word spaces are 44-56 % of the remaining padded errors (deleted
 spaces 5x inserted). Many are the references following the sender's timing inside words and calls ("W7 G KF",
 "A L S O", "5 6 9 E M 2 6") where the model writes the word ("W7GKF"): partly the reference's convention, so
