@@ -49,6 +49,41 @@ FS = 8000
 WIN_S = 12.0
 N_IN, N_OUT = 801, 401           # input frames (hop 48 at 3200 Hz) and output frames (stride 2: 30 ms)
 IDX = {c: i for i, c in enumerate(CHARS)}
+MORSE_LEN = {c: len(m) for c, m in {"A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.", "G": "--.",
+             "H": "....", "I": "..", "J": ".---", "K": "-.-", "L": ".-..", "M": "--", "N": "-.", "O": "---",
+             "P": ".--.", "Q": "--.-", "R": ".-.", "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--",
+             "X": "-..-", "Y": "-.--", "Z": "--.."}.items()}
+
+
+def norm_prosigns(text: str):
+    """(--prosigns pairs) The reviewed text with each prosign tag (<AR>, <BT>, <SK>, ...) written as its letters,
+    in place (as DeepCW prints them), and for every letter of a tag after its first: (index of that character in
+    the label, number of the tag's symbol among the text's symbols, the element count before the junction). The
+    label otherwise as eval_offair.norm. Symbols: the text's characters and tags in order, as the annotation
+    database's symbol_index."""
+    import re
+    out, joins, sym = [], [], 0
+    for tok in re.findall(r"<[A-Za-z]+>|\s+|.", (text or "").upper()):
+        if tok.isspace():
+            if out and out[-1] != " ":
+                out.append(" ")
+            continue
+        if tok.startswith("<") and len(tok) > 2:
+            letters = tok[1:-1]
+            elems = 0
+            for j, ch in enumerate(letters):
+                if j > 0:
+                    joins.append((len(out), sym, elems))
+                out.append(ch)
+                elems += MORSE_LEN.get(ch, 0)
+            sym += 1
+            continue
+        if tok in IDX and tok != " ":
+            out.append(tok)
+            sym += 1
+    label = "".join(out).strip()
+    lead_sp = len("".join(out)) - len("".join(out).lstrip())
+    return label, [(i - lead_sp, sy, e) for i, sy, e in joins]
 
 
 def shaped_noise(x: np.ndarray, n: int, rng) -> np.ndarray:
@@ -109,14 +144,19 @@ def key_share(marks, lead_s: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 def process(job):
-    path, copies, max_s, edge_prob, out, seed, aug, feat_norm, min_pad_dits = job
+    path, copies, max_s, edge_prob, out, seed, aug, feat_norm, min_pad_dits, prosigns = job
     import pyarrow.parquet as pq
     db = sqlite3.connect(f"file:{CW / 'annotations.sqlite'}?mode=ro", uri=True)
     cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz", "dit_ms", "character_wpm"]
     feats, keys, kmasks, has, tg, off, snrs, nominal, ids = [], [], [], [], [], [0], [], [], []
+    jn, jfr, joff = [], [], [0]       # --prosigns pairs: joined characters (label index, output frame or -1)
     for batch in pq.ParquetFile(path).iter_batches(batch_size=64, columns=cols):
         for r in batch.to_pylist():
-            t = norm(r["text"])
+            joins = []
+            if prosigns:
+                t, joins = norm_prosigns(r["text"])
+            else:
+                t = norm(r["text"])
             if not r["verified"] or not t:
                 continue
             with wave.open(io.BytesIO(r["wav_bytes"])) as w:
@@ -126,8 +166,15 @@ def process(job):
             if fs != FS or len(x) > max_s * FS or len(x) < 0.2 * FS:
                 continue
             row = db.execute("select id from clips where clip_id=?", (r["clip_id"],)).fetchone()
-            marks = [(a, b) for a, b in db.execute("select start_us, end_us from marks where clip=? order by "
-                                                  "symbol_index, mark_index", (row[0],))] if row else []
+            rows_ = db.execute("select symbol_index, start_us, end_us from marks where clip=? order by "
+                               "symbol_index, mark_index", (row[0],)).fetchall() if row else []
+            marks = [(a, b) for _, a, b in rows_]
+            symbols = []                                    # per symbol (character or prosign) its marks
+            for si, a, b in rows_:
+                if not symbols or symbols[-1][0] != si:
+                    symbols.append((si, []))
+                symbols[-1][1].append((a, b))
+            symbols = [m_ for _, m_ in symbols]
             if aug and (not marks or r["snr_250hz_db"] is None or r["snr_250hz_db"] < aug["min_snr"]):
                 continue                                    # channel augmentation needs a strong, marked donor
             min_pad_s = 0.0
@@ -161,6 +208,14 @@ def process(job):
                     continue
                 feats.append(tile.astype(np.float16))
                 ks, km = key_share(marks, lead / FS)
+                for ci, sy, el in joins:   # the junction inside a prosign: between its marks el - 1 and el
+                    fr = -1
+                    if sy < len(symbols) and 0 < el < len(symbols[sy]):
+                        t_s = lead / FS + 0.5 * (symbols[sy][el - 1][1] + symbols[sy][el][0]) * 1e-6
+                        fr = int(np.floor((t_s + FRAME_S / 2) / FRAME_S))
+                    jn.append(ci)
+                    jfr.append(fr if 0 <= fr < N_OUT else -1)
+                joff.append(len(jn))
                 keys.append(ks.astype(np.float16))
                 kmasks.append(km.astype(np.float16))
                 has.append(bool(marks))
@@ -171,7 +226,11 @@ def process(job):
                 ids.append(r["clip_id"])
     name = Path(out) / (Path(path).stem + ".npz")
     if feats:
-        np.savez(name, feats=np.stack(feats), key=np.stack(keys), key_mask=np.stack(kmasks), has_key=np.array(has),
+        extra = {}
+        if prosigns:
+            extra = dict(joined=np.array(jn, np.int32), joined_frame=np.array(jfr, np.int32),
+                         joined_off=np.array(joff, np.int64))
+        np.savez(name, **extra, feats=np.stack(feats), key=np.stack(keys), key_mask=np.stack(kmasks), has_key=np.array(has),
                  snr_nominal=np.array(nominal),
                  targets=np.array(tg, np.int8), offsets=np.array(off, np.int64), snr=np.array(snrs),
                  clip_id=np.array(ids), norm=np.array(feat_norm))
@@ -196,6 +255,10 @@ def main():
                          "clip's own added to a random SNR (eval_faded_real.render); labels unchanged")
     ap.add_argument("--aug-snr", type=float, nargs=2, default=[-3.0, 15.0], help="--channel-aug: SNR range, 250 Hz")
     ap.add_argument("--aug-min-snr", type=float, default=15.0, help="--channel-aug: donors at least this strong")
+    ap.add_argument("--prosigns", choices=("drop", "pairs"), default="drop",
+                    help="reviewed prosign tags (<AR>, <BT>, ...): drop (as before) or pairs: written as their letters "
+                         "(AR, BT: as DeepCW prints them), and each join stored (joined / joined_frame / joined_off: "
+                         "the label index of the letter that follows without a letter gap, its output frame)")
     ap.add_argument("--min-pad-dits", type=float, default=0.0,
                     help="> 0: at least this many of the clip's dits of padding on both sides (no edge placement): "
                          "complete first / last words under the simulator's truncation rule (train.py --trunc-rule)")
@@ -205,7 +268,8 @@ def main():
     files = sorted(glob.glob(str(CW / "clips" / a.split / "*.parquet")))
     files = files[:a.limit] if a.limit else files
     aug = {"snr": a.aug_snr, "min_snr": a.aug_min_snr} if a.channel_aug else None
-    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug, a.input_norm, a.min_pad_dits) for f in files]
+    jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug, a.input_norm, a.min_pad_dits,
+             a.prosigns == "pairs") for f in files]
     total = 0
     with Pool(a.workers) as pool:
         for name, n in pool.imap_unordered(process, jobs):
@@ -215,6 +279,7 @@ def main():
         f"# cw-morse1 {a.split} clips as 12 s training windows\n\nscripts/prep_real_clips.py --split {a.split} "
         f"--copies {a.copies} --max-s {a.max_s} --edge-prob {a.edge_prob} --seed {a.seed}"
         f"{' --min-pad-dits %g' % a.min_pad_dits if a.min_pad_dits else ''}"
+        f"{' --prosigns pairs' if a.prosigns == 'pairs' else ''}"
         f"{' --channel-aug --aug-snr %g %g --aug-min-snr %g' % (*a.aug_snr, a.aug_min_snr) if a.channel_aug else ''}"
         f"; {total} windows.\n"
         "Derived from parsimo2010/cw-morse1 (owner-authorised for training/evaluating CW receivers; CC0; CC BY 4.0 "
