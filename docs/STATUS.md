@@ -20,6 +20,11 @@ data, a large full-context teacher, distillation on unlabeled real air; call lab
   rate) against q7_m1b's 3: 619k vs 439k parameters, the same CPU (measured on the optimised kernel, which runs
   rate-2 layers: 0.459 vs 0.447 ms per channel-second, equal instruction counts), more state (1.26 vs 0.82 MB per
   channel). The gain may come from the fourth layer, not the rates: q7_m1b_l4 (4 full-rate layers) queued.
+- Where the cut-clip gain is (4,438 test clips of >= 3 characters): last character wrong 23.5 % (q7_m1b; seed 2
+  the same) -> 16.1 % (kd256) / 17.0 % (mr); interior CER 10.3 -> 8.8 / 9.0 %; first character 15.1 -> 14.0 /
+  13.8 %. Padded clips are flat, so the gain is robustness to audio that starts or stops at the signal (no noise
+  around it, the running normalisation still warming up). It counts in a skimmer whose channels open at the onset
+  without pre-roll or end without a flush after silence; with ~1 s of pre-roll and a flush it is small.
 - Queued their combination, **q7_m1b_mr_kd256**, before q7_gru_b (queue ends ~06:00 Monday).
 
 **Evening 26 Dec:**
