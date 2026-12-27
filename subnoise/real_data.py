@@ -16,10 +16,13 @@ class RealPool:
     check(cfg) refuses a model whose input it does not match."""
 
     def __init__(self, directory: str | Path, seed: int = 0, as_kind: int | None = None,
-                 posteriors: str | None = None):
+                 posteriors: str | None = None, balance: float = 0.0):
         """as_kind: every window gets this label kind (2: unlabeled, distillation only), whatever its shard says.
         posteriors: a tag of scripts/kd_posteriors.py; only shards with <directory>/post-<tag>/<shard> are loaded,
-        and post_idx / post_lp [N, 401, k] hold the teacher's top-k classes and log-probabilities."""
+        and post_idx / post_lp [N, 401, k] hold the teacher's top-k classes and log-probabilities.
+        balance: windows drawn with weight n_rec ** -balance, n_rec the number of windows of their recording
+        (<directory>/clip_recording.tsv, scripts/real_recordings.py): 0 uniform (the default, as before), 0.5 square
+        root, 1 every recording equally often."""
         files = sorted(glob.glob(str(Path(directory) / "*.npz")))
         self.post_idx = self.post_lp = None
         self.skipped = 0
@@ -31,7 +34,7 @@ class RealPool:
         if not files:
             raise FileNotFoundError(f"no .npz shards in {directory}" + (f" with posteriors {posteriors}" if posteriors
                                                                          else ""))
-        feats, keys, kms, has, tg, lens, norms, kinds, pis, plps = [], [], [], [], [], [], set(), [], [], []
+        feats, keys, kms, has, tg, lens, norms, kinds, pis, plps, cids = [], [], [], [], [], [], set(), [], [], [], []
         for f in files:
             z = np.load(f)
             if posteriors is not None:
@@ -41,6 +44,10 @@ class RealPool:
                 pis.append(pz["idx"])
                 plps.append(pz["lp"])
             norms.add(str(z["norm"]) if "norm" in z.files else "window")
+            if balance:
+                if "clip_id" not in z.files:
+                    raise ValueError(f"{f}: no clip_id, needed for balance")
+                cids.append(z["clip_id"])
             feats.append(z["feats"])
             keys.append(z["key"])
             kms.append(z["key_mask"] if "key_mask" in z.files else np.ones_like(z["key"]))   # per-frame mask
@@ -69,6 +76,20 @@ class RealPool:
             self.post_idx, self.post_lp = np.concatenate(pis), np.concatenate(plps)
         self.last_idx = None                           # the windows of the latest sample()
         self.rng = np.random.default_rng(seed)
+        self.p = None                                  # sampling weights (balance), None: uniform
+        self.n_recordings = None
+        if balance:
+            tsv = Path(directory) / "clip_recording.tsv"
+            if not tsv.exists():
+                raise FileNotFoundError(f"{tsv} (scripts/real_recordings.py) needed for balance")
+            rec = dict(line.rstrip("\n").split("\t") for line in open(tsv))
+            names = np.array([rec.get(c, "?") for c in np.concatenate(cids)])
+            _, inv, cnt = np.unique(names, return_inverse=True, return_counts=True)
+            w = cnt[inv].astype(np.float64) ** -balance
+            self.p = w / w.sum()
+            self.n_recordings = len(cnt)
+            share = np.bincount(inv, weights=self.p)
+            self.eff_recordings = float(1.0 / (share ** 2).sum())
 
     def check(self, cfg) -> None:
         """The model's input contract against the shards: normalisation, channels, magnitude input."""
@@ -82,7 +103,7 @@ class RealPool:
         return len(self.feats)
 
     def sample(self, n: int):
-        idx = self.rng.integers(len(self), size=n)
+        idx = self.rng.integers(len(self), size=n) if self.p is None else self.rng.choice(len(self), size=n, p=self.p)
         self.last_idx = idx
         f = torch.from_numpy(self.feats[idx].astype(np.float32))
         if f.ndim == 3:

@@ -165,6 +165,9 @@ def main():
                     help="fine-tune: start from this checkpoint's weights and model config (fresh optimiser and schedule)")
     ap.add_argument("--real-data", default=None, help="scripts/prep_real_clips.py output: real windows mixed in")
     ap.add_argument("--real-frac", type=float, default=0.25, help="--real-data: share of each batch that is real")
+    ap.add_argument("--real-balance", type=float, default=0.0,
+                    help="--real-data: draw windows with weight (windows of their recording) ** -B: 0 uniform (default), "
+                         "0.5 square root (cw-morse1 train: effective recordings 8 -> 20), 1 equal per recording")
     ap.add_argument("--call-data", default=None,
                     help="shards whose rows may be call-only (kind 1): trained by partial CTC ([*] call [*])")
     ap.add_argument("--call-loss", choices=("contains", "partial"), default="contains",
@@ -332,7 +335,10 @@ def main():
               f"{args.call_data}; {n_call} rows a batch, weight {args.call_weight}")
     if args.real_data:
         from subnoise.real_data import RealPool, mix_batch
-        pool = RealPool(args.real_data, seed=args.seed)
+        pool = RealPool(args.real_data, seed=args.seed, balance=args.real_balance)
+        if pool.p is not None:
+            print(f"real windows balanced over {pool.n_recordings} recordings (balance {args.real_balance}): "
+                  f"effective {pool.eff_recordings:.1f}")
         try:
             pool.check(model.cfg if hasattr(model, "cfg") else cfg)
         except ValueError as e:

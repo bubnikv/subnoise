@@ -194,6 +194,8 @@ def run(a):
             "stride": a.stride}
     if a.exclude_train_recordings:
         conf["exclude_train_recordings"] = True
+    if a.time_scale != 1.0:
+        conf["time_scale"] = a.time_scale
     if a.tune != "peak":                         # older runs (no key) tuned to the peak
         conf["tune"] = a.tune
     conf_path = Path(a.out) / "run_config.json"
@@ -209,7 +211,11 @@ def run(a):
                 continue
             x, fs = read_wav(r["wav_bytes"])
             x = pad_noise(x, fs, a.pad, i, shaped=a.pad_noise == "shaped")
-            pitch = tune(x, fs, r["tone_hz"], a.tune)
+            tone = r["tone_hz"]
+            if a.time_scale != 1.0:                  # the samples read at fs * s: time / s, pitch * s
+                fs = fs * a.time_scale
+                tone = tone * a.time_scale if tone else tone
+            pitch = tune(x, fs, tone, a.tune)
             z = stft_complex(dw.to_tile_rate(x, fs, pitch), WIDE)
             mag = np.abs(z).astype(np.float32)
             hyp = {}
@@ -298,6 +304,9 @@ def main():
     ap.add_argument("--exclude-train-recordings", action="store_true",
                     help="skip clips of recordings that also have train clips (validation: 2 of 15 recordings, 3,281 "
                          "of 5,198 clips; what remains is independent of training like the test split)")
+    ap.add_argument("--time-scale", type=float, default=1.0,
+                    help="read each clip's samples at fs x this (time compressed by it, pitch raised by it): 16/15 = "
+                         "1.0667 is IonoSpotter's 16 ms channelizer hop fed to a model trained on 15 ms frames")
     ap.add_argument("--tune", choices=("peak", "label"), default="peak",
                     help="front-end frequency: the strongest peak (default, as before) or the labelled tone where the "
                          "peak is > 40 Hz off it (another signal: 2.8 %% of test clips, ~40 %% of padded errors)")

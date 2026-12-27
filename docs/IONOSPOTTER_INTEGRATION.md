@@ -60,10 +60,9 @@ State 0.96 MB per open channel at d96 (0.64 MB at d64) before the planned halvin
   our model the 16/15 hop reads every speed 6.7 % faster. Measure first (bench with the channelizer path, or
   audio time-compressed by 15/16, which is the same thing); if it costs, either a 15 ms frame path in the bank or a
   short fine-tune on channelizer frames (SDRIAK's port of the channelizer can render them).
-- **Pre-roll.** Open a dcws channel with IonoSpotter's ~2 s pre-roll (decode_cw_v2's ring) pushed first and flush
-  after the transmission's trailing silence: our models are measurably worse on audio that starts or stops at the
-  signal (cw-morse1 cut vs padded clips: 10.4 vs 4.9 % CER for q7_m1b, mostly the first / last characters and the
-  running normalisation's warm-up).
+- **Pre-roll matters** (lifecycle step 1): our models are clearly worse on audio that starts or stops at the signal
+  (cw-morse1 cut vs padded clips: 8.6 vs 3.0 % CER for q7_m1b, label-tuned; first / last characters and the running
+  normalisation's warm-up), so the 3 s pre-roll and the flush after the trailing silence are not optional.
 - **Lookahead.** ~2.2 s algorithmic (attention band 0.5 s right + conv, per layer) plus the word gate's up to 3 s
   for isolated words: text 2-5 s behind the air, as v4's.
 - **ISAs.** dcws: AVX2+FMA and SSE2 on x86-64 in one library, picked at load (27 Dec); NEON on AArch64 and on
