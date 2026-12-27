@@ -71,6 +71,16 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Prosigns (27 Dec evening; scripts/edge_tests/prosign_test.py):** run-together prosigns, synthetic: DeepCW prints
+letter pairs (AR SK BT KN BK 100 %, AS as A / L), CWformer its own tokens (+ <SK> = <KN> <AS>; BK as '-'), DeepFist
+mostly wrong letters, ours nothing (cw-morse1's 2,314 train tags were deleted from the labels; the simulator sends
+SK / KN / AR / BK as letters with a gap). cw-morse1 test, padded, label-tuned, prosigns scored as letter pairs:
+e04 6.88 % (38 / 100 copied), CWformer 6.53 % (89 / 100), q7_m1b 3.71 % (0 / 100; 2.96 % with tags deleted),
+kd256 3.55 %. **Decision (user):** letter pairs in the text (alphabet unchanged) plus a "joined" head (a character
+that follows the previous one without a letter gap; the decoder prints <AR> etc.). Real shards rebuilt with the
+tags as letter pairs and every join stored (label index, output frame from the annotated marks); the simulator's
+run-together prosigns and the joined head are the next pilot after q7_m1b_trunc.
+
 **Taught truncation (27 Dec evening; user: pre-roll will exist but cannot be relied on):** simulator `trunc_rule`
 (labels: a character with < 2 dits of silence to the window edge, or to a cut neighbour, is not labelled; the
 first / last labelled word is truncated with < 5 dits), `--trunc-prob` scenes whose window cuts the transmission
