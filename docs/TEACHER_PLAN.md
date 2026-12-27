@@ -106,9 +106,12 @@ lists or spot policies in decoder comparisons.
    equal steps.
 3. ~22:15 -> ~01:15: **q7_t256s_75k**, the matched control (q7_t256s's recipe at 75k steps: the learning rate
    decays over the run's length, so neither q7_t256s at step 75k nor its 250k final is a fair reference).
+   ~01:35 -> ~04:35: **q7_t256w_scr**, a single change against the control: band 3 s back and 3 s ahead (q7_t256s
+   looks 1 s ahead). Added 19:05 because the screen lags q7_t256s at equal steps (quick bench 12.1 vs 7.2 % at 30k;
+   training CTC 0.82 vs 0.77) and bundles four changes (6 layers, ff 1024, 4 heads, full context).
 4. Then q7_m1b_rbal (recording-balanced real windows, a pilot), q7_m1b_kd256_unl (online KD from q7_t256s plus KD
    on the unlabeled OK1HRA rows: q7_m1b_unl gave about half of online KD's padded gain on its own), q7_m1b_empty,
-   q7_m1b_nb (queue ends ~13:00 Monday).
+   q7_m1b_nb (queue ends ~16:00 Monday).
 5. Monday: if t256f beats q7_t256s_75k on real air, its full run (~20 h) and a student distilled from it (online KD,
    plus the unlabeled pool if q7_m1b_unl / unlp help); otherwise d384 or renting is not worth it yet.
 6. Renting a GPU only if teacher runs stay above about a day and several variants are needed (synthetic-only

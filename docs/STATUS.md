@@ -261,7 +261,8 @@ runs/retune_watch.sh re-scores each queue job after its evaluations.
 
 ## Open decisions for the user (updated 27 Dec evening)
 
-1. **Teacher:** if q7_t256f_scr beats its matched control q7_t256s_75k on the label-tuned test and validation
+1. **Teacher:** the screen lags q7_t256s at equal steps so far (19:00); q7_t256w_scr (band 3 s ahead, single change)
+   added. If a variant beats its matched control q7_t256s_75k on the label-tuned test and validation
    recordings (Monday ~02:30), start the full run (`#train q7_t256f` draft: 250k steps, ~20 h, noise beds 0.5)
    and then the distilled student (`#train q7_m1b_kdf`); otherwise d384 / renting is not worth it yet.
 2. **Broad text:** better on cut test clips, calls, false text and the synthetic bench, but worse on padded audio
