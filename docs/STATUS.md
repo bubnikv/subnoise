@@ -6,6 +6,25 @@ posteriors), **M2** DX / contest operator assist, **M3** annotation model (self-
 record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
 data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
 
+**Evaluation finding (27 Dec):** in 153 of 5,556 cw-morse1 test clips (2.8 %) the front end's strongest peak is
+another station, > 40 Hz from the labelled tone, and every decoder copies that one (~100 % CER there): ~20 % of cut
+and ~42 % of padded errors. Re-scored with the front end on the labelled station (`eval_offair --tune label`,
+`scripts/offair_retune.py`; a skimmer gives each signal its own channel), CER cut / padded:
+
+| | tuned to peak (as before) | tuned to label |
+|---|---|---|
+| e04 | 7.9 / 8.8 % | 6.0 / 7.0 % |
+| q7_m1b | 10.4 / 4.9 % | 8.6 / 3.0 % |
+| q7_m1b_s2 | 10.7 / 4.9 % | 8.9 / 2.9 % |
+| q7_m1b_kd256 | 9.1 / 4.8 % | 7.3 / 2.8 % |
+| q7_m1b_mr | 9.2 / 4.9 % | 7.4 / 2.9 % |
+| q7_t256s | 8.8 / 4.5 % | 7.0 / 2.5 % |
+| CWformer (own front end, ignores our tuning) | 4.3 / 6.5 % | 4.3 / 6.5 % |
+
+Rankings unchanged; differences between models are clearer (padded q7_m1b 3.0 vs kd256 2.8 vs teacher 2.5).
+Comparisons with CWformer stay on the peak columns (or both tuned alike). `scripts/collect_report.py` shows both;
+runs/retune_watch.sh re-scores each queue job after its evaluations.
+
 **Morning 27 Dec** (q7_m1b variants, each a single change; q7_m1b_s2 = seed 2, the spread):
 
 | | cut | padded | calls cut / padded | bench vs e04 | false calls / reports per h (noise rec.) |
