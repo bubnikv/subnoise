@@ -35,6 +35,26 @@ Seed 2 alone moves cut CER by 0.34 (outside its clip-sampling interval): trainin
 yardstick. kd256 and mr pass it on cut clips by ~4x; on padded clips only kd256 is beyond clip noise, by about
 the size of the seed spread.
 
+Second, independent check (27 Dec): the validation clips of the 13 recordings that have no train clips
+(`eval_offair --split validation --exclude-train-recordings --tune label`; 1,915 clips, 11,579 characters; the
+other 2 validation recordings, 3,281 clips, are shared with train and not independent), paired against q7_m1b
+(block bootstrap, blocks of 10):
+
+| | padded CER | diff | cut CER | diff |
+|---|---|---|---|---|
+| e04 | 9.59 % | +5.26 [+4.45, +6.07] | 8.38 % | +1.75 [+0.89, +2.53] |
+| q7_m1b | 4.34 % | | 6.62 % | |
+| q7_m1b_s2 (seed 2) | 4.26 % | −0.08 [−0.36, +0.19] | 7.65 % | +1.03 [+0.56, +1.53] |
+| q7_m1b_kd256 | **3.90 %** | **−0.43** [−0.72, −0.16] | 6.30 % | −0.32 [−0.68, +0.06] |
+| q7_m1b_mr | 4.08 % | −0.26 [−0.57, +0.04] | 6.87 % | +0.25 [−0.18, +0.70] |
+| q7_t256s (teacher) | 3.58 % | −0.75 [−1.07, −0.45] | 6.07 % | −0.55 [−1.00, −0.12] |
+
+Verdict: online KD from q7_t256s is a gain on padded audio in both independent sets (test −0.16, validation
+−0.43), beyond seed spread. q7_m1b_mr's gain does not reproduce (validation: within noise). Cut-clip CER varies
+strongly with the training seed (1.03 points here, 0.34 on test): use padded CER, calls and false text for
+decisions, cut clips only with two seeds. A stronger teacher is the lever (the student closes about half the gap
+to q7_t256s).
+
 Rankings unchanged; differences between models are clearer (padded q7_m1b 3.0 vs kd256 2.8 vs teacher 2.5).
 Comparisons with CWformer stay on the peak columns (or both tuned alike). `scripts/collect_report.py` shows both;
 runs/retune_watch.sh re-scores each queue job after its evaluations.
