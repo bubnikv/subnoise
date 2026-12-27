@@ -100,7 +100,8 @@ lists or spot policies in decoder comparisons.
 ## Schedule (updated 27 Dec 09:40)
 
 1. Sunday: q7_m1b_bed, q7_m1b_unl, q7_m1b_unlp (pilots, single changes against q7_m1b).
-2. Sunday ~16:15 -> ~22:15: **q7_t256f_scr** (75k steps, architecture only against q7_t256s: same data, no broad
+2. Sunday ~16:15 -> ~22:15: **q7_t256f_scr** — rejected (padded 4.50 vs 3.15 % for q7_t256s, cut 18.0 vs 7.6 %, bench
+   -1.18 vs -2.13 dB); (75k steps, architecture only against q7_t256s: same data, no broad
    text; noise beds only if q7_m1b_bed clearly helps). Compared with q7_t256s on the label-tuned test and
    validation recordings (q7_t256s had 250k steps: the screen is at a disadvantage) and on the simulator curve at
    equal steps.

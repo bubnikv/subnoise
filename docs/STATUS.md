@@ -71,6 +71,12 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Teacher screen q7_t256f_scr (full context, d256 x 6, ff 1024, 4 heads; 75k steps) — rejected (28 Dec 00:45):**
+padded test (label-tuned, prosigns scored) 4.50 % vs q7_t256s 3.15 % and q7_m1b 3.59 %; cut 18.0 % vs 7.6 %;
+synthetic bench -1.18 dB vs dcw2n (q7_t256s -2.13, q7_m1b -1.14); it lagged q7_t256s at equal steps all the way
+(quick bench 8.3 vs 6.2 % at 64k, its learning rate already decayed). Full context is not the lever; the matched
+control q7_t256s_75k and the look-ahead variant q7_t256w_scr (band 3 s / 3 s) finish the teacher question.
+
 **cw-morse1 cut clips under the rule (scripts/edge_tests/real_rule.py):** the dataset cut every clip about one dit
 from its first and last mark (test: median 51 / 52 ms, median dit 50 ms), so under the agreed rule every clip's
 first and last symbol is undecidable: the "as cut" test lies wholly in the "do not decode" zone. Decoders print the
