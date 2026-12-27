@@ -42,6 +42,11 @@ characters on noise recordings 18 vs 47 per hour; calls padded 97.0 %. About hal
 training speed (1,000 vs 550 samples/s). Queued: q7_m1b_kd256_unl (online KD + the unlabeled rows) in place of
 KD seed 2.
 
+**Pseudo labels (q7_m1b_unlp: CTC on q7_t256s's greedy transcripts of the unlabeled windows, gate 0.8, 32 % kept):**
+test padded −0.05 (letters −0.06), within noise; cut +0.81 [+0.58, +1.05] worse (truncated characters at the
+windows' edges become hard targets; frame-level KL keeps the teacher's uncertainty there); bench −1.20 dB. KL to
+the posteriors (q7_m1b_unl) is the form to use.
+
 **Noise beds (q7_m1b_bed, OK1HRA band noise under 0.5 of scenes):** decoding neutral everywhere (test padded −0.04,
 validation padded −0.06, letters only within ±0.1, per recording −0.03 / −0.05 / 0.00; cut −0.48 on test, +0.21 on
 validation: seed-level noise), calls padded 97.1 vs 96.2 %, bench −1.24 vs −1.14 dB, and false characters on
