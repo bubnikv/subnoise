@@ -103,8 +103,11 @@ lists or spot policies in decoder comparisons.
    text; noise beds only if q7_m1b_bed clearly helps). Compared with q7_t256s on the label-tuned test and
    validation recordings (q7_t256s had 250k steps: the screen is at a disadvantage) and on the simulator curve at
    equal steps.
-3. Then q7_m1b_kd256_s2 (KD seed 2, compiled teacher), q7_m1b_empty, q7_m1b_nb (queue ends ~07:00 Monday).
-4. Monday: if t256f beats q7_t256s on real air, its full run (~20 h) and a student distilled from it (online KD,
+3. ~22:15 -> ~01:15: **q7_t256s_75k**, the matched control (q7_t256s's recipe at 75k steps: the learning rate
+   decays over the run's length, so neither q7_t256s at step 75k nor its 250k final is a fair reference).
+4. Then q7_m1b_rbal (recording-balanced real windows, a pilot), q7_m1b_kd256_s2 (KD seed 2, compiled teacher),
+   q7_m1b_empty, q7_m1b_nb (queue ends ~12:45 Monday).
+5. Monday: if t256f beats q7_t256s_75k on real air, its full run (~20 h) and a student distilled from it (online KD,
    plus the unlabeled pool if q7_m1b_unl / unlp help); otherwise d384 or renting is not worth it yet.
-5. Renting a GPU only if teacher runs stay above about a day and several variants are needed (synthetic-only
+6. Renting a GPU only if teacher runs stay above about a day and several variants are needed (synthetic-only
    pretraining; real data stays local).
