@@ -74,6 +74,8 @@ def main():
     ap.add_argument("--compile-mode", default=None, choices=("reduce-overhead", "max-autotune-no-cudagraphs"),
                     help="torch.compile mode (default: its default). reduce-overhead = CUDA graphs: fewer kernel "
                          "launches per step, same arithmetic; untested here yet")
+    ap.add_argument("--teacher-compile", action="store_true",
+                    help="the online --teacher through torch.compile (inference; default eager, as before)")
     ap.add_argument("--ln-fp32", action="store_true",
                     help="LayerNorm in fp32 under autocast (default: bf16, +7 %% speed; eval/export stay fp32)")
     ap.add_argument("--dropout", type=float, default=None, help="model dropout (default: ModelConfig's 0.1)")
@@ -351,6 +353,8 @@ def main():
         teacher.to(device).eval()
         for p_ in teacher.parameters():
             p_.requires_grad_(False)
+        if args.teacher_compile and device == "cuda":
+            teacher = torch.compile(teacher)
         print(f"distillation from {args.teacher} (d_model {tcfg.d_model}), weight {args.kd_weight}, T {args.kd_temp}")
     elem_ctc = torch.nn.CTCLoss(blank=0, zero_infinity=True) if args.aux_elem > 0 else None
     ctc = torch.nn.CTCLoss(blank=BLANK_INDEX, zero_infinity=True)
