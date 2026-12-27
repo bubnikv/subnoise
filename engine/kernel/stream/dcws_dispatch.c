@@ -28,6 +28,10 @@ typedef struct dcws_chan dcws_chan;
     long P##push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,            \
                        float **key, const long *max_out, long *n_out);                                              \
     long P##flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out);        \
+    long P##push_multi_aux(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,        \
+                           float **key, float **aux, const long *max_out, long *n_out);                            \
+    long P##flush_multi_aux(dcws_chan **ch, int n, float **logp, float **key, float **aux, const long *max_out,     \
+                            long *n_out);                                                                           \
     long P##push(dcws_chan *c, const float *in, long frames, float *logp, float *key, long max_out);                \
     long P##flush(dcws_chan *c, float *logp, float *key, long max_out);
 DCWS_DECL(dcws_avx2_)
@@ -46,12 +50,16 @@ typedef struct {
     long (*flush_capacity)(const dcws_chan *);
     long (*push_multi)(dcws_chan **, int, const float *const *, const long *, float **, float **, const long *, long *);
     long (*flush_multi)(dcws_chan **, int, float **, float **, const long *, long *);
+    long (*push_multi_aux)(dcws_chan **, int, const float *const *, const long *, float **, float **, float **,
+                           const long *, long *);
+    long (*flush_multi_aux)(dcws_chan **, int, float **, float **, float **, const long *, long *);
     long (*push)(dcws_chan *, const float *, long, float *, float *, long);
     long (*flush)(dcws_chan *, float *, float *, long);
 } dcws_vt;
 
 #define DCWS_VT(P, N) {N, P##release_workspace, P##free, P##load, P##info, P##state_bytes, P##open, P##close,     \
-                       P##out_capacity, P##flush_capacity, P##push_multi, P##flush_multi, P##push, P##flush}
+                       P##out_capacity, P##flush_capacity, P##push_multi, P##flush_multi, P##push_multi_aux,         \
+                       P##flush_multi_aux, P##push, P##flush}
 static const dcws_vt VT_AVX2 = DCWS_VT(dcws_avx2_, "avx2");
 static const dcws_vt VT_SSE = DCWS_VT(dcws_sse_, "sse");
 static const dcws_vt *vt = &VT_SSE;
@@ -79,6 +87,14 @@ DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, con
 }
 DCWS_API long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out) {
     return vt->flush_multi(ch, n, logp, key, max_out, n_out);
+}
+DCWS_API long dcws_push_multi_aux(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,
+                                  float **key, float **aux, const long *max_out, long *n_out) {
+    return vt->push_multi_aux(ch, n, in, frames, logp, key, aux, max_out, n_out);
+}
+DCWS_API long dcws_flush_multi_aux(dcws_chan **ch, int n, float **logp, float **key, float **aux, const long *max_out,
+                                   long *n_out) {
+    return vt->flush_multi_aux(ch, n, logp, key, aux, max_out, n_out);
 }
 DCWS_API long dcws_push(dcws_chan *c, const float *in, long frames, float *logp, float *key, long max_out) {
     return vt->push(c, in, frames, logp, key, max_out);

@@ -180,3 +180,40 @@ def test_matches_pytorch_multirate(tmp_path, lib, T):
 def test_multirate_d96_rate2_first_and_last(tmp_path):
     m = _model(n_layers=3, layer_rates="2,1,2", d_model=96, ff_dim=192, n_heads=4)
     _check(m, tmp_path, T=777)
+
+
+@pytest.mark.parametrize("heads", [dict(trunc_head=True, join_head=True), dict(trunc_head=True), dict(join_head=True)])
+@pytest.mark.parametrize("lib", ["opt", "generic"] + SSE)
+def test_auxiliary_logits_match_pytorch(tmp_path, lib, heads):
+    """The word-completeness and run-together heads through the kernel (blob n_aux 4, dcws_push_multi_aux): the
+    same logits as PyTorch; a missing head reads -30 (never). The key-down logit and the classes as before, also
+    through the plain dcws_push (and the reference kernel loads the blob)."""
+    from subnoise.export_stream import export
+    from subnoise.kernel_stream import StreamKernel
+    m = _model(**heads)
+    with torch.no_grad():
+        for name in ("aux_trunc", "aux_join"):
+            if hasattr(m, name):
+                getattr(m, name).bias.uniform_(-1, 1)
+    blob = tmp_path / "m.dcws"
+    export(m, str(blob))
+    k = StreamKernel(str(blob), lib)
+    assert k.has_key == 4
+    x = np.abs(np.random.default_rng(2).normal(size=(2, 333, 3))).astype(np.float32)
+    with torch.no_grad():
+        out = m(torch.from_numpy(x)[None], return_aux=True, return_trunc=bool(heads.get("trunc_head")),
+                return_join=bool(heads.get("join_head")))
+    lp_ref, key_ref = out[0][0].numpy(), out[1][0].numpy()
+    rest = list(out[3:])
+    tr = rest.pop(0)[0].numpy() if heads.get("trunc_head") else np.full((lp_ref.shape[0], 2), -30.0)
+    jn = rest.pop(0)[0].numpy() if heads.get("join_head") else np.full(lp_ref.shape[0], -30.0)
+    for blk in (1, 16, 64):
+        lp, key, aux = k.run_aux(x.transpose(1, 0, 2), block=blk)
+        assert lp.shape == lp_ref.shape and aux.shape == (lp_ref.shape[0], 3)
+        assert np.abs(lp - lp_ref).max() < 1e-3 and np.abs(key - key_ref).max() < 1e-3
+        assert np.abs(aux[:, :2] - tr).max() < 1e-3 and np.abs(aux[:, 2] - jn).max() < 1e-3
+    lp2, key2 = k.run(x.transpose(1, 0, 2), block=16)            # the plain API: classes and key-down as before
+    assert np.abs(lp2 - lp_ref).max() < 1e-3 and np.abs(key2 - key_ref).max() < 1e-3
+    if lib == "opt":
+        lpr, keyr = StreamKernel(str(blob), "ref").run(x.transpose(1, 0, 2), block=16)
+        assert np.abs(lpr - lp_ref).max() < 1e-3 and np.abs(keyr - key_ref).max() < 1e-3

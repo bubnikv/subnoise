@@ -401,7 +401,7 @@ DCWS_API dcws_model *dcws_load(const char *path) {
         }
         if (bad) break;
         TAKE(m->lnog, d); TAKE(m->lnob, d); TAKE(m->wcls, m->ncls * d); TAKE(m->bcls, m->ncls);
-        if (m->has_key) { TAKE(m->wkey, d); TAKE(m->bkey, 1); }
+        if (m->has_key) { TAKE(m->wkey, d * m->has_key); TAKE(m->bkey, m->has_key); }   /* key-down first (of 1 or 4) */
         if (h[14]) { const float *norm_; TAKE(norm_, 8); (void)norm_; }   /* running-norm parameters: unused here */
     } while (0);
 #undef TAKE

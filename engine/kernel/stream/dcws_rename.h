@@ -13,6 +13,8 @@
 #define dcws_flush_capacity DCWS_CAT(DCWS_VARIANT, flush_capacity)
 #define dcws_push_multi DCWS_CAT(DCWS_VARIANT, push_multi)
 #define dcws_flush_multi DCWS_CAT(DCWS_VARIANT, flush_multi)
+#define dcws_push_multi_aux DCWS_CAT(DCWS_VARIANT, push_multi_aux)
+#define dcws_flush_multi_aux DCWS_CAT(DCWS_VARIANT, flush_multi_aux)
 #define dcws_push DCWS_CAT(DCWS_VARIANT, push)
 #define dcws_flush DCWS_CAT(DCWS_VARIANT, flush)
 #define DCWS_API __attribute__((visibility("hidden")))

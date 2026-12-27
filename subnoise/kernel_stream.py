@@ -39,6 +39,12 @@ class StreamKernel:
             L.dcws_push_multi.restype = L.dcws_flush_multi.restype = ctypes.c_long
             L.dcws_push_multi.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, _fp, _l, _fp, _fp, _l, _l]
             L.dcws_flush_multi.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, _fp, _fp, _l, _l]
+            if hasattr(L, "dcws_push_multi_aux"):
+                L.dcws_push_multi_aux.restype = L.dcws_flush_multi_aux.restype = ctypes.c_long
+                L.dcws_push_multi_aux.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, _fp, _l, _fp, _fp,
+                                                  _fp, _l, _l]
+                L.dcws_flush_multi_aux.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, _fp, _fp, _fp, _l,
+                                                   _l]
             L.dcws_out_capacity.restype = L.dcws_flush_capacity.restype = ctypes.c_long
             L.dcws_out_capacity.argtypes = [ctypes.c_void_p, ctypes.c_long]
             L.dcws_flush_capacity.argtypes = [ctypes.c_void_p]
@@ -91,6 +97,40 @@ class StreamKernel:
         finally:
             self.lib.dcws_close(ch)
         return lp[:n], key[:n]
+
+    def run_aux(self, x: np.ndarray, block: int = 16, mag: bool = False):
+        """One stream with every auxiliary logit -> (log-probs [T', ncls], key-down logits [T'], further auxiliary
+        logits [T', n_aux - 1]: truncated start, truncated end, run together)."""
+        x = np.ascontiguousarray(x, np.float32)
+        t_out = (x.shape[0] - 1) // 2 + 9
+        na = max(1, self.has_key - 1)
+        lp = np.zeros((t_out, self.ncls), np.float32)
+        key = np.zeros(t_out, np.float32)
+        aux = np.zeros((t_out, na), np.float32)
+        ch = (ctypes.c_void_p * 1)(self._open(mag))
+        nout = (ctypes.c_long * 1)()
+        n = 0
+        L = self.lib
+        try:
+            for a in range(0, x.shape[0] + 1, block):
+                b = min(x.shape[0], a + block)
+                last = b >= x.shape[0]
+                ins = (_f * 1)(x[a:].ctypes.data_as(_f))
+                fr = (ctypes.c_long * 1)(b - a)
+                lps, kys, axs = ((_f * 1)(arr[n:].ctypes.data_as(_f)) for arr in (lp, key, aux))
+                mx = (ctypes.c_long * 1)(t_out - n)
+                if b > a:
+                    self._ok(L.dcws_push_multi_aux(ch, 1, ins, fr, lps, kys, axs, mx, nout), "dcws_push_multi_aux")
+                    n += nout[0]
+                if last:
+                    lps, kys, axs = ((_f * 1)(arr[n:].ctypes.data_as(_f)) for arr in (lp, key, aux))
+                    mx = (ctypes.c_long * 1)(t_out - n)
+                    self._ok(L.dcws_flush_multi_aux(ch, 1, lps, kys, axs, mx, nout), "dcws_flush_multi_aux")
+                    n += nout[0]
+                    break
+        finally:
+            L.dcws_close(ch[0])
+        return lp[:n], key[:n], aux[:n, :self.has_key - 1]
 
     def run_multi(self, xs: list[np.ndarray], block: int = 16, mag: bool = False):
         """Many streams in one batch (every push carries `block` frames of each still-running stream) ->

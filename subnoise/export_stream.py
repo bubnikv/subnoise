@@ -1,8 +1,11 @@
 """Blob v2 for the streaming kernel (engine/kernel/stream, docs/STREAMING_KERNEL.md): a stream-ready NarrowConformer.
 
 Layout (little endian): b"DCWS", int32 version 2, int32 header[16] = (d, ff, heads, layers, conv_k, attn_left,
-attn_right, rel_max, in_ch, c1, c2, n_classes, has_key, n_freq, 0, 0), then the tensors below in this order, each
-as int32 element count + float32 data. BatchNorm is folded into the front end's convolutions (eval statistics).
+attn_right, rel_max, in_ch, c1, c2, n_classes, n_aux, n_freq, 0, multirate), then the tensors below in this order,
+each as int32 element count + float32 data. BatchNorm is folded into the front end's convolutions (eval statistics).
+n_aux: auxiliary logits after the classes, 0, 1 (key-down) or 4 (key-down, word truncated at its start / end,
+run together; a model without one of the latter two heads gets bias -30 there: never). The kernel returns the
+key-down logit as before and the rest through dcws_push_multi_aux (docs/DECODER_OUTPUT_CONTRACT.md).
 
     python -I -m subnoise.export_stream checkpoints/run13_s4/best.pt /tmp/run13_s4.dcws
 """
@@ -74,10 +77,31 @@ def tensors(m: NarrowConformer) -> list[np.ndarray]:
         put(sd[p + "final_norm.bias"])
     for k in ("output_norm.weight", "output_norm.bias", "classifier.weight", "classifier.bias"):
         put(sd[k])
-    if m.cfg.aux_heads:
+    if n_aux(m.cfg) == 1:
         put(sd["aux_key.weight"])
         put(sd["aux_key.bias"])
+    elif n_aux(m.cfg) == 4:
+        d = m.cfg.d_model
+        w = [sd["aux_key.weight"]]
+        b = [sd["aux_key.bias"]]
+        if getattr(m.cfg, "trunc_head", False):
+            w.append(sd["aux_trunc.weight"]); b.append(sd["aux_trunc.bias"])
+        else:
+            w.append(np.zeros((2, d))); b.append(np.full(2, -30.0))
+        if getattr(m.cfg, "join_head", False):
+            w.append(sd["aux_join.weight"]); b.append(sd["aux_join.bias"])
+        else:
+            w.append(np.zeros((1, d))); b.append(np.full(1, -30.0))
+        put(np.concatenate(w, 0))
+        put(np.concatenate(b, 0))
     return out
+
+
+def n_aux(c) -> int:
+    """Auxiliary logits in the blob: 0, 1 (key-down) or 4 (+ truncated start / end, run together)."""
+    if not c.aux_heads:
+        return 0
+    return 4 if getattr(c, "trunc_head", False) or getattr(c, "join_head", False) else 1
 
 
 def export(m: NarrowConformer, path: str) -> None:
@@ -86,7 +110,7 @@ def export(m: NarrowConformer, path: str) -> None:
     c = m.cfg
     c1, c2 = c.frontend_channels
     hdr = [c.d_model, c.ff_dim, c.n_heads, c.n_layers, c.conv_kernel, c.attn_left, c.attn_right,
-           c.rel_max if c.pos_enc == "rel" else 0, c.in_channels, c1, c2, c.num_classes, int(bool(c.aux_heads)),
+           c.rel_max if c.pos_enc == "rel" else 0, c.in_channels, c1, c2, c.num_classes, n_aux(c),
            c.n_freq_bins, 0, int(any(r != 1 for r in layer_rates(c)))]
     with open(path, "wb") as f:
         f.write(MAGIC + struct.pack("<i", VERSION) + struct.pack("<16i", *hdr))

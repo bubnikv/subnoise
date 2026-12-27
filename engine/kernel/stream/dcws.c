@@ -65,7 +65,7 @@ typedef struct {
 } layer_w;
 
 typedef struct {
-    int d, ff, heads, layers, k, left, right, rel_max, in_ch, c1, c2, ncls, has_key, nf, f1, f2;
+    int d, ff, heads, layers, k, left, right, rel_max, in_ch, c1, c2, ncls, has_key, nf, f1, f2, naux;
     ring_t rK, rS, rI, rM, rC1, rX;                    /* rX: rate-2 layers' full-rate inputs and merged frames */
     int normW, normWarm, normU;
     double normRhi, normRlo, normQ, normQl, normMinRel, normMinAbs;
@@ -99,7 +99,8 @@ typedef struct {
     int ended;
     long nin_total, total;
     long emitted;                                      /* output frames released so far */
-    float *olp, *okey; long on, omax;                  /* output cursor of the current call */
+    float *olp, *okey, *oaux; long on, omax;           /* output cursor of the current call (oaux: naux - 1 per
+                                                          frame: truncated start, truncated end, run together) */
 } dcws_chan;
 
 static ring_t mkring(uint32_t cap) { ring_t r = {cap, UINT64_C(0xFFFFFFFFFFFFFFFF) / cap + 1}; return r; }
@@ -1003,6 +1004,8 @@ static int pass(dcws_chan **ch, int n, work *w) {
                     if (cc->olp)
                         for (int j = 0; j < m->ncls; j++) cc->olp[cc->on * m->ncls + j] = lg[j] - lse;
                     if (cc->okey) cc->okey[cc->on] = m->has_key ? lg[m->ncls] : 0.f;
+                    if (cc->oaux)
+                        for (int j = 1; j < m->naux; j++) cc->oaux[cc->on * (m->naux - 1) + j - 1] = lg[m->ncls + j];
                     cc->on++;
                 }
                 cc->emitted++;
@@ -1081,7 +1084,9 @@ DCWS_API dcws_model *dcws_load(const char *path) {
     }
     dcws_model *m = calloc(1, sizeof *m);
     m->d = h[0]; m->ff = h[1]; m->heads = h[2]; m->layers = h[3]; m->k = h[4]; m->left = h[5]; m->right = h[6];
-    m->rel_max = h[7]; m->in_ch = h[8]; m->c1 = h[9]; m->c2 = h[10]; m->ncls = h[11]; m->has_key = h[12];
+    m->rel_max = h[7]; m->in_ch = h[8]; m->c1 = h[9]; m->c2 = h[10]; m->ncls = h[11];
+    m->naux = h[12];                                   /* auxiliary logits: 0, 1 (key-down) or 4 (+ truncated start, */
+    m->has_key = m->naux > 0;                          /* truncated end, run together) */
     m->nf = h[13];
     m->f1 = (m->nf - 1) / 2 + 1;
     m->f2 = (m->f1 - 1) / 2 + 1;
@@ -1137,7 +1142,7 @@ DCWS_API dcws_model *dcws_load(const char *path) {
         L->bdw = (float *)t.bdw;
     }
     TAKE(m->lnog, d); TAKE(m->lnob, d); TAKE(wcls, m->ncls * d); TAKE(bcls, m->ncls);
-    if (m->has_key) { TAKE(wkey, d); TAKE(bkey, 1); }
+    if (m->has_key) { TAKE(wkey, d * m->naux); TAKE(bkey, m->naux); }
     if (h[14]) TAKE(nrm, 8);
 #undef TAKE
     free(raw);
@@ -1145,12 +1150,15 @@ DCWS_API dcws_model *dcws_load(const char *path) {
     make_conv_lin(m, &m->c1x, wc1, bc1, m->c1, m->in_ch, m->nf, m->f1);
     make_conv_lin(m, &m->c2x, wc2, bc2, m->c2, m->c1, m->f1, m->f2);
     make_lin(m, &m->proj, wp, bp, d, m->c2 * m->f2, 16);
-    {   /* classifier with the key-down logit as column ncls */
-        int no = m->ncls + (m->has_key ? 1 : 0);
+    {   /* classifier with the auxiliary logits as columns ncls .. ncls + naux - 1 (key-down first) */
+        int no = m->ncls + m->naux;
         float *w = calloc((size_t)no * d, sizeof(float)), *b = calloc(no, sizeof(float));
         memcpy(w, wcls, sizeof(float) * m->ncls * d);
         memcpy(b, bcls, sizeof(float) * m->ncls);
-        if (m->has_key) { memcpy(w + (size_t)m->ncls * d, wkey, sizeof(float) * d); b[m->ncls] = bkey[0]; }
+        if (m->has_key) {
+            memcpy(w + (size_t)m->ncls * d, wkey, sizeof(float) * d * m->naux);
+            for (int j = 0; j < m->naux; j++) b[m->ncls + j] = bkey[j];
+        }
         make_lin(m, &m->cls, w, b, no, d, 16);
         free(w); free(b);
     }
@@ -1178,7 +1186,7 @@ DCWS_API dcws_model *dcws_load(const char *path) {
 }
 
 DCWS_API void dcws_info(const dcws_model *m, int *out) {
-    int v[8] = {m->d, m->layers, m->left, m->right, m->k, m->ncls, m->has_key, (int)m->rK.cap};
+    int v[8] = {m->d, m->layers, m->left, m->right, m->k, m->ncls, m->naux, (int)m->rK.cap};
     memcpy(out, v, sizeof v);
 }
 
@@ -1240,10 +1248,11 @@ DCWS_API long dcws_out_capacity(const dcws_chan *c, long frames) {
 }
 DCWS_API long dcws_flush_capacity(const dcws_chan *c) { return dcws_out_capacity(c, 0); }
 
-static void set_out(dcws_chan **ch, int n, float **logp, float **key, const long *max_out) {
+static void set_out(dcws_chan **ch, int n, float **logp, float **key, float **aux, const long *max_out) {
     for (int c = 0; c < n; c++) {
         ch[c]->olp = logp ? logp[c] : NULL;
         ch[c]->okey = key ? key[c] : NULL;
+        ch[c]->oaux = aux ? aux[c] : NULL;
         ch[c]->on = 0;
         ch[c]->omax = max_out[c];
     }
@@ -1251,15 +1260,15 @@ static void set_out(dcws_chan **ch, int n, float **logp, float **key, const long
 
 /* in[c]: [frames[c]][nf] magnitudes (mag_input) or [frames[c]][in_ch][nf] features; outputs per channel:
  * logp[c] [max_out[c]][ncls], key[c] [max_out[c]], n_out[c] frames written. All channels share one model. */
-DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,
-                              float **key, const long *max_out, long *n_out) {
+static long push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,
+                       float **key, float **aux, const long *max_out, long *n_out) {
     if (n <= 0) return 0;
     const dcws_model *m = ch[0]->m;
     for (int c = 0; c < n; c++)
         if (max_out[c] < dcws_out_capacity(ch[c], frames[c]) || ch[c]->m != m) return -2;
     work *w = workspace(m, n);
     if (!w) return -1;
-    set_out(ch, n, logp, key, max_out);
+    set_out(ch, n, logp, key, aux, max_out);
     long maxf = 0;
     for (int c = 0; c < n; c++) maxf = frames[c] > maxf ? frames[c] : maxf;
     for (long a = 0; a < maxf; a += CHUNK) {
@@ -1285,14 +1294,15 @@ DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, con
     return tot;
 }
 
-DCWS_API long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out) {
+static long flush_multi(dcws_chan **ch, int n, float **logp, float **key, float **aux, const long *max_out,
+                        long *n_out) {
     if (n <= 0) return 0;
     const dcws_model *m = ch[0]->m;
     for (int c = 0; c < n; c++)
         if (max_out[c] < dcws_flush_capacity(ch[c]) || ch[c]->m != m) return -2;
     work *w = workspace(m, n);
     if (!w) return -1;
-    set_out(ch, n, logp, key, max_out);
+    set_out(ch, n, logp, key, aux, max_out);
     for (int c = 0; c < n; c++) {
         dcws_chan *cc = ch[c];
         if (cc->ended) continue;
@@ -1304,6 +1314,27 @@ DCWS_API long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key,
     long tot = 0;
     for (int c = 0; c < n; c++) { n_out[c] = ch[c]->on; tot += ch[c]->on; }
     return tot;
+}
+
+DCWS_API long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,
+                              float **key, const long *max_out, long *n_out) {
+    return push_multi(ch, n, in, frames, logp, key, NULL, max_out, n_out);
+}
+
+/* as dcws_push_multi, plus per channel the model's further auxiliary logits (dcws_info()[6] - 1 per frame: truncated
+ * start, truncated end, run together; docs/DECODER_OUTPUT_CONTRACT.md); aux NULL or aux[c] NULL: not written */
+DCWS_API long dcws_push_multi_aux(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,
+                                  float **key, float **aux, const long *max_out, long *n_out) {
+    return push_multi(ch, n, in, frames, logp, key, aux, max_out, n_out);
+}
+
+DCWS_API long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out) {
+    return flush_multi(ch, n, logp, key, NULL, max_out, n_out);
+}
+
+DCWS_API long dcws_flush_multi_aux(dcws_chan **ch, int n, float **logp, float **key, float **aux, const long *max_out,
+                                   long *n_out) {
+    return flush_multi(ch, n, logp, key, aux, max_out, n_out);
 }
 
 DCWS_API long dcws_push(dcws_chan *c, const float *in, long frames, float *logp, float *key, long max_out) {
