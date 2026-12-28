@@ -173,6 +173,9 @@ def main():
                          "for those rows instead of an online teacher; --teacher then optional (online KD on the "
                          "other rows)")
     ap.add_argument("--kd-weight", type=float, default=1.0, help="--teacher: weight of the KL term")
+    ap.add_argument("--kd-key", type=float, default=0.0,
+                    help="--teacher: weight of a key-down distillation term on the rows without key-down truth "
+                         "(real and unlabeled windows): BCE of the key head to the teacher's key-down probability")
     ap.add_argument("--kd-temp", type=float, default=2.0, help="--teacher: softmax temperature")
     ap.add_argument("--farnsworth-prob", type=float, default=0.0,
                     help="share of scenes whose target sends Farnsworth (fast characters, stretched gaps; the whole "
@@ -452,9 +455,13 @@ def main():
                 lp, key_logit, snr_pred = train_fwd(feats, return_aux=True)
             else:
                 lp = train_fwd(feats)
+            t_key = None
             if teacher is not None:
                 with torch.no_grad():
-                    t_lp = teacher(feats)
+                    if args.kd_key > 0:
+                        t_lp, t_key, _ = teacher(feats, return_aux=True)
+                    else:
+                        t_lp = teacher(feats)
         model.use_flex = False
         lp = lp.float().transpose(0, 1)  # [T, B, C]
         in_len = torch.full((lp.shape[1],), lp.shape[0], dtype=torch.long)
@@ -506,6 +513,14 @@ def main():
                 bce = F.binary_cross_entropy_with_logits(key_logit.float(), key_t, reduction="none")
                 loss_key = (bce * w).sum() / w.sum().clamp(min=1.0)
                 loss = loss + args.aux_key * loss_key
+            loss_kdkey = None
+            if t_key is not None and key_mask is not None:
+                wk = 1.0 - key_mask.to(device, non_blocking=True)            # rows / frames without key truth
+                if wk.sum() > 0:
+                    bce = F.binary_cross_entropy_with_logits(key_logit.float(), torch.sigmoid(t_key.float()),
+                                                             reduction="none")
+                    loss_kdkey = (bce * wk).sum() / wk.sum()
+                    loss = loss + args.kd_key * loss_kdkey
             if args.aux_snr > 0 and has.any():
                 tgt = (snr_t.clamp(-30, 50) / 10.0)[has]
                 loss_snr = F.smooth_l1_loss(snr_pred.float()[has], tgt)
@@ -545,6 +560,8 @@ def main():
                 parts["elem"] = loss_elem
             if args.aux_key > 0:
                 parts["key"] = loss_key
+            if loss_kdkey is not None:
+                parts["kdkey"] = loss_kdkey
             if args.aux_trunc > 0 and loss_trunc is not None:
                 parts["trunc"] = loss_trunc
             if args.aux_join > 0 and loss_join is not None:
