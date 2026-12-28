@@ -71,6 +71,19 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Plan B (agreed 28 Dec 22:00): two short pilots, then teacher v2.** Queue after kdkey / tj_endpad / tj_empty / tj_nb
+(~07:45): q7_m1b_tj_mr40 (trunc_join + `--short-win-ms 40`, real data cwm1_train_w12_running_pad6_mr40, rebuilding;
+its first two channels verified identical to pad6), q7_m1b_trunc_join_s2 (seed 2: the pilot noise floor), then
+teacher v2. runs/decide_v2.py (log runs/decide_v2.log) applies rules fixed in advance and enables teacher v2's line:
+end-of-stream cue adopted when the end-rule agreement rises >= 0.03 with start and CER not worse; multi-resolution
+adopted only when test and validation both improve with the interval excluding zero; key-down distillation's
+verdict logged for RC1 (not enabled: if multi-resolution is adopted, RC1's unlabeled pool needs the extra channel).
+**Multi-resolution input built** (`--short-win-ms`, FeatureConfig / ModelConfig short_win): a 40 ms Hann window
+centred in the 80 ms frame, zero-padded (the same bins and hop), running-normalised on its own -> channels [L, gain,
+L_short]; csim features_multires out of line (defaults byte-identical, 90 arrays), C vs Python < 1e-4
+(tests/test_multires.py); decoders take [T, 22] (decoder.over_mag) in eval_offair / eval_bench / falsetext /
+retune / edge tests / quick bench; the streaming kernel does not support it yet (export refuses).
+
 **28 Dec evening.** Prosign pilot q7_m1b_trunc_join (scripts/edge_tests/prosign_test.py, 20 each): <AR> <SK> <BT>
 <KN> <BK> <AS> decoded as their letter pairs 100 % (q7_m1b_trunc without prosign training 20-95 %); the run-together
 head > 0.5 on 40/40 prosigns and 0/285 ordinary letter gaps -> prosigns stay in teacher v2 (cost +0.16 test, n.s. on
