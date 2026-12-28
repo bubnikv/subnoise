@@ -146,7 +146,9 @@ void BatchStream::worker() {
             if (m_stop) return;
             index = m_next_claim++;
         }
-        Batch b = render_batch(index, m_difficulty.load());
+        const double d = m_cfg.curriculum_steps > 0
+            ? std::min(1.0, 0.2 + 0.8 * static_cast<double>(index) / m_cfg.curriculum_steps) : m_difficulty.load();
+        Batch b = render_batch(index, d);
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
             m_ready.emplace(index, std::move(b));

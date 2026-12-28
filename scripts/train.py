@@ -179,6 +179,13 @@ def main():
                          "for those rows instead of an online teacher; --teacher then optional (online KD on the "
                          "other rows)")
     ap.add_argument("--kd-weight", type=float, default=1.0, help="--teacher: weight of the KL term")
+    ap.add_argument("--kd-cache-write", default=None, metavar="DIR",
+                    help="with --teacher: no student; run the data pipeline and the teacher, store its top-8 outputs "
+                         "and key-down logits per step (subnoise/kd_cache.py); the simulator's curriculum is fixed "
+                         "per batch index")
+    ap.add_argument("--kd-cache", default=None, metavar="DIR",
+                    help="distill from a --kd-cache-write cache instead of an online teacher (the same data "
+                         "arguments; each step's batch is checked against the cache)")
     ap.add_argument("--kd-key", type=float, default=0.0,
                     help="--teacher: weight of a key-down distillation term on the rows without key-down truth "
                          "(real and unlabeled windows): BCE of the key head to the teacher's key-down probability")
@@ -333,7 +340,9 @@ def main():
                                         p_broad=args.broad_text_prob, beds=beds, p_bed=args.noise_bed_prob if
                                         beds is not None else 0.0, p_trunc=args.trunc_prob,
                                         trunc_rule=args.trunc_rule, p_prosign=args.prosign_prob,
-                                        short_win=feature.short_win)
+                                        short_win=feature.short_win,
+                                        curriculum_steps=args.curriculum_steps if (args.kd_cache_write or args.kd_cache)
+                                        else 0)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
         if beds is not None:
             print(f"noise beds: {len(beds):,} from {args.noise_bed}, {args.noise_bed_prob:.0%} of the scenes")
@@ -350,8 +359,8 @@ def main():
                             pin_memory=device == "cuda")
     pool, n_real, cpool, n_call, upool, n_unl = None, 0, None, 0, None, 0
     if args.kd_data:
-        if not args.teacher and not args.kd_posteriors:
-            sys.exit("--kd-data needs --teacher or --kd-posteriors (its rows have no text)")
+        if not args.teacher and not args.kd_posteriors and not args.kd_cache:
+            sys.exit("--kd-data needs --teacher, --kd-cache or --kd-posteriors (its rows have no text)")
         from subnoise.partial_ctc import UNLABELED
         from subnoise.real_data import RealPool, mix_batch
         upool = RealPool(args.kd_data, seed=args.seed + 2, as_kind=UNLABELED, posteriors=args.kd_posteriors)
@@ -406,6 +415,21 @@ def main():
         if args.teacher_compile and device == "cuda":
             teacher = torch.compile(teacher)
         print(f"distillation from {args.teacher} (d_model {tcfg.d_model}), weight {args.kd_weight}, T {args.kd_temp}")
+    kwriter = kreader = None
+    if args.kd_cache_write or args.kd_cache:
+        if args.sim != "cpp" or step != 0:
+            sys.exit("--kd-cache(-write): the C++ simulator from step 0 only")
+        from subnoise.kd_cache import CacheReader, CacheWriter, row_sums
+        if args.kd_cache_write:
+            if teacher is None:
+                sys.exit("--kd-cache-write needs --teacher")
+            kwriter = CacheWriter(args.kd_cache_write, args, args.teacher)
+        else:
+            if teacher is not None:
+                sys.exit("--kd-cache replaces --teacher (pass one of them)")
+            kreader = CacheReader(args.kd_cache, args)
+            print(f"distillation from the cache {args.kd_cache} (teacher {kreader.meta['teacher']}), "
+                  f"weight {args.kd_weight}, T {args.kd_temp}")
     elem_ctc = torch.nn.CTCLoss(blank=0, zero_infinity=True) if args.aux_elem > 0 else None
     ctc = torch.nn.CTCLoss(blank=BLANK_INDEX, zero_infinity=True)
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "none": None}[args.amp]
@@ -450,7 +474,30 @@ def main():
                 post = (u1 - n_unl, u1) + (p_idx.to(device, non_blocking=True), p_lp.to(device, non_blocking=True))
         feats, targets, tlen, snr = batch[:4]
         ds.difficulty = min(1.0, 0.2 + 0.8 * step / max(args.curriculum_steps, 1))
+        cached = None
+        if kwriter is not None or kreader is not None:
+            sums = row_sums(feats)
+            if kreader is not None:
+                cached = kreader.get(step)
+                if not np.allclose(sums, cached[3], rtol=1e-9, atol=1e-6):
+                    sys.exit(f"--kd-cache: step {step}'s batch differs from the cached one (max |diff| "
+                             f"{np.abs(sums - cached[3]).max():.3g}): not the writer's data")
         feats = feats.to(device, non_blocking=True)
+        if kwriter is not None:     # teacher only
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=amp_dtype,
+                                                 enabled=amp_dtype is not None and device == "cuda"), \
+                    sdpa_kernel(attn_backends):
+                if getattr(teacher, "aux_key", None) is not None or getattr(getattr(teacher, "_orig_mod", None),
+                                                                            "aux_key", None) is not None:
+                    w_lp, w_key, _ = teacher(feats, return_aux=True)
+                else:
+                    w_lp, w_key = teacher(feats), None
+            kwriter.add(step, w_lp, w_key, sums)
+            step += 1
+            seen += feats.shape[0]
+            if step % 100 == 0:
+                print(f"step {step} cached {seen / (time.time() - t0):.0f} samples/s", flush=True)
+            continue
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         model.use_flex = args.flex and device == "cuda"       # off again below: evaluation runs SDPA
@@ -469,6 +516,8 @@ def main():
             else:
                 lp = train_fwd(feats)
             t_key = None
+            if cached is not None:
+                t_key = cached[2].to(device, non_blocking=True) if (args.kd_key > 0 and cached[2] is not None) else None
             if teacher is not None:
                 with torch.no_grad():
                     if args.kd_key > 0:
@@ -482,7 +531,7 @@ def main():
         loss, loss_full, loss_call = routed_ctc_loss(lp, targets, tlen, kinds, ctc, args.call_weight, args.wild_penalty,
                                                      args.pctc_edge_blanks, args.call_loss)
         loss_ctc = (loss_full if loss_full is not None else loss).detach()   # logged 'ctc': full rows only
-        if teacher is not None or post is not None:
+        if teacher is not None or post is not None or cached is not None:
             # rows with a teacher target: all (online teacher), the unlabeled rows' precomputed posteriors replace
             # the online teacher there (or are the only target)
             tau = args.kd_temp
@@ -490,6 +539,10 @@ def main():
             kd_on = torch.zeros(lp.shape[1], dtype=torch.bool, device=lp.device)
             if teacher is not None:
                 kd_rows = dense_kd_rows(lp, t_lp.transpose(0, 1), tau)
+                kd_on[:] = True
+            if cached is not None:      # the cached teacher: sparse top-k KL on every row
+                kd_rows = sparse_kd_rows(lp, cached[0].to(device, non_blocking=True),
+                                         cached[1].to(device, non_blocking=True), tau)
                 kd_on[:] = True
             if post is not None:
                 a_, b_, p_idx, p_lp = post
@@ -567,7 +620,7 @@ def main():
         loss_ema = ld if loss_ema is None else 0.98 * loss_ema + 0.02 * ld
         if use_aux:
             parts = {"ctc": loss_ctc}
-            if teacher is not None or post is not None:
+            if teacher is not None or post is not None or cached is not None:
                 parts["kd"] = loss_kd
             if elem_ctc is not None and ok:
                 parts["elem"] = loss_elem
@@ -607,6 +660,9 @@ def main():
             if q["mean"] < best:
                 best = q["mean"]
                 torch.save(ck, out / "best.pt")
+    if kwriter is not None:
+        kwriter.flush()
+        print(f"teacher outputs cached for {step} steps in {args.kd_cache_write}", flush=True)
 
 
 if __name__ == "__main__":

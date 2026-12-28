@@ -45,6 +45,9 @@ struct SamplerCfg {
     int feat_norm = 0;                      // FeatureCfg::norm
     int feat_repr = 0;                      // FeatureCfg::repr
     int feat_short = 0;                     // FeatureCfg::short_win
+    // > 0: batch i renders at difficulty min(1, 0.2 + 0.8 i / curriculum_steps), fixed per batch index (train.py's
+    // ramp; set_difficulty is ignored): the same batches whatever the prefetch timing (teacher-output caches)
+    int curriculum_steps = 0;
     uint32_t allowed = kRenderedImpairments;
     // recorded noise beds (BatchStream): p_bed of the scenes take beds [n_beds][bed_len] in place of the white
     // floor; drawn from a separate random stream, so p_bed = 0 leaves every scene byte-identical
