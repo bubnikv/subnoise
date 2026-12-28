@@ -50,6 +50,11 @@ class StreamKernel:
             L.dcws_flush_capacity.argtypes = [ctypes.c_void_p]
             L.dcws_state_bytes.restype = ctypes.c_long
             L.dcws_state_bytes.argtypes = [ctypes.c_void_p]
+        if hasattr(L, "dcws_set_int8"):
+            L.dcws_set_int8.restype = ctypes.c_int
+            L.dcws_set_int8.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.dcws_int8_fast.restype = ctypes.c_int
+            L.dcws_int8_fast.argtypes = []
         self.m = L.dcws_load(str(blob).encode())
         if not self.m:
             raise ValueError(f"{blob}: not a streaming-kernel blob (v2)")
@@ -67,6 +72,14 @@ class StreamKernel:
         if r < 0:
             raise RuntimeError(f"{what}: " + {-1: "out of memory", -2: "output buffer too small"}.get(r, str(r)))
         return r
+
+    def set_int8(self, on: bool = True) -> bool:
+        """int8 matrix layers (subnoise/quant.py's emulation in C). Returns whether this build's int8 is fast
+        (AVX-VNNI / ARM dotprod) rather than portable C."""
+        if not hasattr(self.lib, "dcws_set_int8"):
+            raise ValueError("this kernel library has no int8 path")
+        self._ok(self.lib.dcws_set_int8(self.m, int(on)), "dcws_set_int8")
+        return bool(self.lib.dcws_int8_fast())
 
     def state_bytes(self) -> int:
         return int(self.lib.dcws_state_bytes(self.m))

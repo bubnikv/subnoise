@@ -52,7 +52,14 @@
 #endif
 #define CHUNK (2 * MAXP)   /* input frames per channel per push step (stride 2: MAXP output frames) */
 
-typedef struct { int k, n, np; float *wt, *b; } lin;   /* y = x W^T + b; wt [k][np] (transposed, zero padded) */
+typedef struct {                                       /* y = x W^T + b; wt [k][np] (transposed, zero padded) */
+    int k, n, np;
+    float *wt, *b;
+    int q8, kp;                                        /* int8 (dcws_set_int8): kp = k rounded up to 4 */
+    int8_t *wq;                                        /* [kp / 4][np][4]: per output channel symmetric */
+    float *ws;                                         /* [np] weight scales */
+    int32_t *wsum;                                     /* [np] column sums of wq (the u8 offset's correction) */
+} lin;
 typedef struct { uint32_t cap; uint64_t M; } ring_t;    /* capacity and its fastmod constant */
 
 typedef struct {
@@ -383,7 +390,157 @@ ROWS_FN(2, 2 * NEON_NV) ROWS_FN(1, 2 * NEON_NV)
 #endif
 #endif
 
+/* ---------------- int8 GEMM (dcws_set_int8) ----------------
+ * The matrix layers' weights per output channel, symmetric: q = round(w / s), s = max |w| / 127; each input row
+ * (one frame's vector) quantised the same way when used, then an integer dot product and y = acc s_x s_w + b. The
+ * reference is subnoise/quant.py (ModelConfig.fake_quant_act 8): the same rounding (to nearest, ties to even);
+ * outputs agree to float rounding. Fast on AVX-VNNI (vpdpbusd: u8 x s8, the activations offset by 128 and the
+ * column sums subtracted) and on ARMv8.2 dotprod (sdot, s8 x s8); portable C elsewhere (exact, not faster). */
+static __thread int8_t *tls_q8;                        /* quantised rows [rows][kp] (+ 64 bytes slack) */
+static __thread float *tls_q8s;                        /* row scales */
+static __thread size_t tls_q8cap;
+
+static void q8_release(void) {
+    free(tls_q8); free(tls_q8s);
+    tls_q8 = NULL; tls_q8s = NULL; tls_q8cap = 0;
+}
+
+static int q8_rows(const float *X, int ldx, int rows, int k, int kp, int offset) {
+    const size_t need = (size_t)rows * kp;
+    if (need > tls_q8cap) {
+        int8_t *q = realloc(tls_q8, need + 64);
+        float *s = realloc(tls_q8s, (size_t)rows * sizeof(float) + 64);
+        if (!q || !s) { free(q); free(s); tls_q8 = NULL; tls_q8s = NULL; tls_q8cap = 0; return -1; }
+        tls_q8 = q; tls_q8s = s; tls_q8cap = need;
+    }
+    for (int r = 0; r < rows; r++) {
+        const float *x = X + (size_t)r * ldx;
+        int8_t *q = tls_q8 + (size_t)r * kp;
+        float amax = 0.f;
+        for (int i = 0; i < k; i++) amax = fmaxf(amax, fabsf(x[i]));
+        const float s = amax > 1e-12f ? amax / 127.f : 1e-12f / 127.f;
+        tls_q8s[r] = s;
+        for (int i = 0; i < k; i++) {
+            float v = nearbyintf(x[i] / s);
+            v = v > 127.f ? 127.f : v < -127.f ? -127.f : v;
+            q[i] = (int8_t)((int)v + offset);          /* offset 128: u8 for vpdpbusd (stored as its bits) */
+        }
+        for (int i = k; i < kp; i++) q[i] = (int8_t)offset;
+    }
+    return 0;
+}
+
+#if defined(__AVXVNNI__) && ISA_AVX2
+#define Q8_OFFSET 128
+/* R rows x 16 columns from j0: per 4-k group two 32-byte weight loads, R x 2 vpdpbusd */
+INLINE void q8_mk_vnni(const int R, const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, int ldy,
+                       int j0) {
+    const int np = L->np;
+    const int8_t *W = L->wq;
+    __m256i a[6][2];
+    for (int r = 0; r < R; r++) a[r][0] = a[r][1] = _mm256_setzero_si256();
+    const int8_t *w = W + (size_t)j0 * 4;
+    for (int kk = 0; kk < kp; kk += 4, w += (size_t)np * 4) {
+        const __m256i w0 = _mm256_loadu_si256((const __m256i *)w), w1 = _mm256_loadu_si256((const __m256i *)(w + 32));
+        for (int r = 0; r < R; r++) {
+            int32_t xv;
+            memcpy(&xv, Q + (size_t)r * kp + kk, 4);
+            const __m256i x = _mm256_set1_epi32(xv);
+            a[r][0] = _mm256_dpbusd_avx_epi32(a[r][0], x, w0);
+            a[r][1] = _mm256_dpbusd_avx_epi32(a[r][1], x, w1);
+        }
+    }
+    for (int v = 0; v < 2; v++) {                      /* y = (acc - 128 colsum) s_x s_w + b */
+        const int j = j0 + 8 * v;
+        const __m256i cs = _mm256_slli_epi32(_mm256_loadu_si256((const __m256i *)(L->wsum + j)), 7);
+        const __m256 ws = _mm256_loadu_ps(L->ws + j), b = _mm256_loadu_ps(L->b + j);
+        for (int r = 0; r < R; r++) {
+            const __m256 f = _mm256_cvtepi32_ps(_mm256_sub_epi32(a[r][v], cs));
+            _mm256_storeu_ps(Y + (size_t)r * ldy + j, _mm256_fmadd_ps(f, _mm256_mul_ps(ws, _mm256_set1_ps(sx[r])), b));
+        }
+    }
+}
+static void q8_gemm_core(const int8_t *Q, int kp, int rows, const lin *L, const float *sx, float *Y, int ldy) {
+    const int np = L->np;
+    int r = 0;
+    for (; r + 6 <= rows; r += 6)
+        for (int j0 = 0; j0 < np; j0 += 16)
+            q8_mk_vnni(6, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+    for (; r < rows; r++)
+        for (int j0 = 0; j0 < np; j0 += 16) q8_mk_vnni(1, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+}
+#define Q8_FAST 1
+#elif ISA_NEON && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#define Q8_OFFSET 0
+/* R rows x 16 columns from j0: per 16 k (4 groups) one 16-byte load of each row, sdot by lane */
+INLINE void q8_mk_sdot(const int R, const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, int ldy,
+                       int j0) {
+    const int np = L->np;
+    const int8_t *W = L->wq;
+    int32x4_t a[4][4];
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < 4; v++) a[r][v] = vdupq_n_s32(0);
+    const int8_t *w = W + (size_t)j0 * 4;
+    int kk = 0;
+    for (; kk < kp; kk += 4, w += (size_t)np * 4) {
+        const int8x16_t w0 = vld1q_s8(w), w1 = vld1q_s8(w + 16), w2 = vld1q_s8(w + 32), w3 = vld1q_s8(w + 48);
+        for (int r = 0; r < R; r++) {
+            int32_t xv;
+            memcpy(&xv, Q + (size_t)r * kp + kk, 4);
+            const int8x16_t x = vreinterpretq_s8_s32(vdupq_n_s32(xv));
+            a[r][0] = vdotq_s32(a[r][0], w0, x); a[r][1] = vdotq_s32(a[r][1], w1, x);
+            a[r][2] = vdotq_s32(a[r][2], w2, x); a[r][3] = vdotq_s32(a[r][3], w3, x);
+        }
+    }
+    for (int v = 0; v < 4; v++) {
+        const int j = j0 + 4 * v;
+        const float32x4_t ws = vld1q_f32(L->ws + j), b = vld1q_f32(L->b + j);
+        for (int r = 0; r < R; r++)
+            vst1q_f32(Y + (size_t)r * ldy + j, vfmaq_f32(b, vcvtq_f32_s32(a[r][v]), vmulq_n_f32(ws, sx[r])));
+    }
+}
+static void q8_gemm_core(const int8_t *Q, int kp, int rows, const lin *L, const float *sx, float *Y, int ldy) {
+    const int np = L->np;
+    int r = 0;
+    for (; r + 4 <= rows; r += 4)
+        for (int j0 = 0; j0 < np; j0 += 16)
+            q8_mk_sdot(4, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+    for (; r < rows; r++)
+        for (int j0 = 0; j0 < np; j0 += 16) q8_mk_sdot(1, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+}
+#define Q8_FAST 1
+#else
+#define Q8_OFFSET 0
+static void q8_gemm_core(const int8_t *Q, int kp, int rows, const lin *L, const float *sx, float *Y, int ldy) {
+    const int np = L->np;                              /* portable C: one row's int32 sums, then the scaling */
+    int32_t acc[4096];
+    for (int r = 0; r < rows; r++) {
+        const int8_t *x = Q + (size_t)r * kp;
+        for (int j0 = 0; j0 < np; j0 += 4096) {
+            const int j1 = j0 + 4096 < np ? j0 + 4096 : np;
+            for (int j = j0; j < j1; j++) acc[j - j0] = 0;
+            for (int kk = 0; kk < kp; kk += 4) {
+                const int8_t *w = L->wq + (size_t)kk * np;
+                for (int j = j0; j < j1; j++)
+                    acc[j - j0] += x[kk] * w[4 * j] + x[kk + 1] * w[4 * j + 1] + x[kk + 2] * w[4 * j + 2] +
+                                   x[kk + 3] * w[4 * j + 3];
+            }
+            float *y = Y + (size_t)r * ldy;
+            for (int j = j0; j < j1; j++) y[j] = (float)acc[j - j0] * (sx[r] * L->ws[j]) + L->b[j];
+        }
+    }
+}
+#define Q8_FAST 0
+#endif
+
+static int gemm_q8(const lin *L, const float *X, int ldx, int rows, float *Y, int ldy) {
+    if (q8_rows(X, ldx, rows, L->k, L->kp, Q8_OFFSET)) return -1;
+    q8_gemm_core(tls_q8, L->kp, rows, L, tls_q8s, Y, ldy);
+    return 0;
+}
+
 static void gemm(const lin *L, const float *X, int ldx, int rows, float *Y, int ldy) {
+    if (L->q8 && gemm_q8(L, X, ldx, rows, Y, ldy) == 0) return;   /* (out of memory: the float path) */
     const int k = L->k, np = L->np;
     const float *W = L->wt, *B = L->b;
     int r = 0;
@@ -592,7 +749,10 @@ static work *workspace(const dcws_model *m, int nch) {
     return w;
 }
 
-DCWS_API void dcws_release_workspace(void) { work_free(&tls_work); tls_nch = 0; }
+DCWS_API void dcws_release_workspace(void) {
+    work_free(&tls_work); tls_nch = 0;
+    q8_release();
+}
 
 /* ---------------- running normalisation ---------------- */
 
@@ -1063,6 +1223,59 @@ DCWS_API void dcws_free(dcws_model *m) {
     free(m->L);
     free(m);
 }
+
+/* int8 weights of one matrix layer (per output channel, symmetric) in the [kp / 4][np][4] layout */
+static int lin_q8(dcws_model *m, lin *L) {
+    if (L->wq) { L->q8 = 1; return 0; }
+    const int k = L->k, np = L->np, kp = (k + 3) / 4 * 4;
+    L->kp = kp;
+    L->wq = mtrack(m, (size_t)kp * np + 64);
+    L->ws = mtrack(m, (size_t)np * sizeof(float));
+    L->wsum = mtrack(m, (size_t)np * sizeof(int32_t));
+    if (!L->wq || !L->ws || !L->wsum) return -1;
+    for (int j = 0; j < np; j++) {
+        float amax = 0.f;
+        for (int i = 0; i < k; i++) amax = fmaxf(amax, fabsf(L->wt[(size_t)i * np + j]));
+        const float s = amax > 1e-12f ? amax / 127.f : 1e-12f / 127.f;
+        int32_t sum = 0;
+        for (int i = 0; i < k; i++) {
+            float v = nearbyintf(L->wt[(size_t)i * np + j] / s);
+            v = v > 127.f ? 127.f : v < -127.f ? -127.f : v;
+            L->wq[(size_t)(i / 4) * np * 4 + (size_t)j * 4 + i % 4] = (int8_t)v;
+            sum += (int32_t)v;
+        }
+        L->ws[j] = s;
+        L->wsum[j] = sum;
+    }
+    L->q8 = 1;
+    return 0;
+}
+
+/* int8 matrix layers on (1) or off (0): the conformer's feed-forward, attention projections, pointwise convolutions,
+ * the input projection and the classifier (subnoise/quant.py's set; the front end's convolutions, attention
+ * products and depthwise convolution stay float). Call before opening channels / between calls (not concurrently
+ * with a push on the model). 0 ok, -1 out of memory. dcws_int8_fast(): 1 when this build has a fast int8 product
+ * (AVX-VNNI or ARMv8.2 dotprod), 0 when int8 runs in portable C (exact, but slower than the float path). */
+DCWS_API int dcws_set_int8(dcws_model *m, int on) {
+    lin *ls[16];
+    int n = 0, rc = 0;
+    ls[n++] = &m->proj; ls[n++] = &m->cls;
+    for (int i = 0; i < m->layers; i++) {
+        layer_w *L = &m->L[i];
+        lin *all[] = {&L->f1a, &L->f1b, &L->f2a, &L->f2b, &L->qkv, &L->wo, &L->pi, &L->po, &L->dn};
+        for (int j = 0; j < 9; j++) {
+            lin *x = all[j];
+            if (!x->wt) continue;
+            if (on) rc |= lin_q8(m, x); else x->q8 = 0;
+        }
+    }
+    for (int j = 0; j < n; j++) {
+        if (on) rc |= lin_q8(m, ls[j]); else ls[j]->q8 = 0;
+    }
+    return rc ? -1 : 0;
+}
+
+DCWS_API int dcws_int8_fast(void) { return Q8_FAST; }
 
 DCWS_API dcws_model *dcws_load(const char *path) {
     FILE *f = fopen(path, "rb");

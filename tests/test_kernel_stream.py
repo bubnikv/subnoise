@@ -68,7 +68,8 @@ def test_matches_pytorch_d96(tmp_path, lib):
 
 @pytest.mark.skipif(not SSE, reason="x86-64 runtime dispatch only")
 def test_x86_dispatch_picks_and_can_be_forced():
-    """libdcws.so on x86-64 picks AVX2+FMA where the CPU has it, else SSE2; DCWS_ISA=sse forces SSE2."""
+    """libdcws.so on x86-64 picks AVX2+FMA (+ AVX-VNNI where present) where the CPU has it, else SSE2; DCWS_ISA=sse
+    / avx2 forces that variant."""
     import os
     import sys
     code = ("import ctypes, sys; L = ctypes.CDLL(sys.argv[1]); L.dcws_isa.restype = ctypes.c_char_p; "
@@ -77,8 +78,11 @@ def test_x86_dispatch_picks_and_can_be_forced():
     run = lambda env: subprocess.run([sys.executable, "-c", code, lib], env=env, capture_output=True,
                                      text=True, check=True).stdout.strip()
     has_avx2 = "avx2" in open("/proc/cpuinfo").read() and " fma" in open("/proc/cpuinfo").read()
-    assert run(dict(os.environ)) == ("avx2" if has_avx2 else "sse")
+    has_vnni = "avx_vnni" in open("/proc/cpuinfo").read()
+    assert run(dict(os.environ)) == ("avx2+vnni" if has_avx2 and has_vnni else "avx2" if has_avx2 else "sse")
     assert run(dict(os.environ, DCWS_ISA="sse")) == "sse"
+    if has_avx2:
+        assert run(dict(os.environ, DCWS_ISA="avx2")) == "avx2"
 
 
 def test_short_and_odd_streams(tmp_path):
@@ -217,3 +221,37 @@ def test_auxiliary_logits_match_pytorch(tmp_path, lib, heads):
     if lib == "opt":
         lpr, keyr = StreamKernel(str(blob), "ref").run(x.transpose(1, 0, 2), block=16)
         assert np.abs(lpr - lp_ref).max() < 1e-3 and np.abs(keyr - key_ref).max() < 1e-3
+
+
+@pytest.mark.parametrize("lib", ["opt", "generic"] + SSE)
+def test_int8_matches_emulation(tmp_path, lib):
+    """dcws_set_int8: the kernel's int8 matrix layers against subnoise/quant.py's emulation (weights per output
+    channel, activations per frame): the same up to rounding ties of the activations; clearly not the float model."""
+    import copy
+    from subnoise.export_stream import export
+    from subnoise.kernel_stream import StreamKernel
+    from subnoise.quant import apply_act_quant, quantize_weights_
+    m = _model(d_model=96, ff_dim=192, trunc_head=True, join_head=True)
+    mq = copy.deepcopy(m)
+    quantize_weights_(mq)
+    blob = tmp_path / "q.dcws"
+    export(mq, str(blob))
+    apply_act_quant(mq)
+    k = StreamKernel(str(blob), lib)
+    fast = k.set_int8(True)
+    if lib == "opt":
+        import os
+        assert fast == ("avx_vnni" in open("/proc/cpuinfo").read() and os.environ.get("DCWS_ISA") is None)
+    x = np.abs(np.random.default_rng(3).normal(size=(2, 333, 3))).astype(np.float32)
+    with torch.no_grad():
+        lq = mq(torch.from_numpy(x)[None], return_aux=True)[0][0].numpy()
+        lf = m(torch.from_numpy(x)[None], return_aux=True)[0][0].numpy()
+    for blk in (1, 16):
+        lp, _, _ = k.run_aux(x.transpose(1, 0, 2), block=blk)
+        d = np.abs(lp - lq)
+        assert d.mean() < 2e-3 and np.percentile(d, 99.9) < 0.05, (d.mean(), d.max())
+        assert (lp.argmax(1) == lq.argmax(1)).mean() > 0.99
+    assert np.abs(lf - lq).mean() > 5 * np.abs(lp - lq).mean()     # the emulation is not the float model
+    k.set_int8(False)
+    lp, _, _ = k.run_aux(x.transpose(1, 0, 2), block=16)
+    assert np.abs(lp - mq.__class__.forward(mq, torch.from_numpy(x)[None]) [0].detach().numpy()).max() < 10   # runs

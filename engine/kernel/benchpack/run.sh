@@ -11,8 +11,10 @@ cd "$HERE"
 CC=${CC:-$(command -v cc || command -v clang || command -v gcc)}
 T=$($CC -dumpmachine)
 case "$T" in
-  x86_64*) ISA="-march=x86-64-v3"; ISA_NAME="AVX2+FMA" ;;
-  aarch64*|arm64*) ISA="-march=armv8-a"; ISA_NAME="NEON (AArch64)" ;;
+  x86_64*) ISA="-march=x86-64-v3"; ISA_NAME="AVX2+FMA"
+           grep -qw avx_vnni /proc/cpuinfo 2>/dev/null && { ISA="$ISA -mavxvnni"; ISA_NAME="AVX2+FMA+AVX-VNNI"; } ;;
+  aarch64*|arm64*) ISA="-march=armv8-a"; ISA_NAME="NEON (AArch64)"
+           grep -qw asimddp /proc/cpuinfo 2>/dev/null && { ISA="-march=armv8.2-a+dotprod"; ISA_NAME="NEON (AArch64, dotprod)"; } ;;
   arm*hf*|armv7*) ISA="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard"; ISA_NAME="NEON (AArch32, VFPv4)" ;;
   *) ISA=""; ISA_NAME="portable C" ;;
 esac
@@ -51,6 +53,10 @@ for m in $MODELS; do
       [ $b != dcwsbench ] && [ $c = 16 ] && continue
       line=$(./$b models/$m.dcws mags.bin --nch $c --reps $REPS --ref ref/$m.bin 2>&1) || fail=1
       printf '%s %s nch %s: %s\n' "$m" "$b" "$c" "$(echo "$line" | tr '\n' ' ')" | tee -a "$REP"
+      if [ $b = dcwsbench ]; then   # int8 matrix layers (fast with AVX-VNNI / dotprod; speed only, no parity here)
+        line=$(./$b models/$m.dcws mags.bin --nch $c --reps $REPS --int8 1 2>&1) || true
+        printf '%s %s nch %s int8: %s\n' "$m" "$b" "$c" "$(echo "$line" | tr '\n' ' ')" | tee -a "$REP"
+      fi
     done
   done
 done

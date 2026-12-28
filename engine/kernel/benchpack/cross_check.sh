@@ -24,4 +24,23 @@ for b in a64 a32 a32nofma; do
     done
   done
 done
+# int8 (dcws_set_int8): x86 AVX-VNNI as the reference, ARMv8.2 dotprod (sdot) and plain ARMv8 (portable int8)
+if grep -qw avx_vnni /proc/cpuinfo; then
+  gcc -O3 -march=x86-64-v3 -mavxvnni -ffast-math -o "$TMP/x86q" "$TMP/dcwsbench.c" -lm
+  aarch64-linux-gnu-gcc $W -march=armv8.2-a+dotprod -o "$TMP/a64dp" "$TMP/dcwsbench.c" -lm
+  for m in $MODELS; do
+    "$TMP/x86q" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --int8 1 --write-ref "$TMP/$m.q8.bin" > /dev/null
+    for b in a64dp a64; do
+      for c in 1 16; do
+        # int8 is exact in its integer products but not bit-identical across ISAs: float rounding (~1e-6) elsewhere
+        # occasionally moves an activation across a rounding boundary; tolerance max |diff| 0.05, top flips 1 %
+        r=$(qemu-aarch64 -cpu max "$TMP/$b" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c --int8 1 \
+            --ref "$TMP/$m.q8.bin" 2>&1 | grep -o 'parity.*') || true
+        v=$(echo "$r" | awk '{d = $4 + 0; f = $9 + 0; print (d <= 0.05 && f <= 1.0) ? "PASS" : "FAIL"}')
+        [ "$v" = PASS ] || fail=1
+        printf '%-9s %-5s nch %-2s int8 %s -> %s (int8 tolerance)\n' $b $m $c "$(echo "$r" | sed "s/: [A-Z]*$//")" "$v"
+      done
+    done
+  done
+fi
 [ $fail = 0 ] && echo "ARM parity: all PASS" || { echo "ARM parity: FAILURES"; exit 1; }

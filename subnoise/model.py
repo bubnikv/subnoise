@@ -50,6 +50,15 @@ def element_targets(chars: list[int]) -> list[int]:
         out.pop()
     return out
 
+
+def _in_proj(mha, y):
+    """The attention's QKV projection; int8 emulation (subnoise/quant.py) quantises its input per frame."""
+    bits = getattr(mha, "fake_quant_bits", 0)
+    if bits:
+        from .quant import fake_quant_rows
+        y = fake_quant_rows(y, -1, bits)
+    return F.linear(y, mha.in_proj_weight, mha.in_proj_bias)
+
 class AutocastLayerNorm(nn.LayerNorm):
     """LayerNorm that computes in bf16 under CUDA autocast (autocast would run it in fp32 with a cast on each
     side: ~19 % of a training step). Outside autocast (evaluation, export) it is plain fp32 nn.LayerNorm, and
@@ -127,7 +136,7 @@ class ConformerBlock(nn.Module):
         mha = self.self_attn
         b, t, d = y.shape
         h = self.n_heads
-        q, k, v = F.linear(y, mha.in_proj_weight, mha.in_proj_bias).view(b, t, 3, h, d // h).permute(2, 0, 3, 1, 4)
+        q, k, v = _in_proj(mha, y).view(b, t, 3, h, d // h).permute(2, 0, 3, 1, 4)
         mask = bias[None].to(q.dtype)
         if pad_mask is not None:
             mask = mask.masked_fill(pad_mask[:, None, None, :], float("-inf"))
@@ -148,7 +157,7 @@ class ConformerBlock(nn.Module):
         h = self.n_heads
         if self.training and mha.dropout > 0:
             raise ValueError("FlexAttention has no attention dropout: train with --dropout 0")
-        q, k, v = F.linear(y, mha.in_proj_weight, mha.in_proj_bias).view(b, t, 3, h, d // h).permute(2, 0, 3, 1, 4)
+        q, k, v = _in_proj(mha, y).view(b, t, 3, h, d // h).permute(2, 0, 3, 1, 4)
         rel = self.rel_bias if hasattr(self, "rel_bias") else None
         R = self.rel_max
 
