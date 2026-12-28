@@ -89,6 +89,8 @@ class ModelConfig:
     rel_max: int = 128             #   bias by offset s - t, clipped to +-rel_max output frames
     edge_taper: int = 0            # > 0: learned start / end vectors at the stream's real edges, tapered to 0
                                    #   linearly over this many output frames (0 in the interior)
+    end_pad: int = 0               # > 0: at a real stream end, this many (even) input frames "past the end" are
+                                   #   appended (log-magnitude 0, gain held) and their outputs dropped (flush)
     attn_left: int = 0             # > 0: banded attention, a frame sees attn_left frames back and attn_right
     attn_right: int = 0            #   ahead (output frames); 0: the whole window
     input_repr: str = "mag"        # FeatureConfig.input_repr: per antenna [L (, gain)] + [phase channels]

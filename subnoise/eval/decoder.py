@@ -129,6 +129,10 @@ class Decoder:
         self.norm = getattr(getattr(model, "cfg", None), "input_norm", "window")
         self.repr = getattr(getattr(model, "cfg", None), "input_repr", "mag")
         self.stream = stream
+        if getattr(getattr(model, "cfg", None), "end_pad", 0) > 0:
+            # an explicit end-of-stream cue: only a one-pass decode knows the real end (a stitcher's window
+            # ends are crops), so such models always decode as a live stream would
+            self.stream = stream = True
         if stream and not getattr(model, "stream_ready", False):
             raise ValueError("streaming decode needs a stream-ready model (NarrowConformer.stream_ready)")
 

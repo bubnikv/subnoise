@@ -466,6 +466,36 @@ class NarrowConformer(nn.Module):
     def forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None, return_aux: bool = False,
                 edges: tuple[bool, bool] = (True, True), return_elem: bool = False, return_trunc: bool = False,
                 return_join: bool = False):
+        """end_pad: appends the past-the-end frames when the input's end is real (edges[1]), drops their outputs."""
+        K = getattr(self.cfg, "end_pad", 0)
+        if K <= 0 or not edges[1]:
+            return self._forward(spec, lengths, return_aux, edges, return_elem, return_trunc, return_join)
+        B, C, T, F_ = spec.shape
+        L = lengths if lengths is not None else torch.full((B,), T, dtype=torch.long, device=spec.device)
+        x = torch.cat([spec, spec.new_zeros(B, C, K, F_)], 2)
+        if self.cfg.input_norm == "running":           # per antenna [L, gain(, ...)]: hold the gain channel
+            per = C // self.n_ant()
+            idx = (L - 1).clamp(min=0).to(spec.device)
+            last = spec[torch.arange(B, device=spec.device), :, idx]          # [B, C, F]
+            pos = torch.arange(T + K, device=spec.device)[None]
+            inpad = (pos >= L[:, None]) & (pos < L[:, None] + K)              # [B, T+K]
+            for a in range(self.n_ant()):
+                g = a * per + 1
+                x[:, g] = torch.where(inpad[..., None], last[:, g][:, None, :], x[:, g])
+            for a in range(self.n_ant()):
+                ch = a * per
+                x[:, ch] = torch.where(inpad[..., None], torch.zeros_like(x[:, ch]), x[:, ch])
+        elif lengths is not None:
+            raise ValueError("end_pad with lengths needs input_norm running")
+        out = self._forward(x, None if lengths is None else L + K, return_aux, edges, return_elem, return_trunc,
+                            return_join)
+        Tq = int(self.output_lengths(torch.tensor(T)))
+        cut = lambda y: y[:, :Tq] if torch.is_tensor(y) and y.dim() >= 2 and y.shape[1] == Tq + K // 2 else y  # noqa: E731
+        return tuple(cut(y) for y in out) if isinstance(out, tuple) else cut(out)
+
+    def _forward(self, spec: torch.Tensor, lengths: torch.Tensor | None = None, return_aux: bool = False,
+                 edges: tuple[bool, bool] = (True, True), return_elem: bool = False, return_trunc: bool = False,
+                 return_join: bool = False):
         """spec [B, C, T, F] -> log_probs [B, T', classes]. `lengths` = valid input frames.
         return_aux (aux_heads only): (log_probs, key-down logit [B, T'], SNR500 / 10 [B, T']).
         edges (edge_taper only): whether the input's (start, end) are the stream's real edges; a crop of a

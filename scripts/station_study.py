@@ -138,6 +138,7 @@ def analyse(y, km=None):
     if snr500 >= 6.0:                                      # validity floor of the keying statistics
         out.update(dit_ms=round(dit, 1), wpm=round(1200.0 / dit, 1), dahdit=round(float(np.median(dahs) / dit), 2),
                    cv_dit=cv(dits), cv_dah=cv(dahs), cv_egap=cv(eg))
+    fline = None
     if snr500 >= 10.0:                                     # frequency per mark: phase slope over its middle
         ft, ff, fw, chirp = [], [], [], []
         for a, b in marks:
@@ -154,12 +155,15 @@ def analyse(y, km=None):
             ft, ff, fw = np.array(ft), np.array(ff), np.array(fw, float)
             p = np.polyfit(ft, ff, 1, w=np.sqrt(fw))
             res = ff - np.polyval(p, ft)
+            fline = p
             out.update(drift_hz_s=round(float(p[0]), 3), f_mean=round(float(np.average(ff, weights=fw)), 2),
                        jitter_hz=round(float(np.sqrt(np.average(res ** 2, weights=fw))), 2))
         if len(chirp) >= 4:
             out["chirp_hz"] = round(float(np.median(chirp)), 2)
-    f_ov = out.get("f_mean", 0.0)
-    yr = yn * np.exp(-2j * np.pi * f_ov * np.arange(len(yn)) / FS)
+    # derotate by the fitted frequency line (mean + drift): a drift would otherwise read as lost coherence
+    tt = np.arange(len(yn)) / FS
+    finst = np.polyval(fline, tt) if fline is not None else np.zeros(len(yn))
+    yr = yn * np.exp(-2j * np.pi * np.cumsum(finst) / FS)
     corr = (1.0 + s_over_n) / s_over_n                     # noise share of the band
     for tau in (10, 20, 40, 80):
         num = den = 0.0

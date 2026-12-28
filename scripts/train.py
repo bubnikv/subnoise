@@ -109,6 +109,9 @@ def main():
                     help="absolute sinusoidal (DeepCW), none, or a learned relative bias per head")
     ap.add_argument("--edge-taper-s", type=float, default=0.0,
                     help="> 0: learned start/end vectors at the stream's real edges, tapered to 0 over this time")
+    ap.add_argument("--end-pad-s", type=float, default=0.0,
+                    help="> 0: frames 'past the end' (log-magnitude 0, gain held) appended at every real stream end "
+                         "in training and evaluation, their outputs dropped: an explicit end-of-stream cue")
     ap.add_argument("--attn-band", type=float, nargs=2, default=None, metavar=("LEFT_S", "RIGHT_S"),
                     help="banded attention: each frame sees LEFT_S back and RIGHT_S ahead (per layer)")
     ap.add_argument("--input-repr", choices=("mag", "logpolar", "linear"), default="mag",
@@ -240,6 +243,7 @@ def main():
     cfg.layer_rates = args.layer_rates
     cfg.tcn_lookahead = round(args.tcn_lookahead_s * ofps)
     cfg.edge_taper = round(args.edge_taper_s * ofps)
+    cfg.end_pad = 2 * round(args.end_pad_s * ofps)                 # input frames (two per output frame)
     if args.attn_band:
         cfg.attn_left, cfg.attn_right = (max(1, round(v * ofps)) for v in args.attn_band)
     if args.init_ckpt:
