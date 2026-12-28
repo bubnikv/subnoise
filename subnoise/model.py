@@ -403,6 +403,9 @@ class NarrowConformer(nn.Module):
             self.aux_join = nn.Linear(cfg.d_model, 1)
         if cfg.edge_taper > 0:
             self.edge = nn.Parameter(torch.zeros(2, cfg.d_model))   # [start, end]
+        if getattr(cfg, "fake_quant_act", 0) > 0:     # int8 emulation (evaluation only; subnoise/quant.py)
+            from .quant import apply_act_quant
+            apply_act_quant(self, cfg.fake_quant_act)
 
     def n_ant(self) -> int:
         c = self.cfg
