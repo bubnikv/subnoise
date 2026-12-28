@@ -71,6 +71,10 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Matched control q7_t256s_75k (28 Dec 06:36):** padded (label-tuned, prosigns) 3.37 % vs q7_t256s (250k) 3.15 %,
+cut 8.31 vs 7.57 %, bench -1.50 vs -2.13 dB: the extra 175k steps are worth ~0.2 padded points and ~0.6 dB, so a
+full-length teacher v2 is justified. The yardstick for q7_t256w_scr (evaluations running).
+
 **Emission timing of teachers (28 Dec 06:00, scripts/edge_tests/emit_timing.py, 12 shards of real OK1HRA windows,
 runs of >= 3 agreed characters, ~6,300 characters each):** onset frame offset vs q7_m1b (30 ms frames; + = later):
 q7_t256s_75k mean -1.9 (median -1), q7_m1b_kd256 -2.5 (-2: distillation transfers the teacher's timing),
