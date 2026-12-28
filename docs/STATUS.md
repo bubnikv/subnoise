@@ -71,6 +71,11 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**int8 kernel (29 Dec, docs/KERNEL_PROFILE.md):** `dcws_set_int8` (AVX-VNNI dispatch variant, ARMv8.2 sdot, portable C
+reference). Accuracy (emulation incl. QKV, q7_m1b_trunc_join): test +0.04 [+0.01, +0.07], validation +0.03 n.s.
+Speed vs float: one channel ~2.3x (d96) / ~3x (d128), 16 channels per call ~1.3x (attention and element-wise work
+then dominate). Teacher-output cache for distillation built (`--kd-cache-write` / `--kd-cache`, subnoise/kd_cache.py).
+
 **Plan B (agreed 28 Dec 22:00): two short pilots, then teacher v2.** Queue after kdkey / tj_endpad / tj_empty / tj_nb
 (~07:45): q7_m1b_tj_mr40 (trunc_join + `--short-win-ms 40`, real data cwm1_train_w12_running_pad6_mr40, rebuilding;
 its first two channels verified identical to pad6), q7_m1b_trunc_join_s2 (seed 2: the pilot noise floor), then

@@ -432,42 +432,50 @@ static int q8_rows(const float *X, int ldx, int rows, int k, int kp, int offset)
 
 #if defined(__AVXVNNI__) && ISA_AVX2
 #define Q8_OFFSET 128
-/* R rows x 16 columns from j0: per 4-k group two 32-byte weight loads, R x 2 vpdpbusd */
-INLINE void q8_mk_vnni(const int R, const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, int ldy,
-                       int j0) {
+/* R (1-6, a constant after inlining) rows x 16 columns from j0, named accumulators (GCC keeps an accumulator
+ * array partly on the stack around vpdpbusd): per 4-k group two 32-byte weight loads, R x 2 vpdpbusd */
+INLINE void q8_mk_vnni(const int R, const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, int ldy, int j0) {
     const int np = L->np;
-    const int8_t *W = L->wq;
-    __m256i a[6][2];
-    for (int r = 0; r < R; r++) a[r][0] = a[r][1] = _mm256_setzero_si256();
-    const int8_t *w = W + (size_t)j0 * 4;
+    const int8_t *w = L->wq + (size_t)j0 * 4;
+    const int8_t *q0 = Q, *q1 = Q + kp, *q2 = Q + 2 * (size_t)kp, *q3 = Q + 3 * (size_t)kp, *q4 = Q + 4 * (size_t)kp,
+                 *q5 = Q + 5 * (size_t)kp;
+    __m256i a00 = _mm256_setzero_si256(), a01 = a00, a10 = a00, a11 = a00, a20 = a00, a21 = a00, a30 = a00,
+            a31 = a00, a40 = a00, a41 = a00, a50 = a00, a51 = a00;
     for (int kk = 0; kk < kp; kk += 4, w += (size_t)np * 4) {
         const __m256i w0 = _mm256_loadu_si256((const __m256i *)w), w1 = _mm256_loadu_si256((const __m256i *)(w + 32));
-        for (int r = 0; r < R; r++) {
-            int32_t xv;
-            memcpy(&xv, Q + (size_t)r * kp + kk, 4);
-            const __m256i x = _mm256_set1_epi32(xv);
-            a[r][0] = _mm256_dpbusd_avx_epi32(a[r][0], x, w0);
-            a[r][1] = _mm256_dpbusd_avx_epi32(a[r][1], x, w1);
-        }
+        int32_t v;
+        __m256i x;
+#define Q8_ROW(n, qr, A0, A1) if (R > n) { memcpy(&v, (qr) + kk, 4); x = _mm256_set1_epi32(v); \
+        A0 = _mm256_dpbusd_avx_epi32(A0, x, w0); A1 = _mm256_dpbusd_avx_epi32(A1, x, w1); }
+        Q8_ROW(0, q0, a00, a01) Q8_ROW(1, q1, a10, a11) Q8_ROW(2, q2, a20, a21)
+        Q8_ROW(3, q3, a30, a31) Q8_ROW(4, q4, a40, a41) Q8_ROW(5, q5, a50, a51)
+#undef Q8_ROW
     }
+    const __m256i acc[6][2] = {{a00, a01}, {a10, a11}, {a20, a21}, {a30, a31}, {a40, a41}, {a50, a51}};
     for (int v = 0; v < 2; v++) {                      /* y = (acc - 128 colsum) s_x s_w + b */
         const int j = j0 + 8 * v;
         const __m256i cs = _mm256_slli_epi32(_mm256_loadu_si256((const __m256i *)(L->wsum + j)), 7);
         const __m256 ws = _mm256_loadu_ps(L->ws + j), b = _mm256_loadu_ps(L->b + j);
         for (int r = 0; r < R; r++) {
-            const __m256 f = _mm256_cvtepi32_ps(_mm256_sub_epi32(a[r][v], cs));
+            const __m256 f = _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[r][v], cs));
             _mm256_storeu_ps(Y + (size_t)r * ldy + j, _mm256_fmadd_ps(f, _mm256_mul_ps(ws, _mm256_set1_ps(sx[r])), b));
         }
     }
 }
+#define Q8_MKN(R) static void q8_mk##R##_vnni(const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, \
+                                             int ldy, int j0) { q8_mk_vnni(R, Q, kp, L, sx, Y, ldy, j0); }
+Q8_MKN(6) Q8_MKN(5) Q8_MKN(4) Q8_MKN(3) Q8_MKN(2) Q8_MKN(1)
 static void q8_gemm_core(const int8_t *Q, int kp, int rows, const lin *L, const float *sx, float *Y, int ldy) {
+    typedef void (*mk)(const int8_t *, int, const lin *, const float *, float *, int, int);
+    static const mk tail[6] = {0, q8_mk1_vnni, q8_mk2_vnni, q8_mk3_vnni, q8_mk4_vnni, q8_mk5_vnni};
     const int np = L->np;
     int r = 0;
     for (; r + 6 <= rows; r += 6)
         for (int j0 = 0; j0 < np; j0 += 16)
-            q8_mk_vnni(6, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
-    for (; r < rows; r++)
-        for (int j0 = 0; j0 < np; j0 += 16) q8_mk_vnni(1, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+            q8_mk6_vnni(Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+    if (r < rows)
+        for (int j0 = 0; j0 < np; j0 += 16)
+            tail[rows - r](Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
 }
 #define Q8_FAST 1
 #elif ISA_NEON && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)

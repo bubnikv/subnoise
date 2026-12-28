@@ -143,4 +143,12 @@ rounding ties (tests/test_kernel_stream.py::test_int8_matches_emulation).
   With 16 channels per call the float GEMM already amortises well and attention (25 %) becomes the largest part;
   the int8 micro-kernel still spills registers (`vmovdqa` copies; E-cores run 256-bit VNNI at half rate): room
   left. Accuracy: synthetic quick bench (16 overs a point) float 6.54 % vs W8A8 6.56 % (q7_m1b_trunc_join, with
-  QKV quantised); real air pending.
+  QKV quantised); **real air (q7_m1b_trunc_join, label-tuned, prosigns): test padded 3.05 -> 3.09 % (+0.04
+  [+0.01, +0.07], 7 clips better / 22 worse), independent validation 4.44 -> 4.47 % (+0.03, n.s.), letters +0.03 /
+  +0.02: ~1 % relative.**
+- **Tuning (29 Dec):** named accumulators for every row count 1-6 (GCC kept the accumulator array partly on the
+  stack: ~2 moves per vpdpbusd), bit-identical output. E-core, interleaved: one channel d96 1.13 -> 0.94 ms
+  (float ~2.2: **~2.3x**), d128 2.6 -> 1.74 ms (float ~5.2: **~3x**); 16 channels d96 1.46 -> 1.39 (float 1.83:
+  1.3x), d128 ~1.9 (float ~2.6: 1.35x). With 16 channels the int8 products are 28 % of the time and attention
+  (25 %) plus element-wise work (silu, exp, norms, copies: ~20 %) the rest: further int8 tuning cannot give much
+  there. The AArch64 sdot kernel keeps its accumulators in registers (checked in the object code).
