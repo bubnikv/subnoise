@@ -113,3 +113,33 @@ NEON (27 Dec): micro-kernels for every row count (the remainder rows were scalar
   gcc-arm-linux-gnueabihf) run under qemu-user against the AVX2 reference outputs of the benchmark pack:
   AArch64 NEON, AArch32 NEON with VFPv4 FMA and without, all within 2e-6 (top class identical in all 16,010
   frames). qemu gives correctness only; ARM speed needs the benchmark pack on a device.
+
+## int8 matrix layers (28-29 Dec)
+
+`dcws_set_int8(model, 1)` quantises the matrix layers at run time (no blob change): feed-forward, attention QKV and
+output projections, pointwise convolutions, input projection, classifier; weights symmetric per output channel,
+each input row (one frame's vector) quantised when used, integer dot products, y = acc s_x s_w + b. Attention
+products, depthwise convolution, front end and norms stay float. The PyTorch reference is `subnoise/quant.py`
+(`scripts/quant_ckpt.py` writes an emulating checkpoint for every evaluation script); kernel vs emulation agree to
+rounding ties (tests/test_kernel_stream.py::test_int8_matches_emulation).
+
+- **Fast only with an integer dot product:** x86 AVX-VNNI (`vpdpbusd`; a third runtime-dispatch variant, picked
+  where the CPU has it: Intel 12th gen / AMD Zen 4 and later) and ARMv8.2 dotprod (`sdot`; build with
+  `DCWS_ARM_DOTPROD=1` or `-march=armv8.2-a+dotprod`: Pi 5, Android phones since ~2018). Elsewhere (AVX2-only PCs,
+  Pi 4, AArch32, Red Pitaya) int8 runs in portable C, exact but ~2x slower than float: check `dcws_int8_fast()`.
+- **Exactness:** the integer cores agree exactly with each other (VNNI = portable C on the same floats); across
+  ISAs the ~1e-6 float differences elsewhere occasionally move an activation across a rounding boundary (random d96
+  weights: max |Δ log-prob| 0.016, top class 0.5-0.7 % of frames; `cross_check.sh` uses 0.05 / 1 % for int8).
+- **Speed** (i5-13400, ms per channel-second, loaded machine, interleaved runs; random weights):
+
+  | model | channels per call | core | float | int8 (VNNI) | speed-up |
+  |---|---|---|---|---|---|
+  | d96 | 1 | E-core | 2.10 | 1.14 | 1.8x |
+  | d96 | 16 | E-core | 1.70 | 1.37 | 1.25x |
+  | d128 | 1 | E-core | 4.2 | 2.1 | 2.0x |
+  | d128 | 16 | E-core | 2.65 | 1.95 | 1.35x |
+  | d96 / d128 | 1 | P-core | 1.36 / 2.58 | 0.65 / 1.09 | 2.1x / 2.4x (one run each) |
+
+  With 16 channels per call the float GEMM already amortises well and attention (25 %) becomes the largest part;
+  the int8 micro-kernel still spills registers (`vmovdqa` copies; E-cores run 256-bit VNNI at half rate): room
+  left. Accuracy: synthetic quick bench float 6.54 % vs W8A8 6.59 % (q7_m1b_trunc_join); real air pending.
