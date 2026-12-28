@@ -71,6 +71,17 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Trimming pilot q7_m1b_trunc (28 Dec 09:30; q7_m1b + real data cwm1_train_w12_running_pad6 + --trunc-prob 0.4
+--aux-trunc 0.2; two changes, the control q7_m1b_pad6 without trimming is queued):** padded test (label-tuned,
+prosigns) 2.89 % vs q7_m1b 3.59 % (-0.69 [-0.89, -0.50]), letters 1.56 vs 2.28 %; independent validation 4.24 % vs
+6.28 % (-2.04 [-2.61, -1.44]; kd256 -0.45), letters 2.76 vs 4.66 %. Cut test 32.3 % (+23): by design (clips cut ~1
+dit from the marks, the rule drops the edge characters). Edge rule (scripts/edge_tests/rule_test.py, 60 per lead,
+runs/edge_tests/rule_trunc.jsonl): start exactly as agreed (0-1.5 dits: 0 % decoded, flag 1.00; 2.5-4.5: 100 %,
+flag 0.88-1.00; >= 6: 100 %, flag <= 0.01; inside a character: 0 %, 1.00). End weak: 0-1.5 dits 22-30 % decoded,
+flag 0.56-0.75; 2.5-4.5 flag 0.42-0.63; >= 6 flag 0.08-0.12. Hypothesis: the stream end is only implicit (fewer
+future frames), the start explicit (no history); candidate fix an explicit end-of-stream input (flush appends
+frames flagged past the end), a pilot.
+
 **Matched control q7_t256s_75k (28 Dec 06:36):** padded (label-tuned, prosigns) 3.37 % vs q7_t256s (250k) 3.15 %,
 cut 8.31 vs 7.57 %, bench -1.50 vs -2.13 dB: the extra 175k steps are worth ~0.2 padded points and ~0.6 dB, so a
 full-length teacher v2 is justified. The yardstick for q7_t256w_scr (evaluations running).
