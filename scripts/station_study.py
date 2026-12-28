@@ -19,7 +19,10 @@ baseband (1 kHz, +-150 Hz), then
 - the absolute frequency and time, for linking a station's overs (scripts/station_study_report.py).
 Validity floors: coherence from SNR500 3 dB (noise-corrected), keying statistics from 6 dB, frequency / drift /
 jitter / chirp from 10 dB; weaker transmissions are counted (occurrence) but not measured. Marks come from a
-decoder's key-down head (--key-model), their edges refined on the envelope. One JSON line per transmission.
+decoder's key-down head (--key-model), their edges refined on the envelope. Only the IARU Region 1 CW sub-bands (wide recordings also hold FT8, beacons and digital modes). SNR from the
+marks' vs the gaps' power; the frequency line (drift) from 2 s blocks' zoom spectra of the marks (to ~3 dB); jitter
+and chirp from per-mark phase slopes about that line (>= 10 dB). Calibrated with scripts/station_study_calib.py.
+One JSON line per transmission.
 OK1HRA's recordings: local evaluation only.
 """
 from __future__ import annotations
@@ -117,6 +120,21 @@ def analyse(y, km=None):
     marks = [(a, b) for a, b in marks if b - a >= 18]
     if len(marks) < 8:
         return None
+    # SNR from the marks' and the gaps' power in the +-25 Hz band (unbiased; the percentile levels only key)
+    pw = np.abs(yn) ** 2
+    onm = np.zeros(len(yn), bool)
+    offm = np.zeros(len(yn), bool)
+    for a, b in marks:
+        onm[a + 5:max(a + 5, b - 5)] = True
+    dit0 = float(np.median([b - a for a, b in marks]))      # ~ a dit (more dits than dahs)
+    for (a0, b0), (a1, b1) in zip(marks[:-1], marks[1:]):  # letter / word gaps, 25 ms from the marks (filter
+        if a1 - b0 >= 2.5 * dit0:                            # ringing); median: robust to missed (faded) marks
+            offm[b0 + 25:max(b0 + 25, a1 - 25)] = True
+    if onm.sum() < 50 or offm.sum() < 50:
+        return None
+    p_on, p_off = float(pw[onm].mean()), float(np.median(pw[offm]) / np.log(2.0))
+    s_over_n = max(p_on - p_off, 1e-30) / max(p_off, 1e-30)
+    snr500 = 10 * np.log10(s_over_n) - 10.0
     dur = np.array([b - a for a, b in marks], float)
     gaps = np.array([marks[k + 1][0] - marks[k][1] for k in range(len(marks) - 1)], float)
     duty = dur.sum() / (marks[-1][1] - marks[0][0])
@@ -138,8 +156,33 @@ def analyse(y, km=None):
     if snr500 >= 6.0:                                      # validity floor of the keying statistics
         out.update(dit_ms=round(dit, 1), wpm=round(1200.0 / dit, 1), dahdit=round(float(np.median(dahs) / dit), 2),
                    cv_dit=cv(dits), cv_dah=cv(dahs), cv_egap=cv(eg))
+    # the frequency line from 2 s blocks: zoom spectrum of the marks (+-20 Hz, 0.05 Hz) -> robust to ~3 dB
     fline = None
-    if snr500 >= 10.0:                                     # frequency per mark: phase slope over its middle
+    bt, bf, bw = [], [], []
+    fg = np.arange(-20.0, 20.0001, 0.05)
+    for b0 in range(marks[0][0], marks[-1][1], 2000):
+        sl = slice(b0, min(b0 + 2000, len(yn)))
+        idx = np.flatnonzero(onm[sl]) + b0
+        if len(idx) < 300:
+            continue
+        tz = idx / FS
+        Z = np.abs(np.exp(-2j * np.pi * np.outer(fg, tz)) @ yn[idx]) ** 2
+        k = int(np.argmax(Z))
+        if 0 < k < len(fg) - 1:                            # parabolic refinement
+            y0, y1, y2 = Z[k - 1], Z[k], Z[k + 1]
+            den_ = y0 - 2 * y1 + y2
+            fk = fg[k] + (0.5 * (y0 - y2) / den_ * 0.05 if den_ != 0 else 0.0)
+        else:
+            fk = fg[k]
+        bt.append(tz.mean()); bf.append(fk); bw.append(len(idx))
+    if len(bf) >= 2:
+        fline = np.polyfit(bt, bf, 1, w=np.sqrt(bw))
+        out.update(drift_hz_s=round(float(fline[0]), 3), f_mean=round(float(np.average(bf, weights=bw)), 2),
+                   blocks=len(bf))
+    elif len(bf) == 1:
+        fline = np.array([0.0, bf[0]])
+        out.update(f_mean=round(float(bf[0]), 2), blocks=1)
+    if snr500 >= 10.0:                                     # per mark: phase slope over its middle (jitter, chirp)
         ft, ff, fw, chirp = [], [], [], []
         for a, b in marks:
             seg = yn[a + 5:b - 5]
@@ -151,13 +194,10 @@ def analyse(y, km=None):
             if len(seg) >= 50:
                 h = 12
                 chirp.append(np.polyfit(t[:h], ph[:h], 1)[0] / (2 * np.pi) - np.polyfit(t[h:], ph[h:], 1)[0] / (2 * np.pi))
-        if len(ff) >= 6:
+        if len(ff) >= 6 and fline is not None:
             ft, ff, fw = np.array(ft), np.array(ff), np.array(fw, float)
-            p = np.polyfit(ft, ff, 1, w=np.sqrt(fw))
-            res = ff - np.polyval(p, ft)
-            fline = p
-            out.update(drift_hz_s=round(float(p[0]), 3), f_mean=round(float(np.average(ff, weights=fw)), 2),
-                       jitter_hz=round(float(np.sqrt(np.average(res ** 2, weights=fw))), 2))
+            res = ff - np.polyval(fline, ft)               # mark frequencies about the block line
+            out["jitter_hz"] = round(float(np.sqrt(np.average(res ** 2, weights=fw))), 2)
         if len(chirp) >= 4:
             out["chirp_hz"] = round(float(np.median(chirp)), 2)
     # derotate by the fitted frequency line (mean + drift): a drift would otherwise read as lost coherence
@@ -189,6 +229,14 @@ def analyse(y, km=None):
         pairs[kind][1] += int(abs(d) < np.pi / 6)
     out["pairs"] = pairs
     return out
+
+
+CW_SEGMENTS = [(1.810e6, 1.838e6), (3.500e6, 3.570e6), (7.000e6, 7.040e6), (10.100e6, 10.130e6), (14.000e6, 14.070e6),
+               (18.068e6, 18.095e6), (21.000e6, 21.070e6), (24.890e6, 24.915e6), (28.000e6, 28.070e6)]   # IARU R1
+
+
+def in_cw_segment(hz: float) -> bool:
+    return any(a <= hz <= b for a, b in CW_SEGMENTS)
 
 
 def main():
@@ -235,7 +283,7 @@ def main():
                     P, nfft, hop = spectrogram(seg, rate)
                     tx = [t for t in transmissions(P, nfft, hop, rate, min_db=8.0, active=0.15, gap_s=2)
                           if 3.0 <= t[1] - t[0] <= 20.0 and t[0] >= 0.5 and t[1] <= 59.5
-                          and 300 < abs(t[2]) < 0.42 * rate]
+                          and 300 < abs(t[2]) < 0.42 * rate and in_cw_segment(mt["center"] + t[2])]
                     if not tx:
                         fo.write(json.dumps({"chunk": key, "n": 0}) + "\n")
                         continue
