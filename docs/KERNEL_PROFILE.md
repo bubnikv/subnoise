@@ -142,4 +142,5 @@ rounding ties (tests/test_kernel_stream.py::test_int8_matches_emulation).
 
   With 16 channels per call the float GEMM already amortises well and attention (25 %) becomes the largest part;
   the int8 micro-kernel still spills registers (`vmovdqa` copies; E-cores run 256-bit VNNI at half rate): room
-  left. Accuracy: synthetic quick bench float 6.54 % vs W8A8 6.59 % (q7_m1b_trunc_join); real air pending.
+  left. Accuracy: synthetic quick bench (16 overs a point) float 6.54 % vs W8A8 6.56 % (q7_m1b_trunc_join, with
+  QKV quantised); real air pending.
