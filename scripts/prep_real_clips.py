@@ -41,7 +41,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import decode_wav as dw  # noqa: E402
 from eval_offair import norm  # noqa: E402
 from subnoise.config import CHARS  # noqa: E402
-from subnoise.eval.decoder import WIDE, TileMaker  # noqa: E402
+from subnoise.eval.decoder import WIDE, TileMaker, over_mag  # noqa: E402
 from subnoise.features import stft_complex  # noqa: E402
 
 CW = Path("/mnt/data/subnoise/cw-morse1")
@@ -144,7 +144,7 @@ def key_share(marks, lead_s: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 def process(job):
-    path, copies, max_s, edge_prob, out, seed, aug, feat_norm, min_pad_dits, prosigns = job
+    path, copies, max_s, edge_prob, out, seed, aug, feat_norm, min_pad_dits, prosigns, short_win = job
     import pyarrow.parquet as pq
     db = sqlite3.connect(f"file:{CW / 'annotations.sqlite'}?mode=ro", uri=True)
     cols = ["clip_id", "text", "verified", "wav_bytes", "snr_250hz_db", "tone_hz", "dit_ms", "character_wpm"]
@@ -202,8 +202,8 @@ def process(job):
                     if o is None:
                         continue
                     y, snr_out = o
-                mag = np.abs(stft_complex(dw.to_tile_rate(y, FS, tone), WIDE)).astype(np.float32)
-                tile = TileMaker(mag, feat_norm, "mag")(0, mag.shape[0])     # [801, 3] or running [2, 801, 3]
+                mag = over_mag(dw.to_tile_rate(y, FS, tone), short_win)
+                tile = TileMaker(mag, feat_norm, "mag")(0, mag.shape[0])     # [801, 3], running [2 (3), 801, 3]
                 if tile.shape[-2:] != (N_IN, 3):
                     continue
                 feats.append(tile.astype(np.float16))
@@ -262,6 +262,8 @@ def main():
     ap.add_argument("--min-pad-dits", type=float, default=0.0,
                     help="> 0: at least this many of the clip's dits of padding on both sides (no edge placement): "
                          "complete first / last words under the simulator's truncation rule (train.py --trunc-rule)")
+    ap.add_argument("--short-win-ms", type=float, default=0.0,
+                    help="> 0 (--input-norm running): + the multi-resolution channel (train.py --short-win-ms)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -269,7 +271,7 @@ def main():
     files = files[:a.limit] if a.limit else files
     aug = {"snr": a.aug_snr, "min_snr": a.aug_min_snr} if a.channel_aug else None
     jobs = [(f, a.copies, a.max_s, a.edge_prob, a.out, a.seed, aug, a.input_norm, a.min_pad_dits,
-             a.prosigns == "pairs") for f in files]
+             a.prosigns == "pairs", int(round(a.short_win_ms * 1e-3 * 3200))) for f in files]
     total = 0
     with Pool(a.workers) as pool:
         for name, n in pool.imap_unordered(process, jobs):
@@ -280,6 +282,7 @@ def main():
         f"--copies {a.copies} --max-s {a.max_s} --edge-prob {a.edge_prob} --seed {a.seed}"
         f"{' --min-pad-dits %g' % a.min_pad_dits if a.min_pad_dits else ''}"
         f"{' --prosigns pairs' if a.prosigns == 'pairs' else ''}"
+        f"{' --short-win-ms %g' % a.short_win_ms if a.short_win_ms else ''}"
         f"{' --channel-aug --aug-snr %g %g --aug-min-snr %g' % (*a.aug_snr, a.aug_min_snr) if a.channel_aug else ''}"
         f"; {total} windows.\n"
         "Derived from parsimo2010/cw-morse1 (owner-authorised for training/evaluating CW receivers; CC0; CC BY 4.0 "

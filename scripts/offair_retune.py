@@ -39,7 +39,7 @@ def main():
     torch.set_num_threads(a.threads)
     import decode_wav as dw
     from eval_offair import clips, load_models, pad_noise, read_wav, summary, tune
-    from subnoise.eval.decoder import WIDE, Decoder
+    from subnoise.eval.decoder import WIDE, Decoder, over_mag
     from subnoise.features import stft_complex
     for run in map(Path, a.runs):
         if (run / "run_config.json").exists():
@@ -68,11 +68,12 @@ def main():
                 x = pad_noise(x, fs, conf["pad"], i, shaped=conf.get("pad_noise", "white") == "shaped")
                 pitch, peak = tune(x, fs, r["tone_hz"], "label"), tune(x, fs, r["tone_hz"], "peak")
                 if pitch != peak:
-                    z = stft_complex(dw.to_tile_rate(x, fs, pitch), WIDE)
+                    y_t = dw.to_tile_rate(x, fs, pitch)
+                    z = stft_complex(y_t, WIDE)
                     mag = np.abs(z).astype(np.float32)
                     for name, d in decs.items():
                         if isinstance(d, Decoder):
-                            row["hyp"][name] = "".join(t for _, t in d.decode_timed(z if d.wants_complex else mag))
+                            row["hyp"][name] = "".join(t for _, t in d.decode_timed(z if d.wants_complex else (over_mag(y_t, d.short_win) if getattr(d, "short_win", 0) else mag)))
                         else:
                             row["hyp"][name] = d.decode(x, fs, pitch)
                     row["pitch"] = round(pitch, 1)

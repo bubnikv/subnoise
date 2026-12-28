@@ -30,10 +30,9 @@ def head_probs(model, x):
     """(p first word truncated, p last word truncated) from one pass of a model with the word-completeness head."""
     import torch
     import decode_wav as dw
-    from subnoise.eval.decoder import WIDE, TileMaker
-    from subnoise.features import stft_complex
+    from subnoise.eval.decoder import TileMaker, model_short_win, over_mag
     cfg = model.cfg
-    mag = np.abs(stft_complex(dw.to_tile_rate(x, FS, F0), WIDE)).astype(np.float32)
+    mag = over_mag(dw.to_tile_rate(x, FS, F0), model_short_win(model))
     tile = TileMaker(mag, cfg.input_norm, "mag")(0, mag.shape[0])
     f = torch.from_numpy(np.ascontiguousarray(tile, np.float32))
     f = f[None] if f.ndim == 3 else f[None, None]

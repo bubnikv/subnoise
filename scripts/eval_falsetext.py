@@ -47,7 +47,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 import decode_wav as dw  # noqa: E402
 import eval_offair as eo  # noqa: E402
-from subnoise.eval.decoder import WIDE, Decoder  # noqa: E402
+from subnoise.eval.decoder import over_mag, WIDE, Decoder  # noqa: E402
 from subnoise.features import stft_complex  # noqa: E402
 
 CW = Path("/mnt/data/subnoise/cw-morse1")
@@ -205,12 +205,13 @@ def run(a):
                 continue
             pk = dw.spectrum_peaks(x, FS, 400, 1000, 1)
             pitch = pk[0][0] if pk else 700.0
-            z = stft_complex(dw.to_tile_rate(x, FS, pitch), WIDE)
+            y_t = dw.to_tile_rate(x, FS, pitch)
+            z = stft_complex(y_t, WIDE)
             mag = np.abs(z).astype(np.float32)
             hyp = {}
             for name, d in decs.items():
                 if isinstance(d, Decoder):
-                    hyp[name] = "".join(t for _, t in d.decode_timed(z if d.wants_complex else mag))
+                    hyp[name] = "".join(t for _, t in d.decode_timed(z if d.wants_complex else (over_mag(y_t, d.short_win) if getattr(d, "short_win", 0) else mag)))
                 else:
                     hyp[name] = d.decode(x, FS, pitch)
             fo.write(json.dumps({"seg": sid, "kind": kind, "seconds": SEG, "pitch": round(pitch, 1), "hyp": hyp}) + "\n")

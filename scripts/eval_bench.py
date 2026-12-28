@@ -33,6 +33,7 @@ from subnoise.features import stft_complex  # noqa: E402
 BASELINE = ROOT / "engine/experiments/cw_bench/baselines/deepcw_vs_v3_points.csv"
 CONDS = conditions()
 SEED_BASE = 0     # --seed-base (set before the pool forks)
+SHORT_WIN = 0     # a multi-resolution model's short window (set before the pool forks): [T, 22] bins
 
 
 def render_job(job):
@@ -43,6 +44,11 @@ def render_job(job):
     if ov.gain is not None:                         # per STFT frame (frame m is centred on sample 48 m)
         g = ov.gain[:, ::WIDE.hop_length]
     S, N = stft_complex(ov.signal, WIDE), stft_complex(ov.noise, WIDE)
+    if SHORT_WIN:                                   # + the short window's bins (linear too: mixed the same way)
+        from dataclasses import replace
+        sw = replace(WIDE, win_length=SHORT_WIN)
+        S = np.concatenate([S, stft_complex(ov.signal, sw)], -1)
+        N = np.concatenate([N, stft_complex(ov.noise, sw)], -1)
     return ci, seed, S, N, ov.payload, ov.ref, (g[:, :S.shape[-2]] if g is not None else None)
 
 
@@ -135,8 +141,11 @@ def main():
     a = ap.parse_args()
     if a.decode_workers and not (a.kernel or a.kernel_blob):
         ap.error("--decode-workers needs --kernel or --kernel-blob (the PyTorch path decodes in batches)")
-    global SEED_BASE
+    global SEED_BASE, SHORT_WIN
     SEED_BASE = a.seed_base
+    if a.ckpt and not a.onnx:
+        import torch
+        SHORT_WIN = int(torch.load(a.ckpt, map_location="cpu", weights_only=True).get("cfg", {}).get("short_win", 0) or 0)
 
     sel = [i for i, c in enumerate(CONDS) if c.group in a.groups]
     jobs = [(i, s) for i in sel for s in range(max(1, round(a.overs * CONDS[i].overs_scale)))]

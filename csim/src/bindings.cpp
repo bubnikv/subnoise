@@ -168,7 +168,7 @@ using F32x2 = nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 NB_MODULE(_csim, m) {
     m.doc() = "subnoise's HF CW simulator in C++ (see csim/src/sim.h)";
 
-    m.def("render", [](nb::dict spec, uint64_t seed, bool keep_audio, int feat_norm, nb::object bed) {
+    m.def("render", [](nb::dict spec, uint64_t seed, bool keep_audio, int feat_norm, nb::object bed, int feat_short) {
         Scene sc = scene_from(spec);
         F32 bed_arr;
         if (!bed.is_none()) {                   // one bed for every antenna, n = duration_s * fs samples
@@ -179,6 +179,7 @@ NB_MODULE(_csim, m) {
         }
         FeatureCfg f;
         f.norm = feat_norm;
+        f.short_win = feat_short;
         Rendered r;
         {
             nb::gil_scoped_release rel;
@@ -206,13 +207,14 @@ NB_MODULE(_csim, m) {
         }
         return nb::make_tuple(feats, r.label, audio, to_numpy(std::move(r.key), {To}), to_numpy(std::move(r.snr), {To}));
     }, nb::arg("spec"), nb::arg("seed"), nb::arg("keep_audio") = false, nb::arg("feat_norm") = 0,
-       nb::arg("bed") = nb::none(),
+       nb::arg("bed") = nb::none(), nb::arg("feat_short") = 0,
        "spec (dict) -> (features [n_ant, frames, 3], label, audio [n_ant, n] or empty)");
 
-    m.def("features", [](F32 audio, int norm, int repr) {
+    m.def("features", [](F32 audio, int norm, int repr, int short_win) {
         FeatureCfg f;
         f.norm = norm;
         f.repr = repr;
+        f.short_win = short_win;
         const size_t n = audio.shape(0);
         const int frames = num_frames(n, f), nb_ = f.bin_hi - f.bin_lo;
         std::vector<float> out(static_cast<size_t>(f.channels()) * frames * nb_);
@@ -224,7 +226,7 @@ NB_MODULE(_csim, m) {
             return to_numpy(std::move(out), {static_cast<size_t>(f.channels()), static_cast<size_t>(frames),
                                              static_cast<size_t>(nb_)});
         return to_numpy(std::move(out), {static_cast<size_t>(frames), static_cast<size_t>(nb_)});
-    }, nb::arg("audio"), nb::arg("norm") = 0, nb::arg("repr") = 0,
+    }, nb::arg("audio"), nb::arg("norm") = 0, nb::arg("repr") = 0, nb::arg("short_win") = 0,
        "audio [n] (3200 Hz) -> noise_q90_log1p features [frames, 3] (norm 1: running, [2, frames, 3])");
 
     m.def("normalize_running", [](F32x2 mag) {
@@ -344,7 +346,7 @@ NB_MODULE(_csim, m) {
                             int n_ant, double snr_lo, double snr_hi, double p_empty, uint32_t allowed, double difficulty,
                             double p_agc, double p_pauses, int feat_norm, double p_short, int feat_repr,
                             double p_phase, double p_edge, double p_farnsworth, double p_broad, nb::object bed,
-                            double p_bed, double p_trunc, bool trunc_rule, double p_prosign) {
+                            double p_bed, double p_trunc, bool trunc_rule, double p_prosign, int feat_short) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -364,6 +366,7 @@ NB_MODULE(_csim, m) {
             cfg.p_trunc = p_trunc;
             cfg.trunc_rule = trunc_rule;
             cfg.p_prosign = p_prosign;
+            cfg.feat_short = feat_short;
             if (!bed.is_none() && p_bed > 0) {        // [n_beds, n] float32: copied, owned by the stream
                 const F32x2 b = nb::cast<F32x2>(bed);
                 const size_t n = static_cast<size_t>(std::lround(duration_s * 3200));
@@ -381,7 +384,7 @@ NB_MODULE(_csim, m) {
            nb::arg("feat_repr") = 0, nb::arg("p_phase") = 0.0,
            nb::arg("p_edge") = 0.0, nb::arg("p_farnsworth") = 0.0, nb::arg("p_broad") = 0.0,
            nb::arg("bed") = nb::none(), nb::arg("p_bed") = 0.0, nb::arg("p_trunc") = 0.0, nb::arg("trunc_rule") = false,
-           nb::arg("p_prosign") = 0.0)
+           nb::arg("p_prosign") = 0.0, nb::arg("feat_short") = 0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

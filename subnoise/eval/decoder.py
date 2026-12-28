@@ -24,12 +24,27 @@ import torch
 
 from ..config import FeatureConfig
 from ..decode import greedy_decode
-from ..features import complex_features, normalize, running_normalize
+from ..features import complex_features, normalize, running_normalize, stft_complex
 from .stitch import PosteriorStitcher, StitchCfg, StreamState
 
 FPS_OUT = 3200 / 96   # output frames a second
 WIDE = FeatureConfig(min_freq_hz=737.5, max_freq_hz=862.5)   # 11 bins, centre bin 5 = 800 Hz
 assert WIDE.n_bins == 11
+
+
+def over_mag(x3200: np.ndarray, short_win: int = 0) -> np.ndarray:
+    """Audio at the tile rate (3200 Hz, line near 800 Hz) -> the magnitudes a Decoder takes: [T, 11], or with
+    short_win (a multi-resolution model) [T, 22] = the 80 ms bins, then the same bins from the short window."""
+    m = np.abs(stft_complex(x3200, WIDE)).astype(np.float32)
+    if short_win <= 0:
+        return m
+    from dataclasses import replace
+    s = np.abs(stft_complex(x3200, replace(WIDE, win_length=short_win))).astype(np.float32)
+    return np.concatenate([m, s], 1)
+
+
+def model_short_win(model) -> int:
+    return int(getattr(getattr(model, "cfg", None), "short_win", 0) or 0)
 
 
 @dataclass
@@ -73,6 +88,9 @@ class TileMaker:
     def __init__(self, mag11: np.ndarray, norm: str = "window", repr_: str = "mag", fixed_p: int | None = None):
         self.z = mag11 if np.iscomplexobj(mag11) else None
         self.mag = np.abs(mag11).astype(np.float32) if self.z is not None else mag11
+        self.short = None
+        if self.mag.shape[1] == 22:             # over_mag(short_win): 80 ms bins, then the short window's
+            self.mag, self.short = self.mag[:, :11], self.mag[:, 11:]
         self.norm, self.repr, self.fixed_p, self.cache = norm, repr_, fixed_p, {}
         if repr_ != "mag" and (self.z is None or norm != "window"):
             raise ValueError("coherent input needs complex overs and the window normalisation")
@@ -89,12 +107,17 @@ class TileMaker:
     def running(self, p: int) -> np.ndarray:
         """The whole over's slice p normalised as a stream (cached) -> [2, T, 3]."""
         if p not in self.cache:
-            sl = np.ascontiguousarray(self.mag[:, p - 1:p + 2], np.float32)
-            try:
-                from .. import _csim
-                self.cache[p] = _csim.normalize_running(sl)
-            except ImportError:
-                self.cache[p] = running_normalize(sl, FeatureConfig(normalization="running"))
+            def norm(m):
+                sl = np.ascontiguousarray(m[:, p - 1:p + 2], np.float32)
+                try:
+                    from .. import _csim
+                    return _csim.normalize_running(sl)
+                except ImportError:
+                    return running_normalize(sl, FeatureConfig(normalization="running"))
+            r = norm(self.mag)
+            if self.short is not None:          # [L, gain, L_short]
+                r = np.concatenate([r, norm(self.short)[:1]], 0)
+            self.cache[p] = r
         return self.cache[p]
 
 
@@ -158,6 +181,11 @@ class Decoder:
                     for i, l in zip(sel, lp):
                         out[i] = l
         return out  # type: ignore[return-value]
+
+    @property
+    def short_win(self) -> int:
+        """A multi-resolution model's short window (samples at 3200 Hz): decode its overs from over_mag(x, short_win)."""
+        return model_short_win(self.model)
 
     @property
     def wants_complex(self) -> bool:

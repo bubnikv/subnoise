@@ -102,12 +102,16 @@ class CppStream:
                  pin_memory: bool = False, p_agc: float = 0.0, p_pauses: float = 0.0, feat_norm: str = "window",
                  p_short: float = 0.0, feat_repr: str = "mag", p_phase: float = 0.0, p_edge: float = 0.0,
                  p_farnsworth: float = 0.0, p_broad: float = 0.0, beds: np.ndarray | None = None, p_bed: float = 0.0,
-                 p_trunc: float = 0.0, trunc_rule: bool = False, p_prosign: float = 0.0):
+                 p_trunc: float = 0.0, trunc_rule: bool = False, p_prosign: float = 0.0, short_win: int = 0):
         args = (seed, batch, threads, depth, duration_s, n_ant, snr_range[0], snr_range[1], p_empty,
                 _csim.RENDERED_IMPAIRMENTS, difficulty, p_agc, p_pauses, {"window": 0, "running": 1}[feat_norm], p_short,
                 REPRS[feat_repr], p_phase, p_edge, p_farnsworth)
         # p_broad only when used: a library built before it (still mapped by a running trainer) takes 19 arguments
-        if trunc_rule or p_trunc > 0 or p_prosign > 0:   # truncation rule / run-together prosigns (+ their targets)
+        if short_win > 0:                        # multi-resolution features (the full argument list)
+            use_beds = p_bed > 0 and beds is not None
+            self._s = _csim.BatchStream(*args, p_broad, np.ascontiguousarray(beds, np.float32) if use_beds else None,
+                                        p_bed if use_beds else 0.0, p_trunc, bool(trunc_rule), p_prosign, int(short_win))
+        elif trunc_rule or p_trunc > 0 or p_prosign > 0:   # truncation rule / run-together prosigns (+ their targets)
             use_beds = p_bed > 0 and beds is not None
             self._s = _csim.BatchStream(*args, p_broad, np.ascontiguousarray(beds, np.float32) if use_beds else None,
                                         p_bed if use_beds else 0.0, p_trunc, bool(trunc_rule), p_prosign)

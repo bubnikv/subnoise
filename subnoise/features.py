@@ -27,6 +27,10 @@ def stft_complex(audio: np.ndarray, cfg: FeatureConfig) -> np.ndarray:
     x = np.pad(audio.astype(np.float32, copy=False), widths, mode="reflect")
     frames = 1 + (x.shape[-1] - n) // cfg.hop_length
     win = np.hanning(n + 1)[:-1].astype(np.float32)
+    if cfg.win_length < n:      # a shorter Hann window centred in the frame, zero-padded (the same bins)
+        wl = cfg.win_length
+        win = np.zeros(n, np.float32)
+        win[(n - wl) // 2:(n - wl) // 2 + wl] = np.hanning(wl + 1)[:-1]
     idx = np.arange(n)[None, :] + cfg.hop_length * np.arange(frames)[:, None]
     framed = x[..., idx] * win  # [..., frames, n]
     a, b = cfg.bin_range
@@ -114,6 +118,11 @@ def audio_to_features(audio: np.ndarray, cfg: FeatureConfig, per_channel_norm: b
                                for z in stft_complex(audio, cfg)])
     spec = stft_magnitude(audio, cfg)
     if cfg.normalization == "running":
+        if cfg.short_win > 0:                   # multi-resolution: per antenna [L, gain, L_short]
+            from dataclasses import replace
+            short = stft_magnitude(audio, replace(cfg, win_length=cfg.short_win))
+            return np.concatenate([np.concatenate([running_normalize(s, cfg), running_normalize(q, cfg)[:1]])
+                                   for s, q in zip(spec, short)])
         return np.concatenate([running_normalize(s, cfg) for s in spec])
     if per_channel_norm:
         return np.stack([normalize(s, cfg.noise_level_quantile) for s in spec])

@@ -1,9 +1,54 @@
 // stream.cpp — see stream.h. Part of subnoise.
 #include "stream.h"
 
+#include <algorithm>
 #include <cmath>
+#include <stdexcept>
+#include <vector>
 
 namespace csim {
+
+// multi-resolution features (FeatureCfg::short_win), out of line (sim.cpp's rendering keeps its code generation)
+__attribute__((noinline)) void features_multires(const float *audio, size_t n, const FeatureCfg &f, float *out) {
+    if (f.norm != 1 || f.repr != 0) throw std::invalid_argument("short_win needs the running norm and magnitudes");
+    const int N = f.fft_length, pad = N / 2, nb = f.bin_hi - f.bin_lo, wl = f.short_win;
+    if (wl <= 0 || wl > N) throw std::invalid_argument("short_win must be in (0, fft_length]");
+    const int frames = num_frames(n, f), off = (N - wl) / 2;
+    const size_t cnt = static_cast<size_t>(frames) * nb;
+    std::vector<float> mag(cnt), smag(cnt), tmp(2 * cnt);
+    magnitudes(audio, n, f, mag.data());
+    normalize_running(mag.data(), frames, nb, f, out);                  // [L, gain]
+    std::vector<float> wre(static_cast<size_t>(wl) * nb), wim(static_cast<size_t>(wl) * nb);
+    for (int b = 0; b < nb; b++)
+        for (int i = 0; i < wl; i++) {
+            const double w = 0.5 - 0.5 * std::cos(2 * M_PI * i / wl);          // np.hanning(wl + 1)[:-1]
+            const double ang = -2 * M_PI * static_cast<double>(i + off) * (f.bin_lo + b) / N;
+            wre[static_cast<size_t>(b) * wl + i] = static_cast<float>(w * std::cos(ang));
+            wim[static_cast<size_t>(b) * wl + i] = static_cast<float>(w * std::sin(ang));
+        }
+    const int64_t L = static_cast<int64_t>(n);
+    std::vector<float> frame(wl);
+    for (int t = 0; t < frames; t++) {
+        const int64_t s0 = static_cast<int64_t>(t) * f.hop_length - pad + off;
+        for (int i = 0; i < wl; i++) {                                    // reflect padding (np.pad "reflect")
+            int64_t j = s0 + i;
+            if (j < 0) j = -j;
+            if (j >= L) j = 2 * (L - 1) - j;
+            frame[i] = audio[j];
+        }
+        for (int b = 0; b < nb; b++) {
+            const float *cr = wre.data() + static_cast<size_t>(b) * wl, *ci = wim.data() + static_cast<size_t>(b) * wl;
+            float re = 0, im = 0;
+            for (int i = 0; i < wl; i++) {
+                re += frame[i] * cr[i];
+                im += frame[i] * ci[i];
+            }
+            smag[static_cast<size_t>(t) * nb + b] = std::sqrt(re * re + im * im);
+        }
+    }
+    normalize_running(smag.data(), frames, nb, f, tmp.data());
+    std::copy(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(cnt), out + 2 * cnt);   // L_short
+}
 
 int char_class(char c) {
     static const char *kChars = ",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
@@ -44,6 +89,7 @@ Batch BatchStream::render_batch(uint64_t index, double difficulty) const {
     FeatureCfg f;
     f.norm = m_cfg.feat_norm;
     f.repr = m_cfg.feat_repr;
+    f.short_win = m_cfg.feat_short;
     b.n_ant = m_cfg.n_ant * f.channels();       // input channels
     for (int i = 0; i < m_batch; i++) {
         const uint64_t scene = index * static_cast<uint64_t>(m_batch) + static_cast<uint64_t>(i);

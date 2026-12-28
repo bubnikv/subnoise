@@ -44,6 +44,7 @@ struct SamplerCfg {
                                             // oscillator wander, a frequency step): coherent input's robustness
     int feat_norm = 0;                      // FeatureCfg::norm
     int feat_repr = 0;                      // FeatureCfg::repr
+    int feat_short = 0;                     // FeatureCfg::short_win
     uint32_t allowed = kRenderedImpairments;
     // recorded noise beds (BatchStream): p_bed of the scenes take beds [n_beds][bed_len] in place of the white
     // floor; drawn from a separate random stream, so p_bed = 0 leaves every scene byte-identical

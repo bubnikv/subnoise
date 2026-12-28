@@ -406,7 +406,8 @@ class NarrowConformer(nn.Module):
 
     def n_ant(self) -> int:
         c = self.cfg
-        per = (2 if c.input_norm == "running" else 1) + (2 if c.input_repr != "mag" else 0)
+        per = (2 if c.input_norm == "running" else 1) + (2 if c.input_repr != "mag" else 0) + \
+            (1 if getattr(c, "short_win", 0) > 0 else 0)
         return max(1, c.in_channels // per)
 
     def _coherent(self, spec):

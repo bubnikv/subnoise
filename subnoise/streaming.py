@@ -43,10 +43,14 @@ def stream_features(mag11: np.ndarray, running, fps: float, block_s: float = 3.0
     [block - left_s, block end + right_s] (the span of a stitcher window, so the same tiles as the stitched
     decode), each frame from slice p normalised as a stream (`running(p)` -> [2, T, 3])."""
     t = mag11.shape[0]
+    prof = mag11[:, :11]                       # [T, 22] (multi-resolution): the 80 ms bins pick the line
     blk, lo_n, hi_n = (max(2, int(round(v * fps / 2)) * 2) for v in (block_s, left_s, right_s))
-    out = np.empty((2, t, 3), np.float32)
+    out = None
     for a in range(0, t, blk):
         lo, hi = max(0, a - lo_n), min(t, a + blk + hi_n)
-        p = fixed_p if fixed_p is not None else int(np.clip(np.argmax(mag11[lo:hi].sum(0)), 1, 9))
-        out[:, a:a + blk] = running(p)[:, a:a + blk]
-    return out
+        p = fixed_p if fixed_p is not None else int(np.clip(np.argmax(prof[lo:hi].sum(0)), 1, 9))
+        r = running(p)
+        if out is None:
+            out = np.empty((r.shape[0], t, 3), np.float32)
+        out[:, a:a + blk] = r[:, a:a + blk]
+    return out if out is not None else np.empty((2, 0, 3), np.float32)

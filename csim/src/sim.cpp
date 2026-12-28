@@ -629,6 +629,7 @@ void normalize_running(const float *mag, int frames, int nb, const FeatureCfg &f
 }
 
 void features(const float *audio, size_t n, const FeatureCfg &f, float *out) {
+    if (f.short_win > 0) return features_multires(audio, n, f, out);
     const int nb = f.bin_hi - f.bin_lo, frames = num_frames(n, f);
     if (f.norm == 1 && f.repr != 0) throw std::invalid_argument("coherent input (repr) needs the window norm");
     if (f.norm == 1) {

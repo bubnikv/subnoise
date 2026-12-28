@@ -111,7 +111,10 @@ struct FeatureCfg {
     // 0: magnitudes only (DeepCW). Coherent input (track B, window norm only), two more channels with the phase:
     // 1 "logpolar": L cos(phi), L sin(phi) with L = log1p(|z| / noise); 2 "linear": Re z / noise, Im z / noise
     int repr = 0;
-    int channels() const { return (norm == 1 ? 2 : 1) + (repr != 0 ? 2 : 0); }
+    // > 0 (norm 1, repr 0): multi-resolution input, a short Hann window of this many samples centred in the frame
+    // (zero-padded to fft_length: the same bins and hop), running-normalised on its own -> [L, gain, L_short]
+    int short_win = 0;
+    int channels() const { return (norm == 1 ? 2 : 1) + (repr != 0 ? 2 : 0) + (short_win > 0 ? 1 : 0); }
 };
 
 int num_frames(size_t n_samples, const FeatureCfg &f);
@@ -123,6 +126,8 @@ void spectrum(const float *audio, size_t n, const FeatureCfg &f, float *mag, flo
 void normalize_running(const float *mag, int frames, int nb, const FeatureCfg &f, float *out);
 // audio [n] -> [channels][frames][bins]: magnitudes, then normalised by f.norm
 void features(const float *audio, size_t n, const FeatureCfg &f, float *out);
+// f.short_win > 0: [L, gain, L_short][frames][bins] (stream.cpp, out of line)
+void features_multires(const float *audio, size_t n, const FeatureCfg &f, float *out);
 
 // ---- scene (subnoise/sim/scene.py) -------------------------------------------------------------------
 

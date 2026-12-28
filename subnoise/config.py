@@ -29,6 +29,10 @@ class FeatureConfig:
     # "mag": magnitudes (DeepCW). Coherent input (track B, window normalisation only): two more channels with the
     # phase, "logpolar" L cos(phi), L sin(phi) (L the normalised log1p magnitude) or "linear" Re z, Im z / noise
     input_repr: str = "mag"
+    # > 0 (running normalisation): a second magnitude from a short Hann window of this many samples (centred,
+    # zero-padded to fft_length: the same bins and hop), running-normalised on its own -> one more channel
+    # [L, gain, L_short] (multi-resolution input: the 80 ms window blurs the dits of fast CW)
+    short_win: int = 0
 
     @property
     def bin_hz(self) -> float:
@@ -89,6 +93,7 @@ class ModelConfig:
     rel_max: int = 128             #   bias by offset s - t, clipped to +-rel_max output frames
     edge_taper: int = 0            # > 0: learned start / end vectors at the stream's real edges, tapered to 0
                                    #   linearly over this many output frames (0 in the interior)
+    short_win: int = 0             # FeatureConfig.short_win: per antenna [L, gain, L_short]
     end_pad: int = 0               # > 0: at a real stream end, this many (even) input frames "past the end" are
                                    #   appended (log-magnitude 0, gain held) and their outputs dropped (flush)
     attn_left: int = 0             # > 0: banded attention, a frame sees attn_left frames back and attn_right

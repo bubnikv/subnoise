@@ -109,6 +109,9 @@ def main():
                     help="absolute sinusoidal (DeepCW), none, or a learned relative bias per head")
     ap.add_argument("--edge-taper-s", type=float, default=0.0,
                     help="> 0: learned start/end vectors at the stream's real edges, tapered to 0 over this time")
+    ap.add_argument("--short-win-ms", type=float, default=0.0,
+                    help="> 0: multi-resolution input, a second magnitude from a short Hann window (e.g. 40 ms) at the "
+                         "same bins and hop, running-normalised on its own (one more channel); real data must carry it")
     ap.add_argument("--end-pad-s", type=float, default=0.0,
                     help="> 0: frames 'past the end' (log-magnitude 0, gain held) appended at every real stream end "
                          "in training and evaluation, their outputs dropped: an explicit end-of-stream cue")
@@ -221,7 +224,11 @@ def main():
         sys.exit("--aux-key / --aux-snr need the per-frame truth of --sim cpp")
     if args.coh_bank > 0:
         args.input_repr = "linear"
-    per = (2 if args.input_norm == "running" else 1) + (2 if args.input_repr != "mag" else 0)
+    per = (2 if args.input_norm == "running" else 1) + (2 if args.input_repr != "mag" else 0) + \
+        (1 if args.short_win_ms > 0 else 0)
+    short_win = int(round(args.short_win_ms * 1e-3 * 3200))       # samples at the tile rate
+    if short_win and args.input_norm != "running":
+        sys.exit("--short-win-ms needs --input-norm running")
     if args.trunc_prob > 0:
         args.trunc_rule = True
     if args.aux_join > 0 and not (args.prosign_prob > 0 and use_aux):
@@ -233,7 +240,8 @@ def main():
     cfg = ModelConfig(in_channels=args.n_ant * per, aux_heads=use_aux, input_norm=args.input_norm,
                       input_repr=args.input_repr, coh_bank=args.coh_bank, elem_head=args.aux_elem > 0,
                       trunc_head=args.aux_trunc > 0, join_head=args.aux_join > 0)
-    feature = FeatureConfig(normalization=args.input_norm, input_repr=args.input_repr)
+    feature = FeatureConfig(normalization=args.input_norm, input_repr=args.input_repr, short_win=short_win)
+    cfg.short_win = short_win
     for k, v in (("dropout", args.dropout), ("d_model", args.d_model), ("ff_dim", args.ff_dim), ("n_heads", args.heads), ("n_layers", args.layers)):
         if v is not None:
             setattr(cfg, k, v)
@@ -324,7 +332,8 @@ def main():
                                         p_farnsworth=args.farnsworth_prob, p_empty=args.empty_prob,
                                         p_broad=args.broad_text_prob, beds=beds, p_bed=args.noise_bed_prob if
                                         beds is not None else 0.0, p_trunc=args.trunc_prob,
-                                        trunc_rule=args.trunc_rule, p_prosign=args.prosign_prob)
+                                        trunc_rule=args.trunc_rule, p_prosign=args.prosign_prob,
+                                        short_win=feature.short_win)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
         if beds is not None:
             print(f"noise beds: {len(beds):,} from {args.noise_bed}, {args.noise_bed_prob:.0%} of the scenes")
