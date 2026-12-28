@@ -71,6 +71,23 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**28 Dec evening.** Prosign pilot q7_m1b_trunc_join (scripts/edge_tests/prosign_test.py, 20 each): <AR> <SK> <BT>
+<KN> <BK> <AS> decoded as their letter pairs 100 % (q7_m1b_trunc without prosign training 20-95 %); the run-together
+head > 0.5 on 40/40 prosigns and 0/285 ordinary letter gaps -> prosigns stay in teacher v2 (cost +0.16 test, n.s. on
+validation). **End-of-stream cue** (`--end-pad-s`, ModelConfig.end_pad): at a real stream end, past-the-end input
+frames (log-magnitude 0, gain held) are appended and their outputs dropped; such models always evaluate one-pass
+(Decoder: a stitcher's window ends are crops); kernel/flush support only if the pilot wins (export refuses
+end_pad). Pilot q7_m1b_tj_endpad (= trunc_join + `--end-pad-s 0.5`) queued after kd256_unl_kdkey; its baseline
+trunc_join one-pass (runs/offair/*trunc_join_op*, runs/edge_tests/rule_tj_op.md). Teacher v2 draft: band 3 s / 3 s.
+**Station study calibrated** (scripts/station_study_calib.py, runs/station_study/calib_v3.md: synthetic CW with
+known SNR / drift / Doppler spread / chirp / phase resets through the same pipeline): v1 had a percentile SNR biased
++3 dB low / saturating high, no drift removal below 10 dB (a 2 Hz/s drift read as coherence 0.16), and the wide
+ordinary-day recordings included FT8 / beacons / digital modes. v2: SNR from marks vs letter/word gaps (median;
+within ~1.5 dB, 3-20 dB), drift from 2 s block zoom spectra (exact to 2 Hz/s at 6 dB), IARU R1 CW sub-bands only;
+within-mark coherence matches theory (10 Hz spread 0.95 / 0.45 / ~0.1 at 10 / 40 / 80 ms; 3 Hz 0.94 / 0.80 at
+40 / 80); detection floor ~4 dB; chirp shorter than ~10 ms invisible. v1 numbers discarded; v2 running
+(runs/station_study/v2).
+
 **Pilots of 28 Dec vs q7_m1b (label-tuned, prosigns; test pad1 / independent validation pad1; letters-only in
 brackets):** kd256 -0.15 / -0.45 (-0.24 / -0.42); **pad6** (real windows padded 6 dits, the data change alone)
 -0.60 / -1.94 (-0.54 / -1.49); trunc (pad6 + trimming) -0.69 / -2.04 (-0.72 / -1.90); trunc_join (+ prosigns)
