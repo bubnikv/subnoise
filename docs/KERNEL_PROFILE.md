@@ -152,3 +152,10 @@ rounding ties (tests/test_kernel_stream.py::test_int8_matches_emulation).
   1.3x), d128 ~1.9 (float ~2.6: 1.35x). With 16 channels the int8 products are 28 % of the time and attention
   (25 %) plus element-wise work (silu, exp, norms, copies: ~20 %) the rest: further int8 tuning cannot give much
   there. The AArch64 sdot kernel keeps its accumulators in registers (checked in the object code).
+
+- **Element-wise clean-ups (29 Dec):** the per-frame input copy and the front end's im2col runs (2-3 floats each)
+  no longer go through library memcpy / memmove calls (GCC's loop-idiom recognition, switched off for
+  `front_step`); bit-identical. No measurable speed change on the loaded machine: most of the memmove time in the
+  profile was the bench driver's own data loading. Fusing SiLU / GLU into the int8 epilogue and the norms would
+  save at most ~3-5 % (within this machine's timing noise): not pursued. The remaining 16-channel levers are the
+  attention band (pilot q7_m1b_tj_nb) and int8 attention products.

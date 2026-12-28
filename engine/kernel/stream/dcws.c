@@ -834,6 +834,11 @@ static void norm_step(dcws_chan *c) {
 
 /* ---------------- front end: two im2col products ---------------- */
 
+/* im2col copies 2-3 floats at a time (conv 2: c1 x 3 runs per output frame); GCC would turn each run into a library
+ * memmove call (~5 % of a 16-channel push at d96): keep the loops */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
 static int front_step(dcws_chan *c, float *Z, int ldz, work *w) {
     const dcws_model *m = c->m;
     const int wi = m->in_ch * m->nf, w1 = m->c1 * m->f1, all_in = c->ended && c->nin == c->nin_total;
@@ -1481,6 +1486,14 @@ static void set_out(dcws_chan **ch, int n, float **logp, float **key, float **au
 
 /* in[c]: [frames[c]][nf] magnitudes (mag_input) or [frames[c]][in_ch][nf] features; outputs per channel:
  * logp[c] [max_out[c]][ncls], key[c] [max_out[c]], n_out[c] frames written. All channels share one model. */
+/* a frame's few input floats (3 magnitudes, or in_ch x 3 features): fixed-size moves (a memcpy of a variable size
+ * is a library call, ~5 % of a 16-channel push at d96) */
+INLINE void copy_small(float *dst, const float *src, int n) {
+    if (n == 3) { dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; return; }
+    if (n == 6) { memcpy(dst, src, 6 * sizeof(float)); return; }
+    memcpy(dst, src, (size_t)n * sizeof(float));
+}
+
 static long push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp,
                        float **key, float **aux, const long *max_out, long *n_out) {
     if (n <= 0) return 0;
@@ -1498,12 +1511,16 @@ static long push_multi(dcws_chan **ch, int n, const float *const *in, const long
             if (cc->ended) continue;
             long b = a + CHUNK < frames[c] ? a + CHUNK : frames[c];
             for (long i = a; i < b; i++) {
-                if (cc->mag_input) {
-                    memcpy(RG(cc->mag, m->rM, m->nf, cc->nm), in[c] + i * m->nf, sizeof(float) * m->nf);
+                if (cc->mag_input) {         /* a few floats a frame: a loop, not a memcpy call */
+                    float *dst = RG(cc->mag, m->rM, m->nf, cc->nm);
+                    const float *src = in[c] + i * m->nf;
+                    copy_small(dst, src, m->nf);
                     cc->nm++;
                 } else {
                     int wi = m->in_ch * m->nf;
-                    memcpy(RG(cc->in, m->rI, wi, cc->nin), in[c] + i * wi, sizeof(float) * wi);
+                    float *dst = RG(cc->in, m->rI, wi, cc->nin);
+                    const float *src = in[c] + i * wi;
+                    copy_small(dst, src, wi);
                     cc->nin++;
                 }
             }
