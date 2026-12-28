@@ -71,6 +71,18 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Pilots of 28 Dec vs q7_m1b (label-tuned, prosigns; test pad1 / independent validation pad1; letters-only in
+brackets):** kd256 -0.15 / -0.45 (-0.24 / -0.42); **pad6** (real windows padded 6 dits, the data change alone)
+-0.60 / -1.94 (-0.54 / -1.49); trunc (pad6 + trimming) -0.69 / -2.04 (-0.72 / -1.90); trunc_join (+ prosigns)
+-0.53 / -1.84 (-0.62 / -1.76); rbal -0.16 / -0.36 (-0.14 / -0.28); kd256_unl -0.28 test (validation pending).
+Paired: trimming vs pad6 -0.10 / -0.10 (not separable), letters -0.19 [-0.30, -0.08] / -0.41 [-0.74, -0.08]
+(better); prosigns vs trunc +0.16 [+0.02, +0.29] / +0.20 (n.s.), letters +0.10 / +0.14 (n.s.): a small cost, to
+be weighed against prosign output (prosign test pending). **Most of the gain is the padded real data** (the old
+windows cut edge characters whose labels the model then learned to hallucinate or drop).
+**Look-ahead teacher q7_t256w_scr (band 3 s / 3 s, 75k) vs control q7_t256s_75k:** test pad1 -0.35 [-0.48, -0.22],
+validation -0.44 [-0.73, -0.17], letters -0.13 / -0.27, bench -1.73 vs -1.50 dB; cut set +1.44 (no longer a
+target under the trimming rule); emission timing compatible (median 0). -> teacher v2 band 3 s / 3 s.
+
 **Trimming pilot q7_m1b_trunc (28 Dec 09:30; q7_m1b + real data cwm1_train_w12_running_pad6 + --trunc-prob 0.4
 --aux-trunc 0.2; two changes, the control q7_m1b_pad6 without trimming is queued):** padded test (label-tuned,
 prosigns) 2.89 % vs q7_m1b 3.59 % (-0.69 [-0.89, -0.50]), letters 1.56 vs 2.28 %; independent validation 4.24 % vs
