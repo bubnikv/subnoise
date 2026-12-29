@@ -71,6 +71,18 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Seed spread of the trunc_join recipe (29 Dec 15:00): large.** q7_m1b_trunc_join_s2 (identical flags, `--seed 2`)
+vs seed 1, `--prosigns`, padded: test +0.84 [+0.67, +1.02] (3.05 -> 3.90 %), validation +1.27 [+0.92, +1.62]
+(4.44 -> 5.71 %); the quick bench separates them from 10k steps on (best 6.75 vs 8.45 %). Not the 10:05 simulator
+install: train.py's exact stream (seeds 1, 2; 12 batches) is identical under the pre-change build (86bf45a) and the
+new one, except one batch at a difficulty switch that differs old-vs-old too (prefetch race). q7_m1b's seed pair was
+level (-0.05 test), so the truncation / join recipe is the seed-sensitive one, or seed 1 was a lucky draw.
+Consequences: every 29 Dec single-seed verdict (kdkey +0.19, endpad -0.09, empty +0.03, nb +0.48, mr40 +0.32) and the
+prosign cost (+0.16 / +0.20) are inside one seed spread: "not shown better", none "shown worse"; by the
+pre-registered seed rule nothing was adoptable anyway, so no decision changes. For RC1 and later: compare against
+both trunc_join seeds, adopt only beyond ~1 point or with two seeds each; the release candidate gets two seeds,
+picked on validation and confirmed on test.
+
 **int8 kernel (29 Dec, docs/KERNEL_PROFILE.md):** `dcws_set_int8` (AVX-VNNI dispatch variant, ARMv8.2 sdot, portable C
 reference). Accuracy (emulation incl. QKV, q7_m1b_trunc_join): test +0.04 [+0.01, +0.07], validation +0.03 n.s.
 Speed vs float: one channel ~2.3x (d96) / ~3x (d128), 16 channels per call ~1.3x (attention and element-wise work
