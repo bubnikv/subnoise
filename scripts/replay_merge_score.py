@@ -7,12 +7,16 @@ to runs/skimmer/<base>_<slice>/decodes.jsonl by (t0, kHz) into runs/skimmer/<out
 header kept); the three policy points of runs/skimmer/s2_report_points.txt (current; precision: known call 2
 transmissions, others 3; recall: known call 1 transmission + rival suppression, others 4) and the raw reading are
 scored with scripts/spot_policy.py's referees on the report slices and on all 8, per model.
+--sign A B: the pre-registered paired test (runs/skimmer/s3_preregistered.txt): over all 8 slices at the current
+policy, the CW Skimmer (call, kHz) found by exactly one of the two models, exact two-sided sign test, with both
+models' false spots per hour.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from math import comb
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +53,7 @@ def main():
     ap.add_argument("--new", default=None, help="omit: score the base slices as they are")
     ap.add_argument("--base", default="s2")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--sign", nargs=2, metavar=("A", "B"), default=None, help="paired sign test of two models")
     a = ap.parse_args()
     import spot_policy as sp
     dirs = {sl: merge(a.new, a.base, a.out, sl) if a.new else SK / f"{a.base}_{sl}" for sl in TUNE + REPORT}
@@ -67,6 +72,38 @@ def main():
             for name, p in points:
                 print(f"{m:12s} {name:38s} {sp.fmt(sp.total(prep[sl].score(*p) for sl in group))}")
         print()
+    if a.sign:
+        sign_test(a.sign, slices, onair, sp)
+
+
+def found_at(prep, min_tx, min_tx_known, rivals, known):
+    """The CW Skimmer keys a policy point finds (spot_policy.Prepared.score's filter)."""
+    keys = {key for c, k, rw, key in prep.rows if k >= (min_tx_known if c in known else min_tx) and not (rivals and rw)}
+    return set().union(*[prep.finds[k] for k in keys]) if keys else set()
+
+
+def sign_test(models, slices, onair, sp):
+    cur = (2, 2, True, frozenset())
+    only = [0, 0]
+    false = [0, 0]
+    hours = 0.0
+    for sl in TUNE + REPORT:
+        preps = [sp.Prepared(slices[sl], sp.raw_spots(slices[sl], m), onair) for m in models]
+        f = [found_at(p, *cur) for p in preps]
+        only[0] += len(f[0] - f[1])
+        only[1] += len(f[1] - f[0])
+        for i, p in enumerate(preps):
+            false[i] += p.score(*cur)["false"]
+        hours += preps[0].hours
+    n, k = sum(only), min(only)
+    p = min(1.0, 2 * sum(comb(n, i) for i in range(k + 1)) / 2 ** n) if n else 1.0
+    fa, fb = false[0] / hours, false[1] / hours
+    print(f"## sign test, current policy, all 8 slices ({hours:.2f} h)\n")
+    print(f"Skimmer calls found only by {models[0]}: {only[0]}, only by {models[1]}: {only[1]}, p = {p:.3g}")
+    print(f"false spots/h: {models[0]} {fa:.0f}, {models[1]} {fb:.0f} ({100 * (fa / max(fb, 1e-9) - 1):+.0f} %)")
+    better = lambda i: only[i] > only[1 - i] and p < 0.05 and false[i] <= 1.10 * false[1 - i]   # noqa: E731
+    v = f"{models[0]} BETTER" if better(0) else f"{models[0]} WORSE" if better(1) else "LEVEL"
+    print(f"verdict (pre-registered): {v}")
 
 
 if __name__ == "__main__":
