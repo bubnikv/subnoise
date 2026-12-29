@@ -125,6 +125,11 @@ Paired: trimming vs pad6 -0.10 / -0.10 (not separable), letters -0.19 [-0.30, -0
 (better); prosigns vs trunc +0.16 [+0.02, +0.29] / +0.20 (n.s.), letters +0.10 / +0.14 (n.s.): a small cost, to
 be weighed against prosign output (prosign test pending). **Most of the gain is the padded real data** (the old
 windows cut edge characters whose labels the model then learned to hallucinate or drop).
+**Pilots of 29 Dec (rules fixed in advance, runs/decide_v2.log):** kdkey vs kd256_unl +0.19 [+0.07, +0.33] /
++0.13 (n.s.) -> rejected (RC1 without --kd-key). tj_endpad vs trunc_join one-pass -0.09 / -0.03 (n.s.), end-rule
+agreement 0.891 -> 0.838 -> rejected (no kernel end_pad). tj_empty (--empty-prob) vs trunc_join +0.03 / +0.09 (n.s.);
+false text already ~0 for trunc_join (no-signal audio: 0 calls/h, 8 chars/h; gated 0) and unchanged -> no gain, not
+adopted.
 **Look-ahead teacher q7_t256w_scr (band 3 s / 3 s, 75k) vs control q7_t256s_75k:** test pad1 -0.35 [-0.48, -0.22],
 validation -0.44 [-0.73, -0.17], letters -0.13 / -0.27, bench -1.73 vs -1.50 dB; cut set +1.44 (no longer a
 target under the trimming rule); emission timing compatible (median 0). -> teacher v2 band 3 s / 3 s.
