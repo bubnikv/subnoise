@@ -3,7 +3,7 @@
     python -I scripts/replay_merge_score.py --new tj --base s2 --out s3 [--slices 20m_1615 ...]
 
 runs/skimmer/<new>_<slice>/decodes.jsonl (one model, the same transmissions: detection is deterministic) is joined
-to runs/skimmer/<base>_<slice>/decodes.jsonl by (t0, kHz) into runs/skimmer/<out>_<slice> (the base's summary.md
+to runs/skimmer/<base>_<slice>/decodes.jsonl by (t0, t1, kHz) into runs/skimmer/<out>_<slice> (the base's summary.md
 header kept); the three policy points of runs/skimmer/s2_report_points.txt (current; precision: known call 2
 transmissions, others 3; recall: known call 1 transmission + rival suppression, others 4) and the raw reading are
 scored with scripts/spot_policy.py's referees on the report slices and on all 8, per model.
@@ -28,10 +28,11 @@ REPORT = ["20m_0854", "15m_1400", "160m_0300", "20m_1635"]
 
 def merge(new, base, out, sl):
     b = [json.loads(l) for l in open(SK / f"{base}_{sl}" / "decodes.jsonl")]
-    n = {(round(r["t0"], 3), round(r["khz"], 3)): r["hyp"] for r in map(json.loads, open(SK / f"{new}_{sl}" / "decodes.jsonl"))}
+    key = lambda r: (round(r["t0"], 3), round(r["t1"], 3), round(r["khz"], 3))       # noqa: E731
+    n = {key(r): r["hyp"] for r in map(json.loads, open(SK / f"{new}_{sl}" / "decodes.jsonl"))}
     miss = 0
     for r in b:
-        h = n.get((round(r["t0"], 3), round(r["khz"], 3)))
+        h = n.get(key(r))
         if h is None:
             miss += 1
             continue

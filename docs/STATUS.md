@@ -71,6 +71,15 @@ buffer before the detector, flush only after the hangover. Consequence: the cw-m
 52 ms of noise before the first mark) is not a target; padded clips and the edge sweep under the rule are.
 q7_m1b_edge (labels 0-30 ms from the edge) commented out: it would teach the opposite.
 
+**Contest replay of trunc_join (29 Dec 16:00; runs/skimmer/s3_report_points.txt, rules pre-registered in
+runs/skimmer/s3_preregistered.txt): LEVEL.** tj_1p (one-pass C kernel) vs m1b_1p, current policy, all 8 slices: Skimmer
+calls found by only one 25 vs 21 (p = 0.66), false spots 478 vs 441/h (+9 %). Report slices, current: recall 245 vs
+246/454, false 468 vs 465/h; recall point 380 vs 372/454 at 972 vs 1023/h. All four replayed models (e04, run16_real,
+m1b_1p, tj_1p) sit within 507-524/958 at the current policy, while the policy spans 51-84 % recall on any one model.
+So clip CER differences of ~0.5 point do not reach the skimmer's spots; the replay (`replay_merge_score.py --new X
+--sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
+set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
+
 **Seed spread of the trunc_join recipe (29 Dec 15:00): large.** q7_m1b_trunc_join_s2 (identical flags, `--seed 2`)
 vs seed 1, `--prosigns`, padded: test +0.84 [+0.67, +1.02] (3.05 -> 3.90 %), validation +1.27 [+0.92, +1.62]
 (4.44 -> 5.71 %); the quick bench separates them from 10k steps on (best 6.75 vs 8.45 %). Not the 10:05 simulator
