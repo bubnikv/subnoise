@@ -103,8 +103,19 @@ known SNR / drift / Doppler spread / chirp / phase resets through the same pipel
 ordinary-day recordings included FT8 / beacons / digital modes. v2: SNR from marks vs letter/word gaps (median;
 within ~1.5 dB, 3-20 dB), drift from 2 s block zoom spectra (exact to 2 Hz/s at 6 dB), IARU R1 CW sub-bands only;
 within-mark coherence matches theory (10 Hz spread 0.95 / 0.45 / ~0.1 at 10 / 40 / 80 ms; 3 Hz 0.94 / 0.80 at
-40 / 80); detection floor ~4 dB; chirp shorter than ~10 ms invisible. v1 numbers discarded; v2 running
-(runs/station_study/v2).
+40 / 80); detection floor ~4 dB; chirp shorter than ~10 ms invisible. v1 numbers discarded.
+**Station study v2 results** (runs/station_study/v2/report.md; contest 366 transmissions, ordinary days 55, strata
+weighted equally) **and the simulator twin** (scripts/station_study_sim.py: the training sampler's scenes at full
+difficulty through the same pipeline, 626 measured, runs/station_study/v2/sim_report.md), contest / ordinary / sim:
+coherence at 80 ms weak (3-6 dB) 0.77 / 1.00 / 0.98, strong (>= 20 dB) 0.96 / 0.99 / 0.99; coh80 < 0.5: 8 / 4 / 10 %;
+word gaps coherent (strong) 70 / 89 / 88 %; dit CV > 0.3: 10 / 0 / 10 %; dah/dit outside 2.5-4: 10 / 0 / 16 %; pitch
+jitter > 3 Hz: 28 / 0 / 13 %; |drift| > 0.5 Hz/s: 8 / 4 / 13 %; >= 30 WPM: 44 / 13 / 21 % (WPM p50 28-32 / 22-25 /
+15-20); long-term drift <= 0.17 / p90 1.25 Hz/min (sim: none). Reading: the simulator covers every measured hard
+tail at an equal or larger share; two gaps -- (1) its speed mix is slower than contests (log-uniform 8-50 WPM,
+straight keys capped at 28); (2) weak contest signals lose coherence moderately (~3 Hz spread equivalent) where the
+sim's weak signals are mostly static -- but ordinary-day weak signals are fully coherent and contest jitter is high,
+so this is probably crowding in the +-25 Hz band (pile-ups), not the ionosphere. Candidate single-change pilots after
+teacher v2: a faster WPM mix; more near co-channel QRM. Drift and chirp modelling: no change needed.
 
 **Pilots of 28 Dec vs q7_m1b (label-tuned, prosigns; test pad1 / independent validation pad1; letters-only in
 brackets):** kd256 -0.15 / -0.45 (-0.24 / -0.42); **pad6** (real windows padded 6 dits, the data change alone)
