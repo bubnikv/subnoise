@@ -157,5 +157,8 @@ rounding ties (tests/test_kernel_stream.py::test_int8_matches_emulation).
   no longer go through library memcpy / memmove calls (GCC's loop-idiom recognition, switched off for
   `front_step`); bit-identical. No measurable speed change on the loaded machine: most of the memmove time in the
   profile was the bench driver's own data loading. Fusing SiLU / GLU into the int8 epilogue and the norms would
-  save at most ~3-5 % (within this machine's timing noise): not pursued. The remaining 16-channel levers are the
-  attention band (pilot q7_m1b_tj_nb) and int8 attention products.
+  save at most ~3-5 % (within this machine's timing noise): not pursued. The remaining 16-channel levers were the
+  attention band and int8 attention products. The band pilot q7_m1b_tj_nb (1 s / 0.25 s instead of 3 s / 0.5 s)
+  cut kernel time only 10-12 % (float) / 14-17 % (int8) at 1 and 16 channels, and cost +0.5 CER points on real air:
+  rejected. Attention is therefore not the bulk of the cost at d96, and int8 attention products (at most ~10 %)
+  are not worth their accuracy risk either.
