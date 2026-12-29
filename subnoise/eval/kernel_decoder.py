@@ -66,7 +66,9 @@ class KernelDecoder(Decoder):
             return super().decode_many(mags, fixed_p)
         from ..streaming import stream_features
         from ..stream_text import CStreamText
+        from ..config import BLANK_INDEX
         from .decoder import TileMaker
+        from .stitch import SPACE_INDEX
         c = self.stitch
         if c.key_gate > 0 or c.char_gate > 0:
             raise ValueError("libdcwt implements the word gap rules and the word gate only")
@@ -78,6 +80,10 @@ class KernelDecoder(Decoder):
         for m, fp in zip(mags, fixed_p or [None] * len(mags)):
             f = stream_features(m, TileMaker(m, "running").running, self.fps, fixed_p=fp)      # [2, T, 3]
             lp, kl = self.k.run(np.ascontiguousarray(f.transpose(1, 0, 2)), block=64)
+            if c.space_bias or c.blank_bias:     # StitchCfg's calibration, before libdcwt's greedy read (character
+                lp = lp.copy()                   # columns untouched: the word gate reads the same posteriors)
+                lp[:, SPACE_INDEX] += c.space_bias
+                lp[:, BLANK_INDEX] += c.blank_bias
             st = CStreamText(**kw)
             out.append(st.push(lp, kl) + st.flush())
         return out

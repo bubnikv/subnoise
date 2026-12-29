@@ -53,11 +53,14 @@ def main():
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--opts", default="", help="decoder options added to every point, e.g. wgate=0.5,wctx=3")
     a = ap.parse_args()
     specs = []
     for s in a.spb:
         for b in a.blb:
-            specs.append(f"{a.name}={a.ckpt}" if s == 0 and b == 0 else f"{a.name}_s{s:g}_b{b:g}={a.ckpt}@spb={s:g},blb={b:g}")
+            o = ([f"spb={s:g}", f"blb={b:g}"] if s or b else []) + ([a.opts] if a.opts else [])
+            nm = a.name + (f"_s{s:g}_b{b:g}" if s or b else "") + ("_g" if a.opts else "")
+            specs.append(f"{nm}={a.ckpt}" + ("@" + ",".join(o) if o else ""))
     memoise_run()
     import eval_offair as eo
     sys.argv = ["eval_offair.py", "--split", a.split, "--pad", "1", "--tune", "label", "--threads", str(a.threads),
