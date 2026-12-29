@@ -80,6 +80,13 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**Evening 29 Dec (queue and replay).** RC1 second seed queued after RC1 (q7_m1b_rc1_s2, `--seed 2`; release = two
+seeds picked on validation). Blind replay set grown (runs/skimmer/s4_preregistered.txt): 13 more 29 Nov slices (65
+min, 20/40/80/160/15 m over the day, selected mechanically by Skimmer activity; all report), e04 / m1b_1p / tj_1p,
+runs/replay_s4.sh (cores 10-15, ~midnight). runs/rc1_watch.sh replays RC1 and RC1 seed 2 on all 21 slices when each
+has trained and writes runs/skimmer/rc1{,s2}_report.txt with the pre-registered sign test over s2 + s4
+(`replay_merge_score.py --base A,B` scores several slice sets together).
+
 **Seed spread of the trunc_join recipe (29 Dec 15:00): large.** q7_m1b_trunc_join_s2 (identical flags, `--seed 2`)
 vs seed 1, `--prosigns`, padded: test +0.84 [+0.67, +1.02] (3.05 -> 3.90 %), validation +1.27 [+0.92, +1.62]
 (4.44 -> 5.71 %); the quick bench separates them from 10k steps on (best 6.75 vs 8.45 %). Not the 10:05 simulator
