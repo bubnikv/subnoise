@@ -132,6 +132,9 @@ false text already ~0 for trunc_join (no-signal audio: 0 calls/h, 8 chars/h; gat
 adopted. tj_nb (attention band 1 s back / 0.25 s ahead instead of 3 / 0.5) vs trunc_join: test +0.48 [+0.33, +0.65],
 validation +0.54 [+0.19, +0.86] (worse), for only 10-12 % (float) / 14-17 % (int8) less kernel time at 1 and 16
 channels (E-core, interleaved) -> rejected: the 3 s context is worth its cost, and attention is not the bulk of it.
+tj_mr40 (+ a 40 ms window channel) vs trunc_join: test +0.32 [+0.18, +0.48], validation +0.51 [+0.15, +0.85] (worse)
+-> rejected; teacher v2 enabled without it (band 3 / 3, trunc_join data, noise beds), then q7_m1b_rc1 (online KD;
+the multi-resolution RC1 variant and its unlabeled pool build stopped, partial pool kept in ok1hra_unl_r_mr40).
 **Look-ahead teacher q7_t256w_scr (band 3 s / 3 s, 75k) vs control q7_t256s_75k:** test pad1 -0.35 [-0.48, -0.22],
 validation -0.44 [-0.73, -0.17], letters -0.13 / -0.27, bench -1.73 vs -1.50 dB; cut set +1.44 (no longer a
 target under the trimming rule); emission timing compatible (median 0). -> teacher v2 band 3 s / 3 s.
