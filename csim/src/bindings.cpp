@@ -347,7 +347,7 @@ NB_MODULE(_csim, m) {
                             double p_agc, double p_pauses, int feat_norm, double p_short, int feat_repr,
                             double p_phase, double p_edge, double p_farnsworth, double p_broad, nb::object bed,
                             double p_bed, double p_trunc, bool trunc_rule, double p_prosign, int feat_short,
-                            int curriculum_steps) {
+                            int curriculum_steps, double prosign_word, double p_fast, double p_cochannel) {
             SamplerCfg cfg;
             cfg.duration_s = duration_s;
             cfg.n_ant = n_ant;
@@ -369,6 +369,9 @@ NB_MODULE(_csim, m) {
             cfg.p_prosign = p_prosign;
             cfg.feat_short = feat_short;
             cfg.curriculum_steps = curriculum_steps;
+            cfg.prosign_word = prosign_word;
+            cfg.p_fast = p_fast;
+            cfg.p_cochannel = p_cochannel;
             if (!bed.is_none() && p_bed > 0) {        // [n_beds, n] float32: copied, owned by the stream
                 const F32x2 b = nb::cast<F32x2>(bed);
                 const size_t n = static_cast<size_t>(std::lround(duration_s * 3200));
@@ -386,7 +389,8 @@ NB_MODULE(_csim, m) {
            nb::arg("feat_repr") = 0, nb::arg("p_phase") = 0.0,
            nb::arg("p_edge") = 0.0, nb::arg("p_farnsworth") = 0.0, nb::arg("p_broad") = 0.0,
            nb::arg("bed") = nb::none(), nb::arg("p_bed") = 0.0, nb::arg("p_trunc") = 0.0, nb::arg("trunc_rule") = false,
-           nb::arg("p_prosign") = 0.0, nb::arg("feat_short") = 0, nb::arg("curriculum_steps") = 0)
+           nb::arg("p_prosign") = 0.0, nb::arg("feat_short") = 0, nb::arg("curriculum_steps") = 0,
+           nb::arg("prosign_word") = 0.2, nb::arg("p_fast") = 0.0, nb::arg("p_cochannel") = 0.0)
         .def("next", [](BatchStream &st) {
             Batch b;
             {

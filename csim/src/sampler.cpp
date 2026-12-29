@@ -107,7 +107,7 @@ Tx random_tx(Rng &rng, uint32_t kinds) {
 
 // Run-together prosigns in a message (SamplerCfg::p_prosign): the words SK KN AR BK AS BT mostly sent as one
 // symbol (sim.h prosign_letters), and after one word in five a prosign (<BT> and <AR> most often, rarely <SN> / <HH>)
-std::string with_prosigns(const std::string &text, Rng &rng) {
+std::string with_prosigns(const std::string &text, Rng &rng, double word_rate) {
     std::vector<std::string> w;
     {
         std::string cur;
@@ -125,7 +125,7 @@ std::string with_prosigns(const std::string &text, Rng &rng) {
     static const char *const pool[] = {"=", "=", "=", "+", "+", "*", "(", "&", "#", "!", "%"};
     for (const auto &x : w) {
         o.push_back(x);
-        if (rng.uniform() < 0.2) o.push_back(pool[rng.integers(11)]);
+        if (rng.uniform() < word_rate) o.push_back(pool[rng.integers(11)]);
     }
     w.swap(o);
     std::string out;
@@ -264,6 +264,10 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
     const double lo = kEasySnrFloor + (cfg.snr_lo - kEasySnrFloor) * d, hi = cfg.snr_hi;
     Station &t = sc.target;
     t.style = random_style(rng, kWpmLo, kWpmHi);
+    if (cfg.p_fast > 0 && rng.uniform() < cfg.p_fast) {   // contest speeds (station study: 44 % >= 30 WPM)
+        t.style.wpm = log_uniform(rng, 24.0, 45.0);
+        if (t.style.keyer == kStraight || t.style.keyer == kCootie) t.style.wpm = std::min(t.style.wpm, 28.0);
+    }
     t.pitch_hz = cfg.center_hz + rng.uniform(-6.25, 6.25);   // the residual after a skimmer centres the tile
     t.snr_db = rng.uniform(lo, hi);
     if (has(kFading)) t.channel = random_channel(rng);
@@ -284,7 +288,7 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         const double room = cfg.duration_s - estimate_duration(t.text, t.style) - 0.5;
         t.lead_s = rng.uniform(0.05, std::max(0.1, room));
     }
-    if (cfg.p_prosign > 0 && rng.uniform() < cfg.p_prosign) t.text = with_prosigns(t.text, rng);
+    if (cfg.p_prosign > 0 && rng.uniform() < cfg.p_prosign) t.text = with_prosigns(t.text, rng, cfg.prosign_word);
     if (cfg.p_edge > 0 && rng.uniform() < cfg.p_edge) {   // clips cut tight: the first mark at the start, or the
         if (rng.uniform() < 0.5) t.lead_s = rng.uniform(0.0, 0.03);         // last mark at the end of the window
         else t.end_margin_s = rng.uniform(0.0, 0.03);
@@ -330,7 +334,7 @@ Scene random_scene(Rng &rng, double difficulty, const SamplerCfg &cfg, uint32_t 
         for (int64_t i = 0, n = 1 + rng.integers(2); i < n; i++) other(sign(rng) * rng.uniform(25, 150), t.snr_db + rng.normal(0, 8));
     if (has(kQrmFar))
         for (int64_t i = 0, n = 1 + rng.integers(4); i < n; i++) other(sign(rng) * rng.uniform(150, 700), t.snr_db + rng.normal(5, 10));
-    if (has(kCochannel)) other(sign(rng) * rng.uniform(8, 40), t.snr_db - rng.uniform(6, 20));
+    if (has(kCochannel) || (cfg.p_cochannel > 0 && rng.uniform() < cfg.p_cochannel)) other(sign(rng) * rng.uniform(8, 40), t.snr_db - rng.uniform(6, 20));
 
     Noise &nc = sc.noise;
     if (has(kImpulses)) {

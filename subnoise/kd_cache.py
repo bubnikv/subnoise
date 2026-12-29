@@ -22,7 +22,8 @@ CHUNK = 500
 # the arguments that decide the batches (a reader must match the writer on all of them)
 DATA_ARGS = ("steps", "batch", "seed", "duration", "n_ant", "curriculum_steps", "sim", "agc_prob", "input_norm",
              "input_repr", "short_win_ms", "edge_prob", "phase_prob", "noise_bed", "noise_bed_prob",
-             "broad_text_prob", "trunc_prob", "trunc_rule", "prosign_prob", "short_prob", "pauses_prob", "empty_prob",
+             "broad_text_prob", "trunc_prob", "trunc_rule", "prosign_prob", "prosign_word_prob", "fast_prob",
+             "cochannel_prob", "short_prob", "pauses_prob", "empty_prob",
              "farnsworth_prob", "real_data", "real_frac", "real_balance", "real_key", "call_data", "call_frac",
              "kd_data", "kd_frac", "kd_posteriors", "kd_mode", "workers")
 

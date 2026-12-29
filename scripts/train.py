@@ -147,6 +147,13 @@ def main():
     ap.add_argument("--prosign-prob", type=float, default=0.0,
                     help="share of simulated messages with run-together prosigns (<AR> <BT> <SK> <KN> <BK> <AS>, rarely "
                          "<SN> <HH>), labelled as their letters; > 0 also gives the run-together targets (--aux-join)")
+    ap.add_argument("--prosign-word-prob", type=float, default=0.2,
+                    help="--prosign-prob: the share of words followed by a prosign in such a message (C++ simulator)")
+    ap.add_argument("--fast-prob", type=float, default=0.0,
+                    help="share of simulated targets sent at contest speed (log-uniform 24-45 WPM; C++ simulator)")
+    ap.add_argument("--cochannel-prob", type=float, default=0.0,
+                    help="share of simulated scenes given a co-channel station (8-40 Hz away, 6-20 dB weaker) besides "
+                         "the impairment draw (C++ simulator)")
     ap.add_argument("--aux-join", type=float, default=0.0,
                     help="weight of the run-together head (one logit per frame at letter junctions: the next character "
                          "follows without a letter gap; BCE on the simulator's targets, real rows masked)")
@@ -340,13 +347,16 @@ def main():
                                         p_broad=args.broad_text_prob, beds=beds, p_bed=args.noise_bed_prob if
                                         beds is not None else 0.0, p_trunc=args.trunc_prob,
                                         trunc_rule=args.trunc_rule, p_prosign=args.prosign_prob,
-                                        short_win=feature.short_win,
+                                        short_win=feature.short_win, prosign_word=args.prosign_word_prob,
+                                        p_fast=args.fast_prob, p_cochannel=args.cochannel_prob,
                                         curriculum_steps=args.curriculum_steps if (args.kd_cache_write or args.kd_cache)
                                         else 0)
         print("C++ simulator, impairments:", " ".join(sim_cpp.rendered_impairments()))
         if beds is not None:
             print(f"noise beds: {len(beds):,} from {args.noise_bed}, {args.noise_bed_prob:.0%} of the scenes")
     else:
+        if args.prosign_word_prob != 0.2 or args.fast_prob or args.cochannel_prob:
+            sys.exit("--prosign-word-prob / --fast-prob / --cochannel-prob: C++ simulator only")
         if args.broad_text_prob:
             sys.exit("--broad-text-prob: the C++ simulator only (--sim cpp)")
         ds = SyntheticCW(seed=args.seed + step, duration_s=args.duration, n_ant=args.n_ant, difficulty=0.2,

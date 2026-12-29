@@ -40,6 +40,11 @@ struct SamplerCfg {
     double p_prosign = 0.0;                 // scenes whose text gets run-together prosigns (<AR> <SK> <BT> <KN> <BK>
                                             // <AS>, rarely <SN> <HH>: '^'); > 0 also turns Scene::join_targets on
                                             // for every scene; 0: no draw at all
+    double prosign_word = 0.2;              // with p_prosign: the share of words followed by a prosign
+    double p_fast = 0.0;                    // scenes whose target sends fast (log-uniform 24-45 WPM; straight keys and
+                                            // cooties stay <= 28): contest speeds; 0: no draw at all
+    double p_cochannel = 0.0;               // scenes given a co-channel station (8-40 Hz away, 6-20 dB weaker) besides
+                                            // the impairment draw: crowded bands; 0: no draw at all
     double p_phase = 0.0;                   // scenes whose target has phase impairments (keyed oscillator,
                                             // oscillator wander, a frequency step): coherent input's robustness
     int feat_norm = 0;                      // FeatureCfg::norm

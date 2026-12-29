@@ -84,11 +84,13 @@ def main():
     ap.add_argument("--chunks", type=int, default=40, help="stretches per piece, evenly spread")
     ap.add_argument("--keep-held-out", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--short-win-ms", type=float, default=0.0,
+                    help="> 0 (--input-norm running): + the multi-resolution channel (train.py --short-win-ms)")
     a = ap.parse_args()
+    short_win = int(round(a.short_win_ms * 1e-3 * 3200))
     import decode_wav as dw
     from ok1hra_spots import meta, refine, render
-    from subnoise.eval.decoder import WIDE, TileMaker
-    from subnoise.features import stft_complex
+    from subnoise.eval.decoder import TileMaker, over_mag
     rng = np.random.default_rng(a.seed)
     os.makedirs(a.out, exist_ok=True)
     pieces = sorted(p for d in a.iq for p in Path(d).glob("*.cf32")
@@ -125,7 +127,7 @@ def main():
                 if len(iq) < int(WIN_S * rate):
                     continue
                 x = render(iq, rate, refine(iq, rate, f_off, span=15.0))
-                mag = np.abs(stft_complex(dw.to_tile_rate(x, 8000, 700.0), WIDE)).astype(np.float32)
+                mag = over_mag(dw.to_tile_rate(x, 8000, 700.0), short_win)
                 tile = TileMaker(mag, a.input_norm, "mag")(0, mag.shape[0])
                 if tile.shape[-2] < 801:
                     continue
@@ -147,7 +149,7 @@ def main():
     about = Path(a.out) / "ABOUT.md"
     prev = about.read_text() if about.exists() else "# OK1HRA unlabeled windows (distillation pool)\n\n"
     about.write_text(prev + f"- scripts/ok1hra_unlabeled.py --iq {' '.join(a.iq)} --input-norm {a.input_norm} "
-                     f"--per-piece {a.per_piece}: {total} windows added, kind 2 (no text). OK1HRA's recordings: local "
+                     f"--per-piece {a.per_piece}{' --short-win-ms %g' % a.short_win_ms if a.short_win_ms else ''}: {total} windows added, kind 2 (no text). OK1HRA's recordings: local "
                      f"only.\n")
     print(f"{total} windows")
 

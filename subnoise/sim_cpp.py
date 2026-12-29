@@ -103,12 +103,17 @@ class CppStream:
                  p_short: float = 0.0, feat_repr: str = "mag", p_phase: float = 0.0, p_edge: float = 0.0,
                  p_farnsworth: float = 0.0, p_broad: float = 0.0, beds: np.ndarray | None = None, p_bed: float = 0.0,
                  p_trunc: float = 0.0, trunc_rule: bool = False, p_prosign: float = 0.0, short_win: int = 0,
-                 curriculum_steps: int = 0):
+                 curriculum_steps: int = 0, prosign_word: float = 0.2, p_fast: float = 0.0, p_cochannel: float = 0.0):
         args = (seed, batch, threads, depth, duration_s, n_ant, snr_range[0], snr_range[1], p_empty,
                 _csim.RENDERED_IMPAIRMENTS, difficulty, p_agc, p_pauses, {"window": 0, "running": 1}[feat_norm], p_short,
                 REPRS[feat_repr], p_phase, p_edge, p_farnsworth)
         # p_broad only when used: a library built before it (still mapped by a running trainer) takes 19 arguments
-        if short_win > 0 or curriculum_steps > 0:   # multi-resolution / a per-batch-index curriculum (deterministic
+        if prosign_word != 0.2 or p_fast > 0 or p_cochannel > 0:   # sampler options of 29 Dec: the full argument list
+            use_beds = p_bed > 0 and beds is not None
+            self._s = _csim.BatchStream(*args, p_broad, np.ascontiguousarray(beds, np.float32) if use_beds else None,
+                                        p_bed if use_beds else 0.0, p_trunc, bool(trunc_rule), p_prosign, int(short_win),
+                                        int(curriculum_steps), float(prosign_word), float(p_fast), float(p_cochannel))
+        elif short_win > 0 or curriculum_steps > 0:   # multi-resolution / a per-batch-index curriculum (deterministic
             use_beds = p_bed > 0 and beds is not None   # batches): the full argument list
             self._s = _csim.BatchStream(*args, p_broad, np.ascontiguousarray(beds, np.float32) if use_beds else None,
                                         p_bed if use_beds else 0.0, p_trunc, bool(trunc_rule), p_prosign, int(short_win),
