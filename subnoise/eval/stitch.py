@@ -62,6 +62,11 @@ class StitchCfg:
     # before or after it (K, R, cut numbers and E E sit next to the rest of a transmission; false text in noise is
     # isolated).
     word_gate_ctx_s: float = 0.0
+    # Decode-time calibration (0 = off): added to the averaged log-probabilities of the space class and of the blank
+    # before the greedy read (> 0 space: more word spaces; < 0 blank: fewer dropped characters). The gates still read
+    # the unbiased posteriors.
+    space_bias: float = 0.0
+    blank_bias: float = 0.0
 
     @property
     def needs_key(self) -> bool:
@@ -179,6 +184,10 @@ class PosteriorStitcher:
         self.ksums = np.zeros(0, np.float32)        # weighted key-down probability (silence rule)
         self.silence = cfg.gap_rule == "silence"
         self.key_gate = cfg.key_gate
+        self.bias = None
+        if cfg.space_bias or cfg.blank_bias:
+            self.bias = np.zeros(NUM_CLASSES, np.float32)
+            self.bias[SPACE_INDEX], self.bias[BLANK_INDEX] = cfg.space_bias, cfg.blank_bias
         self.key_gate_frames = max(1, round(cfg.key_gate_s * FPS))
         self.char_gate = cfg.char_gate
         self.word_gate = cfg.word_gate
@@ -228,7 +237,8 @@ class PosteriorStitcher:
         starts_word = not self.has_committed_text or self.previous_symbol == "space"
         scores = self._read_scores(start, self.covered_end)
         keyup = self._read_keyup(start, self.covered_end) if self.silence else None
-        spans, argmax = decode_ctc_greedy(scores, self.word_boundary_frames, self.previous_symbol, self.blank_frames,
+        read = scores if self.bias is None else scores + self.bias
+        spans, argmax = decode_ctc_greedy(read, self.word_boundary_frames, self.previous_symbol, self.blank_frames,
                                           keyup, self.silence_frames, self.silence_needed)
         for s in spans:
             s.start_frame += start

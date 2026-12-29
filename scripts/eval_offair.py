@@ -148,7 +148,7 @@ def tune(x: np.ndarray, fs: int, tone, how: str = "peak", off_hz: float = 40.0) 
 
 
 def load_models(specs):
-    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,silence,kernel,onepass] | name=onnx:narrow.onnx (our tile decoder) |
+    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,kernel,onepass] | name=onnx:narrow.onnx (our tile decoder) |
     name=kernel:blob (a window-kernel blob, e04's: the C kernel) | name=deepcw:model.onnx[:mode][:L,G,S] (an external
     adapter, subnoise.eval.external: it reads the raw clip audio its own way). Option kernel: the model step in C
     (subnoise.eval.kernel_decoder: window kernel for e04-shaped models, streaming kernel for stream-ready ones)."""
@@ -178,6 +178,10 @@ def load_models(specs):
                 kw["word_gate"] = float(o[6:])
             elif o.startswith("wctx="):
                 kw["word_gate_ctx_s"] = float(o[5:])
+            elif o.startswith("spb="):
+                kw["space_bias"] = float(o[4:])
+            elif o.startswith("blb="):
+                kw["blank_bias"] = float(o[4:])
             else:
                 raise ValueError(f"unknown model option {o!r}")
         if use_kernel:
