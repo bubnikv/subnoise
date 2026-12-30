@@ -80,6 +80,20 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**Decode-time calibration (29-30 Dec; runs/offair/bias_preregistered.txt).** Two decoder offsets added to the CTC
+scores before greedy reading: StitchCfg space_bias / blank_bias (eval options `spb=` / `blb=`; 0 = unchanged decode,
+5556/5556 test clips identical; the C-kernel one-pass path applies them too, = PyTorch one-pass on 150/150 clips).
+Picked on validation by the two-seed mean, confirmed on test, trunc_join seeds 1 / 2, `--prosigns`, pad 1:
+- windowed stitcher, space -0.5 / blank -2 + word gate (wgate=0.5, wctx=3): test 3.05 -> 2.55 (-0.51 [-0.66, -0.37]),
+  3.90 -> 3.00 (-0.90 [-1.05, -0.74]); seed gap 0.85 -> 0.45. Without the gate the bias makes 6x more noise text
+  (8 -> 50 chars/h); with it 0.
+- one-pass (the live / replay path) is already better than windowed: test 2.69 / 2.79 % (vs 3.05 / 3.90), validation
+  3.78 / 4.43 (vs 4.44 / 5.71). Space -0.5 / blank -1: test 2.51 (-0.18 [-0.25, -0.12]) / 2.53 (-0.26 [-0.35, -0.18]).
+  False text (runs/falsetext/bias_op_*): plain 12 / 5 chars/h, biased 29 / 15 (exchange tokens 2.9 / 1.2 /h, 0 calls),
+  biased + gate 0. The gate's CER cost in one-pass mode is not measured yet (windowed: +0.06 / +0.12).
+Consequences: clip-CER tables measure the weaker (windowed) decoder; one-pass should be the headline. Not yet in
+libdcwt / IonoSpotter and not yet on the contest replay (user decision pending).
+
 **Evening 29 Dec (queue and replay).** RC1 second seed queued after RC1 (q7_m1b_rc1_s2, `--seed 2`; release = two
 seeds picked on validation). Blind replay set grown (runs/skimmer/s4_preregistered.txt): 13 more 29 Nov slices (65
 min, 20/40/80/160/15 m over the day, selected mechanically by Skimmer activity; all report), e04 / m1b_1p / tj_1p,
