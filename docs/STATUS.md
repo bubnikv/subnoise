@@ -80,6 +80,41 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**Seed spread is the largest effect we measure (30 Dec afternoon).** Test pad 1 label prosigns: trunc_join s1 3.05 /
+s2 3.90 %, RC1 s1 4.37 / s2 3.19 % (RC1 s2 vs trunc_join s1 +0.13, n.s.). The bad seeds train as well as the good ones
+(final CTC loss 0.659 vs 0.675, training-distribution CER 25.3 vs 25.5 %); they fall behind on the quick bench by
+20-40k steps and stay ~2 points worse (best.pt at 102k / 92k). So the training data does not pin down behaviour in
+the conditions we test (slow speed and slow fading at good SNR, real air), and the seed decides it. Consequences:
+single-seed A/B results are not reliable below ~1 point (bootstrap intervals cover clip sampling only); "RC1 worse"
+was seed 1. Two-seed oracle (better text per clip): test 2.44 % vs 3.05 / 3.90 (errors in both 564 clips, only s1
+135, only s2 361): partly systematic, partly complementary. Frame-level averaging of two seeds fails (36 % CER): CTC
+spikes sit on different frames per seed. Queued (runs/offair/seedvar_preregistered.txt): trunc_join s3, prosigns
+without the join head (tj_nojoin s1 / s2), trunc-only s2; the last three with --ema 0.9998 (train.py: averaged
+weights saved as ema.pt, training unchanged).
+
+**10 WPM floor = word spacing.** At 10 WPM and high SNR every model has a flat error floor (q7_m1b 6.9 %, trunc_join
+8.6, s2 12.7, RC1 s1 13.8 / s2 8.5, t256s 5.7, e04 6.0 %), nearly all spaces inserted / deleted / swapped (speed pilot:
+307 of 310 errors), letters right. The floor tracks seed quality, and splits / glues calls (the contest replay's
+"glued" misses).
+
+**Speed pilot (q7_m1b_tj_fast, --fast-prob 0.4) fails its pre-registered guard.** Bench speed rows 10-15 WPM: 10 WPM
+never reaches 10 % CER (floor 15.2 % vs 8.6 %; spaces), 12 / 15 WPM +0.3 / +0.2 dB; 18-45 WPM 0.1-0.3 dB better; all
+groups -0.12 dB vs trunc_join. Not adoptable as is (guard), whatever the replay says; its replay runs for information.
+
+**One-pass gate and the C live decoder (30 Dec).** The word gate in one-pass costs nothing on clips (test +0.01 n.s., 3
+clips; validation 0). Bias + gate package passes the clip stage on both seeds (test -0.17 / -0.26, validation -0.19 /
+-0.27); contest replay running (tjb). eval_offair now decodes one-pass in C (@kernel,onepass): equals PyTorch on all
+1915 validation clips, 70 s per model; with int8 matrices + int8 attention and the package 3.59 % = float 3.59 %.
+
+**Teacher v1 (t256s) as the next teacher.** Contest replay, 2 slices (282 calls): mean exact readings t1 1.91, e04
+1.84, tj_1p 1.85, m1b_1p 1.83; t1 more than m1b_1p on 31 / 13 calls (p 0.01), vs e04 32 / 20 (n.s.). Bench vs
+trunc_join: better in every group, fading_speed -2.46 dB, fading -1.49, 10 WPM floor 5.7 %. Its targets contradict
+our prosign / cut labels, so train.py --kd-skip-special skips online distillation on those simulated rows (~45 % of
+simulated rows; real rows always distilled).
+
+**RC1 contest replay:** better than q7_m1b on both pre-registered sets (8 slices 25 / 12 calls, p 0.047; 13 slices 31 /
+15, p 0.026; false spots -3 %).
+
 **RC1 (q7_m1b_rc1, online KD from teacher v2) on clips (30 Dec 09:10): worse.** Test pad 1 label prosigns 4.37 % vs
 trunc_join s1 3.05 (+1.32 [+1.12, +1.54]) and s2 3.90 (+0.48 [+0.27, +0.68]); validation 5.84 vs 4.44 / 5.71 (+1.40;
 vs s2 +0.13 n.s.); synthetic bench -0.83 dB (slow-fading +2.86 dB). Consistent with teacher v2's blank over-confidence
