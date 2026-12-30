@@ -45,7 +45,7 @@ MAX_WORD = 64           # longer "words" are decided early (no space inserted)
 
 
 class StreamText:
-    def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 1.2,
+    def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 0.7,
                  word_gate: float = 0.0, word_gate_ctx_s: float = 0.0, space_bias: float = 0.0,
                  blank_bias: float = 0.0):
         self.silence = gap_rule == "silence"
@@ -263,7 +263,7 @@ class CStreamText:
     _lib = None
     _ev = None
 
-    def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 1.2,
+    def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 0.7,
                  word_gate: float = 0.0, word_gate_ctx_s: float = 0.0, space_bias: float = 0.0,
                  blank_bias: float = 0.0):
         import ctypes

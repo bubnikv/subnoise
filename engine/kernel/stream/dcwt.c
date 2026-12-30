@@ -290,7 +290,9 @@ static int frame(dcwt *s, const float *a, const float *b, const float *c, float 
     return 0;
 }
 
-/* gap_rule: 0 blank (word_gap_s), 1 silence (silence_s); word_gate 0: off */
+/* gap_rule: 0 blank (word_gap_s), 1 silence (silence_s); word_gate 0: off. Deployed decode (models with the key-state
+ * head; subnoise.eval.stitch RELEASE): gap_rule 1, silence_s 0.7, word_gate 0.5, word_gate_ctx_s 3, then
+ * dcwt_set_bias(s, -0.5, -1). e04 (no key head): gap_rule 0, word_gap_s 2.01. */
 DCWT_API dcwt *dcwt_open(int gap_rule, double word_gap_s, double silence_s, double word_gate, double word_gate_ctx_s) {
     const double fps = 3200.0 / 96.0;
     dcwt *s = calloc(1, sizeof *s);

@@ -92,7 +92,7 @@ def load_model(ckpt: str | None, onnx: str | None):
     return m
 
 
-def decode(x, fs, pitch, model, gap_rule="blank", silence_s=1.2, stream=False, fixed_bin=None, device=None):
+def decode(x, fs, pitch, model, gap_rule="blank", silence_s=0.7, stream=False, fixed_bin=None, device=None):
     """-> [(seconds, text)] for one signal at `pitch`."""
     a = to_tile_rate(x, fs, pitch)
     z = stft_complex(a, WIDE)                                   # [T, 11] complex
@@ -112,8 +112,9 @@ def main():
     ap.add_argument("--channel", type=int, default=0)
     ap.add_argument("--start", type=float, default=0.0, help="seconds")
     ap.add_argument("--end", type=float, default=None, help="seconds")
-    ap.add_argument("--gap-rule", choices=("blank", "silence"), default="blank")
-    ap.add_argument("--silence-s", type=float, default=1.2)
+    ap.add_argument("--gap-rule", choices=("auto", "blank", "silence"), default="auto",
+                    help="auto: silence for models with the key-state head, else blank (e04)")
+    ap.add_argument("--silence-s", type=float, default=0.7)
     ap.add_argument("--stream", action="store_true", help="one pass, no windows (stream-ready models)")
     ap.add_argument("--fixed-bin", type=int, default=None, help="line bin 1..9 (5 = the pitch itself)")
     a = ap.parse_args()
@@ -126,6 +127,8 @@ def main():
             print(f"{f:8.1f} Hz  {db:5.1f} dB over the median")
         return
     model = load_model(a.ckpt, a.onnx).eval()
+    if a.gap_rule == "auto":
+        a.gap_rule = "silence" if getattr(getattr(model, "cfg", None), "aux_heads", False) else "blank"
     for pitch in a.pitch or [peaks[0][0]]:
         print(f"== {pitch:.1f} Hz")
         text = ""

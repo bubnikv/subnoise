@@ -27,6 +27,11 @@ UNCOVERED_LOG_PROB = -30.0
 SPACE_INDEX = CHARS.index(" ")
 
 
+# The deployed decode (30 Dec): silence word-gap rule 0.7 s + decode bias (space -0.5, blank -1) + word gate 0.5 with
+# 3 s context. Clip stage: bias + gate -0.17 / -0.26 (trunc_join s1 / s2, test); contest replay (21 slices) bias + gate
+# vs plain: 27 / 10 calls, p 0.008, false spots -5 %. Needs the key-state head (aux_heads models).
+RELEASE = dict(gap_rule="silence", silence_s=0.7, space_bias=-0.5, blank_bias=-1.0, word_gate=0.5, word_gate_ctx_s=3.0)
+
 @dataclass
 class StitchCfg:
     """Defaults: the setting SDRIAK's baseline and ionospotter use (L 1, G 2, S 3, upstream ramps).
@@ -45,8 +50,12 @@ class StitchCfg:
     # "blank": upstream's rule (blank frames spike to spike). "silence": a blank run becomes a word gap when it
     # holds >= silence_s of key-up by the model's key-state output (aux_heads models only), so a long slow
     # character (key-down) never trips it and a pause does at any speed.
+    # silence_s 0.7 (30 Dec; was 1.2): a 10 WPM word gap (7 dits = 0.84 s) trips it, a 5 WPM letter gap (0.72 s) about
+    # does not. 10 WPM bench floor (+20 dB) 2.01 s blank -> 0.7 s silence: t256s 5.7 -> 0.0 %, trunc_join 8.6 -> 2.5 %;
+    # whole bench (trunc_join) fading_speed -1.08 dB, speed -0.21, others +-0.02; real clips -0.03..-0.05 (4 models, test
+    # and validation). The comparison default stays "blank" (the registry's yardstick); RELEASE is the deployed decode.
     gap_rule: str = "blank"
-    silence_s: float = 1.2
+    silence_s: float = 0.7
     # Key gate (aux_heads models; 0 = off): a character is dropped unless the averaged key-down probability reaches
     # key_gate somewhere in the key_gate_s before its CTC spike, so text the key-state output did not hear (noise)
     # is not printed.
@@ -67,6 +76,11 @@ class StitchCfg:
     # the unbiased posteriors.
     space_bias: float = 0.0
     blank_bias: float = 0.0
+
+    @classmethod
+    def release(cls, **kw) -> "StitchCfg":
+        """The deployed decode (models with the key-state head): RELEASE's settings, then kw."""
+        return cls(**{**RELEASE, **kw})
 
     @property
     def needs_key(self) -> bool:

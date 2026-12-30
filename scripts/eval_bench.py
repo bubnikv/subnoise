@@ -121,7 +121,7 @@ def main():
     ap.add_argument("--splice", action="store_true", help="the plain splice instead of e04's stitcher")
     ap.add_argument("--gap-rule", choices=("blank", "silence"), default="blank",
                     help="word gaps: e04's blank count (2.01 s) or key-up silence (models with the key-state head)")
-    ap.add_argument("--silence-s", type=float, default=1.2, help="--gap-rule silence: key-up needed for a space")
+    ap.add_argument("--silence-s", type=float, default=0.7, help="--gap-rule silence: key-up needed for a space")
     ap.add_argument("--seed-base", type=int, default=0, help="offset of the overs' seeds (other test overs)")
     ap.add_argument("--scramble-phase", action="store_true",
                     help="each STFT frame times a random phase: destroys the phase between frames, keeps magnitudes "

@@ -148,7 +148,7 @@ def tune(x: np.ndarray, fs: int, tone, how: str = "peak", off_hz: float = 40.0) 
 
 
 def load_models(specs):
-    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,kernel,onepass,int8,attn8,cuda] | name=onnx:narrow.onnx (our tile decoder) |
+    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,sil=S,release,kernel,onepass,int8,attn8,cuda] | name=onnx:narrow.onnx (our tile decoder) |
     name=kernel:blob (a window-kernel blob, e04's: the C kernel) | name=deepcw:model.onnx[:mode][:L,G,S] (an external
     adapter, subnoise.eval.external: it reads the raw clip audio its own way). Option kernel: the model step in C
     (subnoise.eval.kernel_decoder: window kernel for e04-shaped models, streaming kernel for stream-ready ones)."""
@@ -177,6 +177,12 @@ def load_models(specs):
                 device = "cuda"
             elif o == "silence":
                 kw["gap_rule"] = "silence"
+            elif o == "release":         # the deployed decode (StitchCfg RELEASE: silence 0.7 s + bias + word gate)
+                from subnoise.eval.stitch import RELEASE
+                kw.update(RELEASE)
+            elif o.startswith("sil="):   # the silence rule with this key-up threshold (s; default 0.7)
+                kw["gap_rule"] = "silence"
+                kw["silence_s"] = float(o[4:])
             elif o.startswith("gate="):
                 kw["key_gate"] = float(o[5:])
             elif o.startswith("cgate="):
