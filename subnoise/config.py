@@ -95,6 +95,7 @@ class ModelConfig:
                                    #   linearly over this many output frames (0 in the interior)
     short_win: int = 0             # FeatureConfig.short_win: per antenna [L, gain, L_short]
     fake_quant_act: int = 0        # > 0: emulate an int8 kernel's per-frame activation quantisation (subnoise/quant.py)
+    fake_quant_attn: int = 0       # > 0: also the attention products in int8 (quant.attn_int8; evaluation only)
     end_pad: int = 0               # > 0: at a real stream end, this many (even) input frames "past the end" are
                                    #   appended (log-magnitude 0, gain held) and their outputs dropped (flush)
     attn_left: int = 0             # > 0: banded attention, a frame sees attn_left frames back and attn_right

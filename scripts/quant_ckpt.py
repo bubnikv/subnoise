@@ -19,6 +19,7 @@ def main():
     ap.add_argument("dst")
     ap.add_argument("--w-bits", type=int, default=8)
     ap.add_argument("--act-bits", type=int, default=8, help="0: weights only")
+    ap.add_argument("--attn-bits", type=int, default=0, help="> 0: also the attention products (quant.attn_int8)")
     a = ap.parse_args()
     from subnoise.config import ModelConfig
     from subnoise.model import NarrowConformer
@@ -30,7 +31,7 @@ def main():
     m.load_state_dict(ck["model"])
     n = quantize_weights_(m, a.w_bits)
     ck["model"] = m.state_dict()
-    ck["cfg"] = dict(ck["cfg"], fake_quant_act=a.act_bits)
+    ck["cfg"] = dict(ck["cfg"], fake_quant_act=a.act_bits, fake_quant_attn=a.attn_bits)
     ck.pop("opt", None)
     Path(a.dst).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, a.dst)

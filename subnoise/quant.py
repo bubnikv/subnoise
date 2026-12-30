@@ -12,6 +12,8 @@ kernel would keep them).
   rounding -- what a kernel quantising each frame's input row before an int8 dot product computes.
 ModelConfig.fake_quant_act (bits) turns the activation emulation on at construction; scripts/quant_ckpt.py writes
 a checkpoint with quantised weights and that flag, so every evaluation script measures it unchanged.
+ModelConfig.fake_quant_attn (bits, quant_ckpt.py --attn-bits) also quantises the attention products (attn_int8),
+the form a kernel with int8 key / value caches would compute.
 """
 from __future__ import annotations
 
@@ -74,3 +76,21 @@ def apply_act_quant(model: nn.Module, bits: int = 8) -> int:
             mod.fake_quant_bits = bits
             n += 1
     return n
+
+
+def attn_int8(q, k, v, mask, bits: int = 8):
+    """Attention with int8 products, as a kernel keeping int8 key / value caches would compute it.
+    q, k, v [b, h, t, dh]; mask additive [.., t, t]. Scores: q and k symmetric per vector (each query's / key's dh
+    values one scale), the integer dot product rescaled. Softmax in float. Output: v symmetric per key vector (its
+    scale s_j); the probabilities times s_j quantised per query row to unsigned [0, 2^bits - 1] (max of the row),
+    the integer dot product with the int8 values rescaled."""
+    dh = q.shape[-1]
+    qq, kq = fake_quant_rows(q, -1, bits), fake_quant_rows(k, -1, bits)
+    p = torch.softmax(qq @ kq.transpose(-1, -2) / dh ** 0.5 + mask, dim=-1)
+    qmax = 2 ** (bits - 1) - 1
+    sv = v.detach().abs().amax(-1, keepdim=True).clamp(min=1e-12) / qmax          # [b, h, t, 1]
+    v8 = torch.round(v / sv).clamp(-qmax, qmax)
+    pw = p * sv.transpose(-1, -2)                                                 # p_j s_j
+    umax = 2 ** bits - 1
+    ps = pw.detach().amax(-1, keepdim=True).clamp(min=1e-30) / umax
+    return (torch.round(pw / ps).clamp(0, umax) * ps) @ v8

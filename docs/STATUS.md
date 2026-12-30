@@ -80,6 +80,13 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**int8 accuracy at d128 (30 Dec; runs/offair/int8_d128, independent validation, pad 1, label-tuned, prosigns):**
+W8A8 (weights per channel, activations per frame) vs fp32: q7_t128s (d128 streaming) -0.03 [-0.11, +0.06], run16_real
+(d128 window) -0.01 [-0.06, +0.05], trunc_join (d96) +0.03 [-0.02, +0.09]: int8 is free at d128 too. (Both d128
+checkpoints are older recipes, 11.3 / 6.8 % vs trunc_join 4.4 %: no capacity verdict from them.) Next: int8 attention
+products (quant.attn_int8, ModelConfig.fake_quant_attn, quant_ckpt --attn-bits; int8 key / value caches with per-vector
+scales, probabilities u8 per row): runs/int8_attn.sh, windowed and one-pass.
+
 **30 Dec morning setup.** Queued after RC1 seed 2: q7_m1b_tj_fast (trunc_join + --fast-prob 0.4, single change;
 decision runs/skimmer/fast_preregistered.txt: exact call readings vs tj_1p on 21 slices, CER / slow-speed guards).
 Replay transmission cache (skimmer_replay.py --cache, /mnt/data/subnoise/derived/replay_cache; identical decodes,

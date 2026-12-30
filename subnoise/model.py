@@ -144,7 +144,12 @@ class ConformerBlock(nn.Module):
         if tp != t:                                 # pad the sequence: padded keys -inf, padded queries dropped
             q, k, v = (F.pad(z, (0, 0, 0, tp - t)) for z in (q, k, v))
             mask = F.pad(F.pad(mask, (0, tp - t), value=float("-inf")), (0, 0, 0, tp - t), value=0.0)
-        o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=mha.dropout if self.training else 0.0)
+        if getattr(mha, "fake_quant_attn", 0):     # int8 attention products (subnoise/quant.attn_int8)
+            from .quant import attn_int8
+            o = attn_int8(q, k, v, mask, mha.fake_quant_attn)
+        else:
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask,
+                                               dropout_p=mha.dropout if self.training else 0.0)
         return mha.out_proj(o[:, :, :t].transpose(1, 2).reshape(b, t, d))
 
     def flex_attention(self, y, pad_mask, band):
@@ -415,6 +420,10 @@ class NarrowConformer(nn.Module):
         if getattr(cfg, "fake_quant_act", 0) > 0:     # int8 emulation (evaluation only; subnoise/quant.py)
             from .quant import apply_act_quant
             apply_act_quant(self, cfg.fake_quant_act)
+        if getattr(cfg, "fake_quant_attn", 0) > 0:    # int8 attention products (evaluation only; subnoise/quant.py)
+            for mod in self.modules():
+                if isinstance(mod, nn.MultiheadAttention):
+                    mod.fake_quant_attn = cfg.fake_quant_attn
 
     def n_ant(self) -> int:
         c = self.cfg
