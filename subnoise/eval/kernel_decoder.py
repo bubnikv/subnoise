@@ -90,8 +90,10 @@ class KernelDecoder(Decoder):
         return out
 
     def decode_timed(self, mag, fixed_p=None, step_s: float = 3.0):
-        if getattr(self, "onepass", False):
-            raise NotImplementedError("onepass: decode_many only (timed commits of libdcwt not wired up)")
+        if getattr(self, "onepass", False):   # the whole over's text as ONE commit at its end (libdcwt decides
+            # words as the stream goes; their commit times are not reported here): right for CER, not for latency
+            t = self.decode_many([mag], [fixed_p])[0]
+            return [(mag.shape[0] / self.fps, t)] if t else []
         return super().decode_timed(mag, fixed_p, step_s)
 
     def _run(self, tiles, with_key: bool = False):
