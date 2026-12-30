@@ -30,15 +30,28 @@ if grep -qw avx_vnni /proc/cpuinfo; then
   aarch64-linux-gnu-gcc $W -march=armv8.2-a+dotprod -o "$TMP/a64dp" "$TMP/dcwsbench.c" -lm
   for m in $MODELS; do
     "$TMP/x86q" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --int8 1 --write-ref "$TMP/$m.q8.bin" > /dev/null
-    for b in a64dp a64; do
+    # int8 matrix layers and int8 attention (dcws_set_attn8): the x86 VNNI reference of both
+    "$TMP/x86q" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --int8 1 --attn8 1 --write-ref "$TMP/$m.qa8.bin" \
+        > /dev/null
+    # int8 is exact in its integer products but not bit-identical across ISAs: float rounding (~1e-6) elsewhere
+    # occasionally moves an activation across a rounding boundary (the pack's random weights have many near ties:
+    # x86 portable C vs VNNI flips 1.0 % of frames with int8 matrices alone). Cross-ISA tolerance: max |diff| 0.05,
+    # top flips 1 % (int8) / 2 % (+ int8 attention, which adds rounding points: queries, keys, values, probabilities;
+    # its own effect is ~1.5 %). Within ARM, dotprod must equal portable C (the integer products exactly: max |diff|
+    # 1e-3, flips 0.05 %); portable C is checked against subnoise/quant.attn_int8 by tests/test_kernel_stream.py.
+    for mode in "int8:--int8 1:q8:1.0" "int8+attn8:--int8 1 --attn8 1:qa8:2.0"; do
+      lab=${mode%%:*}; rest=${mode#*:}; opt=${rest%%:*}; rest=${rest#*:}; suf=${rest%%:*}; ftol=${rest#*:}
       for c in 1 16; do
-        # int8 is exact in its integer products but not bit-identical across ISAs: float rounding (~1e-6) elsewhere
-        # occasionally moves an activation across a rounding boundary; tolerance max |diff| 0.05, top flips 1 %
-        r=$(qemu-aarch64 -cpu max "$TMP/$b" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c --int8 1 \
-            --ref "$TMP/$m.q8.bin" 2>&1 | grep -o 'parity.*') || true
-        v=$(echo "$r" | awk '{d = $4 + 0; f = $9 + 0; print (d <= 0.05 && f <= 1.0) ? "PASS" : "FAIL"}')
+        r=$(qemu-aarch64 -cpu max "$TMP/a64" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c $opt \
+            --ref "$TMP/$m.$suf.bin" --write-ref "$TMP/$m.$suf.arm$c.bin" 2>&1 | grep -o 'parity.*') || true
+        v=$(echo "$r" | awk -v t=$ftol '{d = $4 + 0; f = $9 + 0; print (d <= 0.05 && f <= t) ? "PASS" : "FAIL"}')
         [ "$v" = PASS ] || fail=1
-        printf '%-9s %-5s nch %-2s int8 %s -> %s (int8 tolerance)\n' $b $m $c "$(echo "$r" | sed "s/: [A-Z]*$//")" "$v"
+        printf '%-9s %-5s nch %-2s %s %s -> %s (vs x86, int8 tolerance)\n' a64 $m $c $lab "$(echo "$r" | sed "s/: [A-Z]*$//")" "$v"
+        r=$(qemu-aarch64 -cpu max "$TMP/a64dp" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c $opt \
+            --ref "$TMP/$m.$suf.arm$c.bin" 2>&1 | grep -o 'parity.*') || true
+        v=$(echo "$r" | awk '{d = $4 + 0; f = $9 + 0; print (d <= 1e-3 && f <= 0.05) ? "PASS" : "FAIL"}')
+        [ "$v" = PASS ] || fail=1
+        printf '%-9s %-5s nch %-2s %s %s -> %s (vs ARM portable C)\n' a64dp $m $c $lab "$(echo "$r" | sed "s/: [A-Z]*$//")" "$v"
       done
     done
   done

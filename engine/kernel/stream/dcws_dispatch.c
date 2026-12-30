@@ -48,7 +48,8 @@ typedef struct dcws_chan dcws_chan;
     long P##push(dcws_chan *c, const float *in, long frames, float *logp, float *key, long max_out);                \
     long P##flush(dcws_chan *c, float *logp, float *key, long max_out);                                            \
     int P##set_int8(dcws_model *m, int on);                                                                         \
-    int P##int8_fast(void);
+    int P##int8_fast(void);                                                                                        \
+    int P##set_attn8(dcws_model *m, int on);
 #if defined(__aarch64__)
 DCWS_DECL(dcws_dot_)
 DCWS_DECL(dcws_neon_)
@@ -79,11 +80,12 @@ typedef struct {
     long (*flush)(dcws_chan *, float *, float *, long);
     int (*set_int8)(dcws_model *, int);
     int (*int8_fast)(void);
+    int (*set_attn8)(dcws_model *, int);
 } dcws_vt;
 
 #define DCWS_VT(P, N) {N, P##release_workspace, P##free, P##load, P##info, P##state_bytes, P##open, P##close,     \
                        P##out_capacity, P##flush_capacity, P##push_multi, P##flush_multi, P##push_multi_aux,         \
-                       P##flush_multi_aux, P##push, P##flush, P##set_int8, P##int8_fast}
+                       P##flush_multi_aux, P##push, P##flush, P##set_int8, P##int8_fast, P##set_attn8}
 #if defined(__aarch64__)
 static const dcws_vt VT_DOT = DCWS_VT(dcws_dot_, "neon+dotprod");
 static const dcws_vt VT_NEON = DCWS_VT(dcws_neon_, "neon");
@@ -151,3 +153,4 @@ DCWS_API long dcws_flush(dcws_chan *c, float *logp, float *key, long max_out) {
 }
 DCWS_API int dcws_set_int8(dcws_model *m, int on) { return vt->set_int8(m, on); }
 DCWS_API int dcws_int8_fast(void) { return vt->int8_fast(); }
+DCWS_API int dcws_set_attn8(dcws_model *m, int on) { return vt->set_attn8(m, on); }

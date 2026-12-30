@@ -21,8 +21,9 @@ from .stitch import StitchCfg
 
 class KernelDecoder(Decoder):
     def __init__(self, model=None, blob: str | None = None, stitch=None, kind: str | None = None,
-                 onepass: bool = False):
-        """model: a NarrowConformer (exported to a temporary blob), or blob: a window-kernel blob (e04's)."""
+                 onepass: bool = False, int8: bool = False, attn8: bool = False):
+        """model: a NarrowConformer (exported to a temporary blob), or blob: a window-kernel blob (e04's).
+        int8 / attn8 (streaming kernel): int8 matrix layers (dcws_set_int8) / int8 attention (dcws_set_attn8)."""
         self.stitch = stitch if stitch is not None else StitchCfg()
         self.fps = 3200 / 48
         self.batch = 1
@@ -44,6 +45,8 @@ class KernelDecoder(Decoder):
         if onepass and kind != "stream":
             raise ValueError("onepass needs the streaming kernel (a stream-ready conformer)")
         self.onepass = onepass
+        if (int8 or attn8) and kind != "stream":
+            raise ValueError("int8 / attn8 need the streaming kernel")
         fd, self._tmp = tempfile.mkstemp(suffix=".blob")
         os.close(fd)
         if kind == "stream":
@@ -51,6 +54,10 @@ class KernelDecoder(Decoder):
             from ..kernel_stream import StreamKernel
             export(model.eval(), self._tmp)
             self.k = StreamKernel(self._tmp)
+            if int8:
+                self.k.set_int8(True)
+            if attn8:
+                self.k.set_attn8(True)
         else:
             from ..export_blob import blob_tensors, write_blob
             from ..kernel import FusedKernel

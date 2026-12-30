@@ -55,6 +55,9 @@ class StreamKernel:
             L.dcws_set_int8.argtypes = [ctypes.c_void_p, ctypes.c_int]
             L.dcws_int8_fast.restype = ctypes.c_int
             L.dcws_int8_fast.argtypes = []
+        if hasattr(L, "dcws_set_attn8"):
+            L.dcws_set_attn8.restype = ctypes.c_int
+            L.dcws_set_attn8.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.m = L.dcws_load(str(blob).encode())
         if not self.m:
             raise ValueError(f"{blob}: not a streaming-kernel blob (v2)")
@@ -80,6 +83,16 @@ class StreamKernel:
             raise ValueError("this kernel library has no int8 path")
         self._ok(self.lib.dcws_set_int8(self.m, int(on)), "dcws_set_int8")
         return bool(self.lib.dcws_int8_fast())
+
+    def set_attn8(self, on: bool = True) -> None:
+        """int8 attention products (subnoise/quant.attn_int8 in C) for streams opened from now on; independent of
+        set_int8. Head widths 16, 24 or 32."""
+        if not hasattr(self.lib, "dcws_set_attn8"):
+            raise ValueError("this kernel library has no int8 attention")
+        r = self.lib.dcws_set_attn8(self.m, int(on))
+        if r == -3:
+            raise ValueError("int8 attention: head width must be 16, 24 or 32")
+        self._ok(r, "dcws_set_attn8")
 
     def state_bytes(self) -> int:
         return int(self.lib.dcws_state_bytes(self.m))

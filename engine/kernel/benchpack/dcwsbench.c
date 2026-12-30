@@ -29,6 +29,7 @@ long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, const long *
 long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out);
 int dcws_set_int8(dcws_model *m, int on);
 int dcws_int8_fast(void);
+int dcws_set_attn8(dcws_model *m, int on);
 const char *dcws_isa(void);
 #else
 #include "dcws.c"
@@ -108,9 +109,9 @@ static int cmpd(const void *a, const void *b) {
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: dcwsbench blob.dcws mags.bin [--nch C] [--block B] [--reps N] "
-                                    "[--ref f] [--write-ref f] [--int8 1]\n"); return 2; }
+                                    "[--ref f] [--write-ref f] [--int8 1] [--attn8 1]\n"); return 2; }
     const char *blob = argv[1], *data = argv[2], *ref = NULL, *wref = NULL;
-    int reps = 5, nch = 1, block = 32, int8 = 0;
+    int reps = 5, nch = 1, block = 32, int8 = 0, attn8 = 0;
     for (int i = 3; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--reps")) reps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--nch")) nch = atoi(argv[i + 1]);
@@ -118,6 +119,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ref")) ref = argv[i + 1];
         else if (!strcmp(argv[i], "--write-ref")) wref = argv[i + 1];
         else if (!strcmp(argv[i], "--int8")) int8 = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--attn8")) attn8 = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (reps < 1 || nch < 1 || block < 1) return 2;
@@ -125,10 +127,12 @@ int main(int argc, char **argv) {
     dcws_model *mod = dcws_load(blob);
     if (!mod) { fprintf(stderr, "cannot load %s\n", blob); return 1; }
     if (int8 && dcws_set_int8(mod, 1)) { fprintf(stderr, "dcws_set_int8 failed\n"); return 1; }
+    if (attn8 && dcws_set_attn8(mod, 1)) { fprintf(stderr, "dcws_set_attn8 failed\n"); return 1; }
 #ifdef DCWS_EXTERN
     printf("isa %s | ", dcws_isa());
 #endif
     if (int8) printf("int8 matrix layers (%s) | ", dcws_int8_fast() ? "fast" : "portable C");
+    if (attn8) printf("int8 attention | ");
     size_t tot = 0, *base = malloc(sizeof(size_t) * k.n);
     for (int i = 0; i < k.n; i++) { base[i] = tot; tot += (size_t)(k.T[i] - 1) / 2 + 1; }
     float *dump = calloc(tot * 43, sizeof(float));

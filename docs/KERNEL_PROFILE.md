@@ -176,3 +176,24 @@ rounding ties (tests/test_kernel_stream.py::test_int8_matches_emulation).
   cut kernel time only 10-12 % (float) / 14-17 % (int8) at 1 and 16 channels, and cost +0.5 CER points on real air:
   rejected. Attention is therefore not the bulk of the cost at d96, and int8 attention products (at most ~10 %)
   are not worth their accuracy risk either.
+
+## int8 attention (30 Dec)
+
+`dcws_set_attn8(m, 1)` (Python `StreamKernel.set_attn8`, eval option `@kernel,int8,attn8`): subnoise/quant.attn_int8 in
+C, independent of `dcws_set_int8`, for channels opened afterwards (head widths 16 / 24 / 32).
+- Keys and values are quantised once when written: int8 per head vector with one scale. The rings become int8
+  (keys [dh/4][slots][4], values in groups of 4 frames), so channel state drops from 0.86 to 0.52 MB at d96.
+- Scores are q8 · k8 integer dot products (vpdpbusd, u8 query + 128 with the key-sum correction; ARM sdot), scaled
+  in shared float code, softmax in float.
+- Output: probabilities × value scales per query row to u8 (row max → 255), then an integer dot product with the
+  int8 values (vpdpbusd u8 × s8; ARM sdot with p − 128 plus 128 × the window's value sums).
+- Accuracy: on validation (W8A8 + int8 attention emulation, trunc_join) +0.03 [−0.04, +0.09] windowed and +0.03
+  [−0.01, +0.08] one-pass against float, both n.s. The kernel equals the emulation to ~1e-5 (tests/test_kernel_stream.py
+  test_attn8_matches_emulation). ARM: dotprod equals ARM portable C exactly, and is within tolerance of x86 VNNI
+  (1.1 % top flips on the random-weight pack; x86 portable C vs VNNI already shows 1.0 % with int8 matrices alone).
+- Speed (i5-13400 E-core, real trunc_join, loaded machine, paired medians of 9): int8 attention on top of int8
+  matrices −7 % at 1 channel per call, −20 % at 4, −21 % at 16; int8 + int8 attention vs float −45 / −44 / −39 %.
+  It removes most of int8's 16-channel penalty (cache: the smaller state).
+- Found by AddressSanitizer on the way: the int8 matrix layers' row-scale buffer grew only with rows × width. More
+  rows of a narrower layer than any earlier call then wrote past it (several channels per call in one thread). Fixed
+  (q8_rows tracks both capacities); regression test test_int8_many_channels_then_more_rows.

@@ -19,4 +19,5 @@
 #define dcws_flush DCWS_CAT(DCWS_VARIANT, flush)
 #define dcws_set_int8 DCWS_CAT(DCWS_VARIANT, set_int8)
 #define dcws_int8_fast DCWS_CAT(DCWS_VARIANT, int8_fast)
+#define dcws_set_attn8 DCWS_CAT(DCWS_VARIANT, set_attn8)
 #define DCWS_API __attribute__((visibility("hidden")))

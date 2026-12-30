@@ -257,3 +257,54 @@ def test_int8_matches_emulation(tmp_path, lib):
     k.set_int8(False)
     lp, _, _ = k.run_aux(x.transpose(1, 0, 2), block=16)
     assert np.abs(lp - mq.__class__.forward(mq, torch.from_numpy(x)[None]) [0].detach().numpy()).max() < 10   # runs
+
+
+@pytest.mark.parametrize("lib", ["opt", "generic"] + SSE)
+@pytest.mark.parametrize("heads", [6, 4, 3])
+def test_attn8_matches_emulation(tmp_path, lib, heads):
+    """dcws_set_attn8: the kernel's int8 attention against subnoise/quant.attn_int8 (float matrix layers, head widths
+    16 / 24 / 32): the same up to float rounding, far closer than the float attention; a channel keeps the mode it was
+    opened with; the float path stays as before."""
+    import copy
+    from subnoise.export_stream import export
+    from subnoise.kernel_stream import StreamKernel
+    m = _model(d_model=96, ff_dim=192, n_heads=heads, trunc_head=True, join_head=True)
+    blob = tmp_path / "a.dcws"
+    export(m, str(blob))
+    mq = copy.deepcopy(m)
+    for mod in mq.modules():
+        if isinstance(mod, torch.nn.MultiheadAttention):
+            mod.fake_quant_attn = 8
+    x = np.abs(np.random.default_rng(3).normal(size=(2, 333, 3))).astype(np.float32)
+    with torch.no_grad():
+        lq = mq(torch.from_numpy(x)[None], return_aux=True)[0][0].numpy()
+    k = StreamKernel(str(blob), lib)
+    lf, _, _ = k.run_aux(x.transpose(1, 0, 2), block=16)
+    k.set_attn8(True)
+    for blk in (1, 16):
+        lp, _, _ = k.run_aux(x.transpose(1, 0, 2), block=blk)
+        d = np.abs(lp - lq)
+        assert d.mean() < 1e-4 and d.max() < 1e-2, (d.mean(), d.max())
+        assert np.abs(lf - lq).mean() > 5 * d.mean()
+    k.set_attn8(False)
+    lf2, _, _ = k.run_aux(x.transpose(1, 0, 2), block=16)
+    assert np.array_equal(lf, lf2)
+
+
+def test_int8_many_channels_then_more_rows(tmp_path):
+    """int8 matrix layers over 1, then 4, then 16 channels per call in one thread (the row-scale buffer grows with
+    the rows, not only with rows x width): each channel as when run alone."""
+    from subnoise.export_stream import export
+    from subnoise.kernel_stream import StreamKernel
+    m = _model(d_model=96, ff_dim=192, trunc_head=True, join_head=True)
+    blob = tmp_path / "m.dcws"
+    export(m, str(blob))
+    k = StreamKernel(str(blob), "opt")
+    k.set_int8(True)
+    rng = np.random.default_rng(5)
+    xs = [np.abs(rng.normal(size=(300 + 13 * i, 2, 3))).astype(np.float32) for i in range(16)]
+    alone = [k.run(x, block=16)[0] for x in xs[:4]]
+    for n in (1, 4, 16):
+        out = k.run_multi(xs[:n], block=16)
+        for i in range(min(n, 4)):
+            assert np.allclose(out[i][0][:len(alone[i])], alone[i], atol=1e-4)

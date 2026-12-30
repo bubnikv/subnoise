@@ -148,7 +148,7 @@ def tune(x: np.ndarray, fs: int, tone, how: str = "peak", off_hz: float = 40.0) 
 
 
 def load_models(specs):
-    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,kernel,onepass,cuda] | name=onnx:narrow.onnx (our tile decoder) |
+    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,kernel,onepass,int8,attn8,cuda] | name=onnx:narrow.onnx (our tile decoder) |
     name=kernel:blob (a window-kernel blob, e04's: the C kernel) | name=deepcw:model.onnx[:mode][:L,G,S] (an external
     adapter, subnoise.eval.external: it reads the raw clip audio its own way). Option kernel: the model step in C
     (subnoise.eval.kernel_decoder: window kernel for e04-shaped models, streaming kernel for stream-ready ones)."""
@@ -163,12 +163,16 @@ def load_models(specs):
         kw = {}
         use_kernel = path.startswith("kernel:")
         onepass = False
+        q8 = {}
         device = "cpu"
         for o in filter(None, opts.split(",")):
             if o == "kernel":
                 use_kernel = True
             elif o == "onepass":         # stream-ready models: one pass over each clip, as a live streaming decoder
                 onepass = True
+            elif o in ("int8", "attn8"):  # streaming kernel: int8 matrix layers / int8 attention (in C)
+                q8[o] = True
+                use_kernel = True
             elif o == "cuda":            # the PyTorch decoder on the GPU (large models, e.g. a teacher on the replay)
                 device = "cuda"
             elif o == "silence":
@@ -194,7 +198,8 @@ def load_models(specs):
                     raise ValueError("onepass needs a stream-ready checkpoint, not a window-kernel blob")
                 out[name] = KernelDecoder(blob=path[7:], stitch=StitchCfg(**kw))
             else:
-                out[name] = KernelDecoder(dw.load_model(path, None).eval(), stitch=StitchCfg(**kw), onepass=onepass)
+                out[name] = KernelDecoder(dw.load_model(path, None).eval(), stitch=StitchCfg(**kw), onepass=onepass,
+                                          **q8)
             continue
         m = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)
         out[name] = Decoder(m.eval(), device=device, stitch=StitchCfg(**kw), stream=onepass)

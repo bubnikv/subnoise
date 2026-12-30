@@ -74,6 +74,8 @@ typedef struct {
 typedef struct {
     int d, ff, heads, layers, k, left, right, rel_max, in_ch, c1, c2, ncls, has_key, nf, f1, f2, naux;
     ring_t rK, rS, rI, rM, rC1, rX;                    /* rX: rate-2 layers' full-rate inputs and merged frames */
+    ring_t rK8;                                        /* int8 attention's key / value rings (capK rounded up to 8) */
+    int attn8;                                         /* dcws_set_attn8: channels opened from now on */
     int normW, normWarm, normU;
     double normRhi, normRlo, normQ, normQl, normMinRel, normMinAbs;
     const float *lnig, *lnib, *lnog, *lnob;
@@ -91,6 +93,9 @@ typedef struct {
                                                           ring (the attention steps back at the wrap) */
     float *x1, *q, *x2, *g;                            /* [capS][d] */
     long nA, nB, nC;
+    int8_t *k8, *v8;                                   /* int8 attention (dcws_set_attn8; kT / v then NULL) */
+    float *ksc, *vsc;
+    int32_t *ksum;
     float *xf, *z;                                     /* rate 2: full-rate inputs, merged frames [capX][d] */
     long nfull, npair;
 } layer_s;
@@ -398,20 +403,23 @@ ROWS_FN(2, 2 * NEON_NV) ROWS_FN(1, 2 * NEON_NV)
  * column sums subtracted; or its AVX-512 VNNI form) and on ARMv8.2 dotprod (sdot, s8 x s8); portable C elsewhere (exact, not faster). */
 static __thread int8_t *tls_q8;                        /* quantised rows [rows][kp] (+ 64 bytes slack) */
 static __thread float *tls_q8s;                        /* row scales */
-static __thread size_t tls_q8cap;
+static __thread size_t tls_q8cap, tls_q8scap;           /* bytes of quantised rows, rows of scales */
 
 static void q8_release(void) {
     free(tls_q8); free(tls_q8s);
-    tls_q8 = NULL; tls_q8s = NULL; tls_q8cap = 0;
+    tls_q8 = NULL; tls_q8s = NULL; tls_q8cap = tls_q8scap = 0;
 }
 
 static int q8_rows(const float *X, int ldx, int rows, int k, int kp, int offset) {
     const size_t need = (size_t)rows * kp;
-    if (need > tls_q8cap) {
-        int8_t *q = realloc(tls_q8, need + 64);
-        float *s = realloc(tls_q8s, (size_t)rows * sizeof(float) + 64);
-        if (!q || !s) { free(q); free(s); tls_q8 = NULL; tls_q8s = NULL; tls_q8cap = 0; return -1; }
-        tls_q8 = q; tls_q8s = s; tls_q8cap = need;
+    if (need > tls_q8cap || (size_t)rows > tls_q8scap) {  /* (both: more rows of a narrower layer need more scales) */
+        const size_t nq = need > tls_q8cap ? need : tls_q8cap, ns = (size_t)rows > tls_q8scap ? (size_t)rows : tls_q8scap;
+        int8_t *q = realloc(tls_q8, nq + 64);
+        if (q) tls_q8 = q;
+        float *s = q ? realloc(tls_q8s, ns * sizeof(float) + 64) : NULL;
+        if (s) tls_q8s = s;
+        if (!q || !s) { q8_release(); return -1; }
+        tls_q8cap = nq; tls_q8scap = ns;
     }
     for (int r = 0; r < rows; r++) {
         const float *x = X + (size_t)r * ldx;
@@ -683,6 +691,187 @@ static const int ATTN_RMAX[5] = {0, 0, 6, 4, 3};
 #endif
 #endif
 
+/* ---------------- int8 attention (dcws_set_attn8) ----------------
+ * subnoise/quant.attn_int8 in integers. Keys and values are quantised once, when a frame is written (each head's key
+ * and value vector symmetric int8 with one scale), queries per head when used. Scores: the integer dot product of
+ * q8 and k8 times both scales (+ the relative bias), softmax in float. Output: the probabilities times the value
+ * scales, per query row to u8 (the row's max -> 255), their integer dot product with the int8 values, rescaled.
+ * Rings (rK8: capacity a multiple of 8, so a frame's slot mod 4 is the frame's mod 4; KS = 2 capK8 + 16 slots, doubled
+ * so a window is contiguous): k8 [heads][dh / 4][KS][4], ksc / ksum / vsc [heads][KS] (key scale, key sum: the u8
+ * offset's correction, value scale), v8 [heads][KS / 4][dh][4] (groups of 4 consecutive frames). A block's window
+ * starts at a multiple of 4 frames and spans a multiple of 8; the extra keys get probability 0. */
+static float quant127(const float *x, int n, int8_t *q) {
+    float amax = 0.f;
+    for (int i = 0; i < n; i++) amax = fmaxf(amax, fabsf(x[i]));
+    const float s = amax > 1e-12f ? amax / 127.f : 1e-12f / 127.f;
+    for (int i = 0; i < n; i++) {
+        float v = nearbyintf(x[i] / s);
+        q[i] = (int8_t)(v > 127.f ? 127.f : v < -127.f ? -127.f : v);
+    }
+    return s;
+}
+
+#if Q8_FAST && ISA_AVX2
+#define A8_VNNI 1
+#elif Q8_FAST && ISA_NEON
+#define A8_SDOT 1
+#endif
+
+/* R queries (q8 [R][dh], +Q8_OFFSET; qsc: their scales x 1 / sqrt(dh)) of one head over n8 keys from a window start
+ * (k8 .. vsc already at it); valid keys of row r [va[r], vb[r]), bias brow[r][j]. sc [R][n8], p8 [R][n8] scratch. */
+INLINE void attn8_blk(const int R, const int NV, const int8_t *q8, const float *qsc, const int8_t *k8, int KS,
+                      const float *ksc, const int32_t *ksum, const int8_t *v8, const float *vsc, int n8, const int *va,
+                      const int *vb, const float *const *brow, float *sc, uint8_t *p8, float *out, int ldo) {
+    const int dh = 8 * NV, G4 = 2 * NV;
+    (void)G4;
+#if A8_VNNI
+    for (int jb = 0; jb < n8; jb += 8) {
+        __m256i a[6];
+        for (int r = 0; r < R; r++) a[r] = _mm256_setzero_si256();
+        for (int g = 0; g < G4; g++) {
+            const __m256i kv = _mm256_loadu_si256((const __m256i *)(k8 + ((size_t)g * KS + jb) * 4));
+            for (int r = 0; r < R; r++) {
+                int32_t qv;
+                memcpy(&qv, q8 + r * dh + 4 * g, 4);
+                a[r] = Q8_DPBUSD(a[r], _mm256_set1_epi32(qv), kv);
+            }
+        }
+        const __m256i corr = _mm256_slli_epi32(_mm256_loadu_si256((const __m256i *)(ksum + jb)), 7);
+        for (int r = 0; r < R; r++)
+            _mm256_storeu_si256((__m256i *)(sc + (size_t)r * n8 + jb), _mm256_sub_epi32(a[r], corr));
+    }
+#elif A8_SDOT
+    for (int jb = 0; jb < n8; jb += 8) {
+        int32x4_t a0[6], a1[6];
+        for (int r = 0; r < R; r++) a0[r] = a1[r] = vdupq_n_s32(0);
+        for (int g = 0; g < G4; g++) {
+            const int8_t *kr = k8 + ((size_t)g * KS + jb) * 4;
+            const int8x16_t k0 = vld1q_s8(kr), k1 = vld1q_s8(kr + 16);
+            for (int r = 0; r < R; r++) {
+                int32_t qv;
+                memcpy(&qv, q8 + r * dh + 4 * g, 4);
+                const int8x16_t qb = vreinterpretq_s8_s32(vdupq_n_s32(qv));
+                a0[r] = vdotq_s32(a0[r], k0, qb);
+                a1[r] = vdotq_s32(a1[r], k1, qb);
+            }
+        }
+        for (int r = 0; r < R; r++) {
+            vst1q_s32((int32_t *)(void *)(sc + (size_t)r * n8 + jb), a0[r]);
+            vst1q_s32((int32_t *)(void *)(sc + (size_t)r * n8 + jb + 4), a1[r]);
+        }
+    }
+    (void)ksum;
+#else
+    for (int r = 0; r < R; r++)
+        for (int j = 0; j < n8; j++) {
+            int32_t acc = 0;
+            for (int i = 0; i < dh; i++) acc += (int32_t)q8[r * dh + i] * k8[((size_t)(i / 4) * KS + j) * 4 + (i & 3)];
+            acc -= Q8_OFFSET * ksum[j];
+            memcpy(sc + (size_t)r * n8 + j, &acc, 4);
+        }
+#endif
+    /* (the integer scores, stored in sc's words, scaled here: the same float code on every ISA) */
+    float osc[6];
+    for (int r = 0; r < R; r++) {
+        float *s = sc + (size_t)r * n8;
+        uint8_t *p = p8 + (size_t)r * n8;
+        const float *b = brow[r];
+        const int a = va[r], e = vb[r];
+        float mx = -3e38f;
+        for (int j = a; j < e; j++) {
+            int32_t iv;
+            memcpy(&iv, s + j, 4);
+            s[j] = (float)iv * ksc[j] * qsc[r] + b[j];
+            mx = s[j] > mx ? s[j] : mx;
+        }
+        const float z = exp_sum(s + a, e - a, mx);
+        float pm = 0.f;
+        for (int j = a; j < e; j++) {
+            s[j] *= vsc[j];
+            pm = s[j] > pm ? s[j] : pm;
+        }
+        const float ps = pm > 1e-30f ? pm / 255.f : 1e-30f / 255.f, ip = 1.f / ps;
+        for (int j = 0; j < a; j++) p[j] = 0;
+        for (int j = a; j < e; j++) {
+            const int u = (int)nearbyintf(s[j] * ip);
+            p[j] = (uint8_t)(u > 255 ? 255 : u);
+        }
+        for (int j = e; j < n8; j++) p[j] = 0;
+        osc[r] = ps / z;
+    }
+#if A8_VNNI
+    __m256i o[6][4];
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < NV; v++) o[r][v] = _mm256_setzero_si256();
+    for (int G = 0; G < n8 / 4; G++) {
+        __m256i vv[4];
+        for (int v = 0; v < NV; v++) vv[v] = _mm256_loadu_si256((const __m256i *)(v8 + ((size_t)G * dh + 8 * v) * 4));
+        for (int r = 0; r < R; r++) {
+            int32_t pv;
+            memcpy(&pv, p8 + (size_t)r * n8 + 4 * G, 4);
+            const __m256i pb = _mm256_set1_epi32(pv);
+            for (int v = 0; v < NV; v++) o[r][v] = Q8_DPBUSD(o[r][v], pb, vv[v]);
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        const __m256 s = _mm256_set1_ps(osc[r]);
+        for (int v = 0; v < NV; v++)
+            _mm256_storeu_ps(out + (size_t)r * ldo + 8 * v, _mm256_mul_ps(_mm256_cvtepi32_ps(o[r][v]), s));
+    }
+#elif A8_SDOT
+    /* sdot is s8 x s8: the probabilities as p - 128, corrected by 128 x the window's value sums */
+    int32x4_t o[6][8], vs[8];
+    const int8x16_t ones = vdupq_n_s8(1);
+    for (int v = 0; v < G4; v++) vs[v] = vdupq_n_s32(0);
+    for (int G = 0; G < n8 / 4; G++)
+        for (int v = 0; v < G4; v++) vs[v] = vdotq_s32(vs[v], vld1q_s8(v8 + ((size_t)G * dh + 4 * v) * 4), ones);
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < G4; v++) o[r][v] = vshlq_n_s32(vs[v], 7);
+    for (int G = 0; G < n8 / 4; G++) {
+        int8x16_t vv[8];
+        for (int v = 0; v < G4; v++) vv[v] = vld1q_s8(v8 + ((size_t)G * dh + 4 * v) * 4);
+        for (int r = 0; r < R; r++) {
+            uint32_t pv;
+            memcpy(&pv, p8 + (size_t)r * n8 + 4 * G, 4);
+            const int8x16_t pb = vreinterpretq_s8_u32(vdupq_n_u32(pv ^ 0x80808080u));
+            for (int v = 0; v < G4; v++) o[r][v] = vdotq_s32(o[r][v], vv[v], pb);
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        const float32x4_t s = vdupq_n_f32(osc[r]);
+        for (int v = 0; v < G4; v++) vst1q_f32(out + (size_t)r * ldo + 4 * v, vmulq_f32(vcvtq_f32_s32(o[r][v]), s));
+    }
+#else
+    for (int r = 0; r < R; r++) {
+        int32_t acc[32] = {0};
+        const uint8_t *p = p8 + (size_t)r * n8;
+        for (int G = 0; G < n8 / 4; G++)
+            for (int i = 0; i < dh; i++)
+                for (int c = 0; c < 4; c++) acc[i] += (int32_t)p[4 * G + c] * v8[((size_t)G * dh + i) * 4 + c];
+        for (int i = 0; i < dh; i++) out[(size_t)r * ldo + i] = (float)acc[i] * osc[r];
+    }
+#endif
+}
+
+typedef void (*attn8_fn)(const int8_t *, const float *, const int8_t *, int, const float *, const int32_t *,
+                         const int8_t *, const float *, int, const int *, const int *, const float *const *, float *,
+                         uint8_t *, float *, int);
+#define ATTN8_INST(R, NV) \
+    static void attn8_##R##_##NV(const int8_t *q8, const float *qsc, const int8_t *k8, int KS, const float *ksc, \
+                                 const int32_t *ksum, const int8_t *v8, const float *vsc, int n8, const int *va, \
+                                 const int *vb, const float *const *b, float *sc, uint8_t *p8, float *o, int ldo) { \
+        attn8_blk(R, NV, q8, qsc, k8, KS, ksc, ksum, v8, vsc, n8, va, vb, b, sc, p8, o, ldo); }
+ATTN8_INST(1, 2) ATTN8_INST(2, 2) ATTN8_INST(3, 2) ATTN8_INST(4, 2) ATTN8_INST(5, 2) ATTN8_INST(6, 2)
+ATTN8_INST(1, 3) ATTN8_INST(2, 3) ATTN8_INST(3, 3) ATTN8_INST(4, 3)
+ATTN8_INST(1, 4) ATTN8_INST(2, 4) ATTN8_INST(3, 4)
+static const attn8_fn ATTN8[5][7] = {
+    {0}, {0},
+    {0, attn8_1_2, attn8_2_2, attn8_3_2, attn8_4_2, attn8_5_2, attn8_6_2},
+    {0, attn8_1_3, attn8_2_3, attn8_3_3, attn8_4_3, 0, 0},
+    {0, attn8_1_4, attn8_2_4, attn8_3_4, 0, 0, 0},
+};
+static const int ATTN8_RMAX[5] = {0, 0, 6, 4, 3};
+
 static void ln_rows(const float *X, int ldx, float *Y, int ldy, int rows, int n, const float *g, const float *b) {
     for (int r = 0; r < rows; r++) {
         const float *x = X + (size_t)r * ldx;
@@ -703,6 +892,7 @@ typedef struct {
     float *P, *X, *N, *H, *O, *A;                    /* [rows][wide] */
     int wide;
     float *sc, *qs, *btmp, *col, *coly;
+    uint8_t *p8;                                       /* int8 attention's probabilities [6][capK8 + 32] */
     int *seg;                                          /* per channel: rows in this stage */
     long *tt;                                          /* per row: frame index */
     int *cc;                                           /* per row: channel */
@@ -724,19 +914,20 @@ static int work_init(work *w, const dcws_model *m, int nch) {
     w->sc = malloc((size_t)6 * (m->rK.cap + 32) * sizeof(float));
     w->qs = malloc((size_t)6 * m->d * sizeof(float));
     w->btmp = malloc((size_t)6 * (m->rK.cap + 32) * sizeof(float));
+    w->p8 = malloc((size_t)6 * (m->rK8.cap + 32));
     int kc = m->c1x.k > m->c2x.k ? m->c1x.k : m->c2x.k, nc = m->c1x.np > m->c2x.np ? m->c1x.np : m->c2x.np;
     w->col = malloc((size_t)(MAXP + 8) * kc * sizeof(float));
     w->coly = malloc((size_t)(MAXP + 8) * nc * sizeof(float));
     w->seg = malloc((size_t)nch * sizeof(int));
     w->tt = malloc((size_t)w->rows_max * sizeof(long));
     w->cc = malloc((size_t)w->rows_max * sizeof(int));
-    return w->P && w->X && w->N && w->H && w->O && w->A && w->sc && w->qs && w->btmp && w->col && w->coly &&
+    return w->P && w->X && w->N && w->H && w->O && w->A && w->sc && w->qs && w->btmp && w->p8 && w->col && w->coly &&
            w->seg && w->tt && w->cc;
 }
 
 static void work_free(work *w) {
     free(w->P); free(w->X); free(w->N); free(w->H); free(w->O); free(w->A); free(w->sc); free(w->qs);
-    free(w->btmp); free(w->col); free(w->coly); free(w->seg); free(w->tt); free(w->cc);
+    free(w->btmp); free(w->p8); free(w->col); free(w->coly); free(w->seg); free(w->tt); free(w->cc);
     memset(w, 0, sizeof *w);
 }
 
@@ -915,9 +1106,84 @@ static void ffn_half_rows(const dcws_model *m, work *w, float *X, int rows, cons
     }
 }
 
+/* int8 attention: frame t's key and value (this layer's qkv row) into the int8 rings, both copies */
+static void kv8_write(const dcws_model *m, layer_s *s, long t, const float *k, const float *v) {
+    const int H = m->heads, dh = m->d / H, G4 = dh / 4, K8 = (int)m->rK8.cap, KS = 2 * K8 + 16;
+    const int slot = (int)rmod(m->rK8, t);
+    int8_t kq[32], vq[32];
+    for (int h = 0; h < H; h++) {
+        const float sk = quant127(k + h * dh, dh, kq), sv = quant127(v + h * dh, dh, vq);
+        int32_t sum = 0;
+        for (int i = 0; i < dh; i++) sum += kq[i];
+        for (int c = 0; c < 2; c++) {
+            const int sl = slot + c * K8;
+            for (int i = 0; i < dh; i++) {
+                s->k8[((size_t)(h * G4 + i / 4) * KS + sl) * 4 + (i & 3)] = kq[i];
+                s->v8[((size_t)(h * (KS / 4) + sl / 4) * dh + i) * 4 + (sl & 3)] = vq[i];
+            }
+            s->ksc[(size_t)h * KS + sl] = sk;
+            s->ksum[(size_t)h * KS + sl] = sum;
+            s->vsc[(size_t)h * KS + sl] = sv;
+        }
+    }
+}
+
+/* the int8 attention of frames t0 .. t0 + cnt - 1 (attention_frames' blocks; windows widened to whole groups) */
+static void attention_frames8(const dcws_model *m, const layer_w *L, layer_s *s, long t0, long cnt, float *att, int ld,
+                              work *w) {
+    const int d = m->d, H = m->heads, dh = d / H, NV = dh / 8, G4 = dh / 4, K = (int)m->rK.cap;
+    const int K8 = (int)m->rK8.cap, KS = 2 * K8 + 16, Rm = ATTN8_RMAX[NV];
+    const float scale = 1.f / sqrtf((float)dh);
+    const int bias_inplace = m->rel_max >= L->left && m->rel_max >= L->right;
+    int8_t q8[6 * 32];
+    float qsc[6];
+    for (long tb = t0; tb < t0 + cnt; tb += Rm) {
+        const int Rb = (int)(t0 + cnt - tb < Rm ? t0 + cnt - tb : Rm);
+        long lo[6], hi[6];
+        for (int r = 0; r < Rb; r++) {
+            const long t = tb + r;
+            lo[r] = t - L->left > 0 ? t - L->left : 0;
+            hi[r] = t + L->right < s->nA - 1 ? t + L->right : s->nA - 1;
+        }
+        int base = (int)rmod(m->rK8, lo[0]);
+        const int off = base & 3;
+        base -= off;
+        const long LO = lo[0] - off, HI = hi[Rb - 1];
+        const int n8 = (int)((HI - LO + 1 + 7) & ~7L);
+        int va[6], vb[6];
+        for (int r = 0; r < Rb; r++) { va[r] = (int)(lo[r] - LO); vb[r] = (int)(hi[r] - LO + 1); }
+        for (int h = 0; h < H; h++) {
+            const float *rel = L->rel + h * (2 * m->rel_max + 1) + m->rel_max;
+            const float *brow[6];
+            for (int r = 0; r < Rb; r++) {
+                const long t = tb + r;
+                const float *q = RG(s->q, m->rS, d, t) + h * dh;
+                qsc[r] = quant127(q, dh, q8 + r * dh) * scale;
+                for (int i = 0; i < dh; i++) q8[r * dh + i] = (int8_t)(q8[r * dh + i] + Q8_OFFSET);
+                if (bias_inplace) {
+                    brow[r] = rel + (LO - t);                  /* brow[r][j] = rel[(LO + j) - t] */
+                } else {
+                    float *bt = w->btmp + (size_t)r * (K + 32);
+                    for (int j = va[r]; j < vb[r]; j++) {
+                        long o = LO + j - t;
+                        o = o > m->rel_max ? m->rel_max : o < -m->rel_max ? -m->rel_max : o;
+                        bt[j] = rel[o];
+                    }
+                    brow[r] = bt;
+                }
+            }
+            const size_t hk = (size_t)h * KS + base;
+            ATTN8[NV][Rb](q8, qsc, s->k8 + ((size_t)h * G4 * KS + base) * 4, KS, s->ksc + hk, s->ksum + hk,
+                          s->v8 + ((size_t)h * (KS / 4) + base / 4) * dh * 4, s->vsc + hk, n8, va, vb, brow, w->sc,
+                          w->p8, att + (tb - t0) * (long)ld + h * dh, ld);
+        }
+    }
+}
+
 /* attention of frames t0 .. t0 + cnt - 1 of one channel's layer -> rows of att (stride ld) */
 static void attention_frames(const dcws_model *m, const layer_w *L, layer_s *s, long t0, long cnt, float *att, int ld,
                              work *w) {
+    if (s->k8) { attention_frames8(m, L, s, t0, cnt, att, ld, w); return; }
     const int d = m->d, dh = d / m->heads, K = (int)m->rK.cap;
     const float scale = 1.f / sqrtf((float)dh);
 #if ISA_V8
@@ -1058,11 +1324,12 @@ static int pass(dcws_chan **ch, int n, work *w) {
                     const float *qkv = w->H + (size_t)(r + i) * ld;
                     memcpy(RG(s->x1, m->rS, d, t), w->A + (size_t)(r + i) * ld, d * sizeof(float));
                     memcpy(RG(s->q, m->rS, d, t), qkv, d * sizeof(float));
+                    if (s->k8) { kv8_write(m, s, t, qkv + d, qkv + 2 * d); continue; }
                     idx[i] = (int)rmod(m->rK, t);
                     memcpy(s->v + (size_t)idx[i] * d, qkv + 2 * d, d * sizeof(float));
                 }
                 /* keys transposed: per dimension a run of the segment's frames (contiguous but for one wrap) */
-                for (int i2 = 0; i2 < d; i2++) {
+                for (int i2 = 0; !s->k8 && i2 < d; i2++) {
                     float *row = s->kT + (size_t)i2 * 2 * K;
                     const float *src = w->H + (size_t)r * ld + d + i2;
                     for (int i = 0; i < cnt; i++, src += ld) row[idx[i]] = row[idx[i] + K] = *src;
@@ -1297,6 +1564,16 @@ DCWS_API int dcws_set_int8(dcws_model *m, int on) {
 
 DCWS_API int dcws_int8_fast(void) { return Q8_FAST; }
 
+/* int8 attention products (subnoise/quant.attn_int8) on (1) or off (0) for channels opened FROM NOW ON (a channel keeps
+ * the mode it was opened with: its key / value rings are int8 or float). Independent of dcws_set_int8. Head widths
+ * 16, 24 or 32 only. 0 ok, -3 not supported for this model's head width. */
+DCWS_API int dcws_set_attn8(dcws_model *m, int on) {
+    const int dh = m->d / m->heads;
+    if (on && (dh % 8 || dh < 16 || dh > 32)) return -3;
+    m->attn8 = on ? 1 : 0;
+    return 0;
+}
+
 DCWS_API dcws_model *dcws_load(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -1410,6 +1687,7 @@ DCWS_API dcws_model *dcws_load(const char *path) {
     int big = m->right > 2 * (m->k / 2) ? m->right : 2 * (m->k / 2);
     /* the producer may lead by right + 2 MAXP within a pass; an attention block reads up to 6 + 15 keys more */
     m->rK = mkring((uint32_t)(m->left + m->right + 2 * MAXP + 4 + 22));
+    m->rK8 = mkring((m->rK.cap + 7) & ~7u);
     m->rS = mkring((uint32_t)(big + 2 * MAXP + 4));
     m->rM = mkring((uint32_t)(m->normW + m->normWarm + CHUNK + 8));
     m->rI = mkring((uint32_t)(m->normWarm + CHUNK + 2 * MAXP + 16));
@@ -1425,7 +1703,9 @@ DCWS_API void dcws_info(const dcws_model *m, int *out) {
 
 /* bytes of state per channel */
 DCWS_API long dcws_state_bytes(const dcws_model *m) {
-    long per_layer = (long)m->rK.cap * 3 * m->d + (long)m->rS.cap * 4 * m->d, mr = 0;
+    const long KS = 2 * (long)m->rK8.cap + 16;
+    const long kv = m->attn8 ? (2 * KS * m->d + 12 * KS * m->heads + 3) / 4 : (long)m->rK.cap * 3 * m->d;
+    long per_layer = kv + (long)m->rS.cap * 4 * m->d, mr = 0;   /* (in floats) */
     for (int l = 0; l < m->layers; l++) mr += m->L[l].rate == 2 ? (long)m->rX.cap * 2 * m->d : 0;
     return 4 * (per_layer * m->layers + mr + (long)m->rM.cap * m->nf + (long)m->rI.cap * m->in_ch * m->nf +
                 (long)m->rC1.cap * m->c1 * m->f1);
@@ -1445,8 +1725,17 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
     c->c1 = calloc((size_t)m->rC1.cap * m->c1 * m->f1, sizeof(float));
     c->S = calloc(m->layers, sizeof(layer_s));
     for (int l = 0; c->S && l < m->layers; l++) {
-        c->S[l].kT = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
-        c->S[l].v = calloc((size_t)m->rK.cap * m->d + 32, sizeof(float));
+        if (m->attn8) {
+            const size_t KS = 2 * (size_t)m->rK8.cap + 16;
+            c->S[l].k8 = calloc(KS * m->d + 64, 1);
+            c->S[l].v8 = calloc(KS * m->d + 64, 1);
+            c->S[l].ksc = calloc(KS * m->heads + 16, sizeof(float));
+            c->S[l].vsc = calloc(KS * m->heads + 16, sizeof(float));
+            c->S[l].ksum = calloc(KS * m->heads + 16, sizeof(int32_t));
+        } else {
+            c->S[l].kT = calloc((size_t)m->rK.cap * 2 * m->d + 32, sizeof(float));
+            c->S[l].v = calloc((size_t)m->rK.cap * m->d + 32, sizeof(float));
+        }
         c->S[l].x1 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
         c->S[l].q = calloc((size_t)m->rS.cap * m->d, sizeof(float));
         c->S[l].x2 = calloc((size_t)m->rS.cap * m->d, sizeof(float));
@@ -1458,7 +1747,8 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
     }
     int ok = c->mag && c->sorted && c->in && c->c1 && c->S;
     for (int l = 0; ok && l < m->layers; l++)
-        ok = c->S[l].kT && c->S[l].v && c->S[l].x1 && c->S[l].q && c->S[l].x2 && c->S[l].g &&
+        ok = (m->attn8 ? c->S[l].k8 && c->S[l].v8 && c->S[l].ksc && c->S[l].vsc && c->S[l].ksum
+                       : c->S[l].kT && c->S[l].v) && c->S[l].x1 && c->S[l].q && c->S[l].x2 && c->S[l].g &&
              (m->L[l].rate == 1 || (c->S[l].xf && c->S[l].z));
     if (!ok) { dcws_close(c); return NULL; }
     return c;
@@ -1467,7 +1757,8 @@ DCWS_API dcws_chan *dcws_open(const dcws_model *m, int mag_input) {
 DCWS_API void dcws_close(dcws_chan *c) {
     if (!c) return;
     for (int l = 0; c->S && l < c->m->layers; l++) {
-        free(c->S[l].kT); free(c->S[l].v); free(c->S[l].x1); free(c->S[l].q); free(c->S[l].x2); free(c->S[l].g);
+        free(c->S[l].kT); free(c->S[l].v); free(c->S[l].x1);
+        free(c->S[l].k8); free(c->S[l].v8); free(c->S[l].ksc); free(c->S[l].vsc); free(c->S[l].ksum); free(c->S[l].q); free(c->S[l].x2); free(c->S[l].g);
         free(c->S[l].xf); free(c->S[l].z);
     }
     free(c->S); free(c->mag); free(c->sorted); free(c->in); free(c->c1);
