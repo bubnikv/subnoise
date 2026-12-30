@@ -92,7 +92,12 @@ Picked on validation by the two-seed mean, confirmed on test, trunc_join seeds 1
   False text (runs/falsetext/bias_op_*): plain 12 / 5 chars/h, biased 29 / 15 (exchange tokens 2.9 / 1.2 /h, 0 calls),
   biased + gate 0. The gate's CER cost in one-pass mode is not measured yet (windowed: +0.06 / +0.12).
 Consequences: clip-CER tables measure the weaker (windowed) decoder; one-pass should be the headline. Not yet in
-libdcwt / IonoSpotter and not yet on the contest replay (user decision pending).
+libdcwt / IonoSpotter and not yet on the contest replay.
+User decisions 30 Dec: (1) libdcwt gets the bias, default 0, on only after the contest replay; (2) bias and word gate
+are one package; (3) the bias is re-tuned per release model by the same pre-registered rule; (4) model adoption
+reads one-pass AND windowed CER with equal weight (not worse on either). Done: dcwt_set_bias (511bc19; argmax only,
+confidences / gate unbiased as in the stitcher). Queued behind the RC1 replay: runs/gate_op_cost.sh (one-pass gate
+cost, pre-registered amendment 30 Dec 06:30).
 
 **Evening 29 Dec (queue and replay).** RC1 second seed queued after RC1 (q7_m1b_rc1_s2, `--seed 2`; release = two
 seeds picked on validation). Blind replay set grown (runs/skimmer/s4_preregistered.txt): 13 more 29 Nov slices (65
