@@ -151,6 +151,10 @@ def main():
                                                                     "the transmission's start)")
     ap.add_argument("--unglue", action="store_true", help="also call-shaped pieces of glued tokens (see unglue)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--cache", default=None,
+                    help="directory of per-slice transmission caches (times, frequency, the STFT of each transmission): "
+                         "written on the first replay of a slice, read by later ones (detection, line refinement and "
+                         "rendering skipped; the decodes are identical). Not for decoders that read the audio.")
     a = ap.parse_args()
     global UNGLUE
     UNGLUE = a.unglue
@@ -194,11 +198,20 @@ def main():
                             extra += [(c_, rec["khz"] * 1e3, rec["t0"]) for c_ in unglue(tok, kn)]
                 spots[m] += extra
     t = time.time()
-    if not a.rescore:
+    cache_f = Path(a.cache) / f"{Path(a.piece).stem}_{a.t0:.0f}_{a.dur:.0f}.npz" if a.cache else None
+    cached = None
+    if not a.rescore and cache_f is not None and cache_f.exists():
+        with np.load(cache_f) as zc:
+            cached = (zc["meta"], zc["off"], zc["z"])
+        tx = [tuple(r[:3]) for r in cached[0]]
+        print(f"{len(tx)} transmissions in {a.dur:.0f} s (cache {cache_f})", flush=True)
+    elif not a.rescore:
         P = spectrogram(iq)
         tx = find_transmissions(P, rate)
         del P
         print(f"{len(tx)} transmissions in {a.dur:.0f} s ({time.time() - t:.0f} s)", flush=True)
+    to_cache = [] if (cache_f is not None and cached is None and not a.rescore) else None
+    if not a.rescore:
         full = {}
         specs = []
         for sp_ in a.models:
@@ -211,16 +224,26 @@ def main():
             else:
                 specs.append(sp_)
         decs = eo.load_models(specs) if specs else {}
+        if cached is not None and any(not getattr(d, "onepass", False) and not isinstance(d, Decoder)
+                                      for d in decs.values()):
+            raise SystemExit("--cache: a decoder here reads the audio, which the cache does not keep")
         os.makedirs(a.out, exist_ok=True)
     with open(Path(a.out) / ("decodes.jsonl" if not a.rescore else "rescore.tmp"), "w") as fo:
         for k, (t0, t1, f_off) in enumerate([] if a.rescore else tx):
-            a0, a1 = max(0, int((t0 - 1) * rate)), min(len(iq), int((t1 + 1) * rate))
-            seg = iq[a0:a1]
-            f_ref = refine(seg, rate, f_off, span=25.0)
-            x = render(seg, rate, f_ref)
-            z = stft_complex(dw.to_tile_rate(x, 8000, 700.0), WIDE)
+            if cached is not None:                  # meta rows: the record's t0, t1, kHz, audio samples
+                z, x, xlen = cached[2][cached[1][k]:cached[1][k + 1]], None, int(cached[0][k][3])
+                rec = {"t0": float(t0), "t1": float(t1), "khz": float(f_off), "hyp": {}}
+            else:
+                a0, a1 = max(0, int((t0 - 1) * rate)), min(len(iq), int((t1 + 1) * rate))
+                seg = iq[a0:a1]
+                f_ref = refine(seg, rate, f_off, span=25.0)
+                x = render(seg, rate, f_ref)
+                z = stft_complex(dw.to_tile_rate(x, 8000, 700.0), WIDE)
+                xlen = len(x)
+                rec = {"t0": T0 + a0 / rate, "t1": T0 + a1 / rate, "khz": (mt["center"] + f_ref) / 1e3, "hyp": {}}
+                if to_cache is not None:
+                    to_cache.append((rec["t0"], rec["t1"], rec["khz"], xlen, z))
             mag = np.abs(z).astype(np.float32)
-            rec = {"t0": T0 + a0 / rate, "t1": T0 + a1 / rate, "khz": (mt["center"] + f_ref) / 1e3, "hyp": {}}
             for m, (mod, beam) in full.items():
                 from subnoise.decode_beam import beam_search, greedy
                 from subnoise.eval.decoder import TileMaker
@@ -236,11 +259,11 @@ def main():
             for m, d in decs.items():
                 c = time.process_time()
                 if getattr(d, "onepass", False):        # one stream per transmission (libdcws + libdcwt)
-                    timed = [(len(x) / 8000, d.decode_many([mag])[0])]
+                    timed = [(xlen / 8000, d.decode_many([mag])[0])]
                 elif isinstance(d, Decoder):
                     timed = d.decode_timed(z if d.wants_complex else mag)
                 else:
-                    timed = [(len(x) / 8000, d.decode(x, 8000, 700.0))]
+                    timed = [(xlen / 8000, d.decode(x, 8000, 700.0))]
                 cpu[m] += time.process_time() - c
                 rec["hyp"][m] = "".join(tt for _, tt in timed)
                 for ts, tt in timed:
@@ -249,6 +272,12 @@ def main():
             if (k + 1) % 50 == 0:
                 fo.flush()
                 print(f"{k + 1} / {len(tx)} transmissions", flush=True)
+    if to_cache:                                    # written whole, then renamed: a cache is complete or absent
+        cache_f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_f.with_name(cache_f.name + f".tmp{os.getpid()}.npz")
+        np.savez(tmp, meta=np.array([c[:4] for c in to_cache], np.float64),
+                 off=np.cumsum([0] + [len(c[4]) for c in to_cache]), z=np.concatenate([c[4] for c in to_cache]))
+        os.replace(tmp, cache_f)
     # references: CW Skimmer on the same receiver, RBN on the band, IonoSpotter's own live spots
     lo_k, hi_k = (mt["center"] - 0.45 * rate) / 1e3, (mt["center"] + 0.45 * rate) / 1e3
     w0, w1 = T0 - 300, T0 + a.dur + 300

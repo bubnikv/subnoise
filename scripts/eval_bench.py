@@ -130,6 +130,8 @@ def main():
                     help="stitcher word gate: drop a word unless one of its characters reaches this posterior")
     ap.add_argument("--word-gate-ctx", type=float, default=0.0,
                     help="word gate: keep an unconfident word within this many seconds of a confident character")
+    ap.add_argument("--space-bias", type=float, default=0.0, help="decode-time calibration (StitchCfg space_bias)")
+    ap.add_argument("--blank-bias", type=float, default=0.0, help="decode-time calibration (StitchCfg blank_bias)")
     ap.add_argument("--kernel", action="store_true",
                     help="the model step in C (subnoise.eval.kernel_decoder; e04-shaped or stream-ready models)")
     ap.add_argument("--kernel-blob", default=None, help="a window-kernel blob (e04's) instead of --ckpt / --onnx")
@@ -153,12 +155,13 @@ def main():
     if a.kernel or a.kernel_blob:
         from subnoise.eval.kernel_decoder import KernelDecoder
         sc = StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s, word_gate=a.word_gate,
-                       word_gate_ctx_s=a.word_gate_ctx)
+                       word_gate_ctx_s=a.word_gate_ctx, space_bias=a.space_bias, blank_bias=a.blank_bias)
         dec = KernelDecoder(blob=a.kernel_blob, stitch=sc) if a.kernel_blob else KernelDecoder(load_model(a).eval(), stitch=sc)
     else:
         dec = Decoder(load_model(a), stitch=Stitch(*a.stitch) if a.splice else
                       StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s, word_gate=a.word_gate,
-                                word_gate_ctx_s=a.word_gate_ctx), stream=a.stream)
+                                word_gate_ctx_s=a.word_gate_ctx, space_bias=a.space_bias, blank_bias=a.blank_bias),
+                      stream=a.stream)
     dpool = None
     if a.decode_workers:
         global _DEC
