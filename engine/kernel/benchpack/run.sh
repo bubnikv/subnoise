@@ -12,7 +12,10 @@ CC=${CC:-$(command -v cc || command -v clang || command -v gcc)}
 T=$($CC -dumpmachine)
 case "$T" in
   x86_64*) ISA="-march=x86-64-v3"; ISA_NAME="AVX2+FMA"
-           grep -qw avx_vnni /proc/cpuinfo 2>/dev/null && { ISA="$ISA -mavxvnni"; ISA_NAME="AVX2+FMA+AVX-VNNI"; } ;;
+           if grep -qw avx_vnni /proc/cpuinfo 2>/dev/null; then ISA="$ISA -mavxvnni"; ISA_NAME="AVX2+FMA+AVX-VNNI"
+           elif grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null && grep -qw avx512vl /proc/cpuinfo 2>/dev/null; then
+             ISA="$ISA -mavx512f -mavx512vl -mavx512vnni -mprefer-vector-width=256"; ISA_NAME="AVX2+FMA+AVX-512 VNNI"
+           fi ;;
   aarch64*|arm64*) ISA="-march=armv8-a"; ISA_NAME="NEON (AArch64)"
            grep -qw asimddp /proc/cpuinfo 2>/dev/null && { ISA="-march=armv8.2-a+dotprod"; ISA_NAME="NEON (AArch64, dotprod)"; } ;;
   arm*hf*|armv7*) ISA="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard"; ISA_NAME="NEON (AArch32, VFPv4)" ;;

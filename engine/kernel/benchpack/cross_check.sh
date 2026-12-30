@@ -43,4 +43,39 @@ if grep -qw avx_vnni /proc/cpuinfo; then
     done
   done
 fi
+# AArch64 runtime dispatch (stream/dcws_dispatch.c, as libdcws.so on AArch64): both variants behind one entry point;
+# qemu -cpu cortex-a53 (no dotprod) must pick "neon", -cpu max "neon+dotprod"; float parity against the pack's
+# reference, int8 against the x86 int8 reference where it was written above
+if [ -f "$SRC/stream/dcws_dispatch.c" ]; then
+  cp "$SRC/stream/dcws_dispatch.c" "$SRC/stream/dcws_rename.h" "$TMP/"
+  D="-O3 -ffast-math -Wall -Wextra -Werror"
+  aarch64-linux-gnu-gcc $D -march=armv8.2-a+dotprod -DDCWS_VARIANT=dcws_dot_ -include "$TMP/dcws_rename.h" \
+      -c "$TMP/dcws.c" -o "$TMP/dot.o"
+  aarch64-linux-gnu-gcc $D -march=armv8-a -DDCWS_VARIANT=dcws_neon_ -include "$TMP/dcws_rename.h" \
+      -c "$TMP/dcws.c" -o "$TMP/neon.o"
+  aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -c "$TMP/dcws_dispatch.c" -o "$TMP/disp.o"
+  aarch64-linux-gnu-gcc $W -march=armv8-a -DDCWS_EXTERN -o "$TMP/a64disp" "$TMP/dcwsbench.c" "$TMP/disp.o" \
+      "$TMP/dot.o" "$TMP/neon.o" -lm
+  for cpu in cortex-a53 max; do
+    want=neon; [ $cpu = max ] && want=neon+dotprod
+    for m in $MODELS; do
+      for c in 1 16; do
+        r=$(qemu-aarch64 -cpu $cpu "$TMP/a64disp" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c \
+            --ref "$PACK/ref/$m.bin" 2>&1) || fail=1
+        isa=$(echo "$r" | sed -n 's/.*isa \([a-z0-9+]*\) .*/\1/p' | head -1)
+        [ "$isa" = $want ] || { fail=1; isa="$isa (WRONG, want $want)"; }
+        printf 'disp %-10s %-5s nch %-2s isa %s | %s\n' $cpu $m $c "$isa" "$(echo "$r" | grep -o 'parity.*' || echo "$r")"
+        if [ -f "$TMP/$m.q8.bin" ]; then
+          r=$(qemu-aarch64 -cpu $cpu "$TMP/a64disp" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c \
+              --int8 1 --ref "$TMP/$m.q8.bin" 2>&1) || true
+          q=$(echo "$r" | grep -o 'parity.*') || true
+          v=$(echo "$q" | awk '{d = $4 + 0; f = $9 + 0; print (d <= 0.05 && f <= 1.0) ? "PASS" : "FAIL"}')
+          [ "$v" = PASS ] || fail=1
+          printf 'disp %-10s %-5s nch %-2s int8 %s | %s -> %s\n' $cpu $m $c "$(echo "$r" | grep -o 'int8 matrix layers ([a-z C]*)')" \
+              "$(echo "$q" | sed "s/: [A-Z]*$//")" "$v"
+        fi
+      done
+    done
+  done
+fi
 [ $fail = 0 ] && echo "ARM parity: all PASS" || { echo "ARM parity: FAILURES"; exit 1; }

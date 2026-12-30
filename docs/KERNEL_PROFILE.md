@@ -123,10 +123,24 @@ products, depthwise convolution, front end and norms stay float. The PyTorch ref
 (`scripts/quant_ckpt.py` writes an emulating checkpoint for every evaluation script); kernel vs emulation agree to
 rounding ties (tests/test_kernel_stream.py::test_int8_matches_emulation).
 
-- **Fast only with an integer dot product:** x86 AVX-VNNI (`vpdpbusd`; a third runtime-dispatch variant, picked
-  where the CPU has it: Intel 12th gen / AMD Zen 4 and later) and ARMv8.2 dotprod (`sdot`; build with
-  `DCWS_ARM_DOTPROD=1` or `-march=armv8.2-a+dotprod`: Pi 5, Android phones since ~2018). Elsewhere (AVX2-only PCs,
-  Pi 4, AArch32, Red Pitaya) int8 runs in portable C, exact but ~2x slower than float: check `dcws_int8_fast()`.
+- **Fast only with an integer dot product** (picked at load; `dcws_int8_fast()` says which):
+  - x86 AVX-VNNI (`vpdpbusd`, VEX): Intel 12th gen and later (also Alder Lake-N: N100 / N300), AMD Zen 5;
+  - x86 AVX-512 VNNI + VL (the same instruction, EVEX at 256 bits; variant added 30 Dec, not yet run on such a CPU):
+    AMD Zen 4, Intel Ice Lake / Tiger Lake / Rocket Lake (10th-11th gen), Cascade Lake and later Xeons;
+  - ARMv8.2 dotprod (`sdot`): Cortex-A55 / A75 / A76 and later (Pi 5, most phones since ~2018, e.g. Exynos 1280 in
+    the Galaxy A25), chosen at load on AArch64 (`getauxval` HWCAP_ASIMDDP).
+  Elsewhere (Haswell-Comet Lake and Zen 1-3 PCs, Cortex-A53 / A72 / A73: Pi 3 / 4, older phones such as the Exynos 8895
+  Note 8, AArch32, Red Pitaya) int8 runs in portable C, exact but ~2x slower than float: use float there. An AVX2
+  int8 path without VNNI was considered and skipped: exact `vpmaddwd` needs as many instructions as float FMA.
+- **Where int8 stops (30 Dec, perf on an E-core, d96, random weights, loaded machine):** the int8 matrix multiply is
+  ~1.9x faster than float (hot loop all `vpdpbusd`, no spills), but it is only ~half of a float frame at 16 channels
+  (float: GEMM 48 %, attention 22 %, pass / SiLU / exp / norms ~19 %, copies 4 %), so the frame gains ~1.3x (Amdahl).
+  From 1 to 16 channels per call the GEMM samples do not grow, attention +57 %, `pass` +62 %, copies +44 %: each
+  channel's keys / values and histories (0.82 MB / channel) leave the cache between a stacked layer's GEMM and its
+  per-channel attention (16 channels = 13 MB vs the E-core cluster's 2 MB L2). Under load (3 other processes on the
+  same 4-core E cluster) more channels per call never paid off: float 1 / 4 / 16 channels 1.23-1.44 / 1.41-1.59 /
+  1.40-1.47, int8 0.88-0.91 / 1.03-1.07 / 1.11-1.14 ms per channel-second. So with int8, push few channels per
+  call; further gains need the float parts (int8 attention products: a model-side change needing an accuracy check).
 - **Exactness:** the integer cores agree exactly with each other (VNNI = portable C on the same floats); across
   ISAs the ~1e-6 float differences elsewhere occasionally move an activation across a rounding boundary (random d96
   weights: max |Δ log-prob| 0.016, top class 0.5-0.7 % of frames; `cross_check.sh` uses 0.05 / 1 % for int8).

@@ -12,7 +12,27 @@
  * frames whose most likely class differs; PASS within 0.02 and 0.1 %.
  */
 #define _GNU_SOURCE
+#ifdef DCWS_EXTERN      /* linked against the x86 / AArch64 dispatcher and its variants instead (the runtime ISA choice) */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct dcws_model dcws_model;
+typedef struct dcws_chan dcws_chan;
+dcws_model *dcws_load(const char *path);
+long dcws_state_bytes(const dcws_model *m);
+dcws_chan *dcws_open(const dcws_model *m, int mag_input);
+void dcws_close(dcws_chan *c);
+long dcws_push_multi(dcws_chan **ch, int n, const float *const *in, const long *frames, float **logp, float **key,
+                     const long *max_out, long *n_out);
+long dcws_flush_multi(dcws_chan **ch, int n, float **logp, float **key, const long *max_out, long *n_out);
+int dcws_set_int8(dcws_model *m, int on);
+int dcws_int8_fast(void);
+const char *dcws_isa(void);
+#else
 #include "dcws.c"
+#endif
 
 #include <time.h>
 #include <unistd.h>
@@ -105,6 +125,9 @@ int main(int argc, char **argv) {
     dcws_model *mod = dcws_load(blob);
     if (!mod) { fprintf(stderr, "cannot load %s\n", blob); return 1; }
     if (int8 && dcws_set_int8(mod, 1)) { fprintf(stderr, "dcws_set_int8 failed\n"); return 1; }
+#ifdef DCWS_EXTERN
+    printf("isa %s | ", dcws_isa());
+#endif
     if (int8) printf("int8 matrix layers (%s) | ", dcws_int8_fast() ? "fast" : "portable C");
     size_t tot = 0, *base = malloc(sizeof(size_t) * k.n);
     for (int i = 0; i < k.n; i++) { base[i] = tot; tot += (size_t)(k.T[i] - 1) / 2 + 1; }
