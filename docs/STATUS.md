@@ -80,6 +80,17 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**Synthetic weak-signal regression = blank over-confidence in slow fading (30 Dec 07:00; scripts/bench_groups.py,
+scripts/slowfade_errs.py).** Bench mean 10 % threshold vs e04: q7_m1b -1.14, pad6 -1.25, trunc -1.36, trunc_join
+-1.08, trunc_join s2 -0.38, RC1 -0.83 dB; teachers t256s -2.14, t256v2 -1.44. Paired per group against q7_m1b the
+loss sits in one group: fading_speed (flat 1 / 3 Hz and ITU poor at 12 WPM): trunc +0.06, trunc_join +0.84, s2
++2.96, RC1 +2.86; t256v2 vs t256s +6.52 dB (other groups within +-0.6). Every regressing model has --prosign-prob /
+--aux-join on top of trimming (q7_m1b_trunc without them is fine). At the top SNR (10 overs x 3 conditions) payload
+CER q7_m1b_trunc 1.5, trunc_join 2.8, s2 5.1, RC1 5.6, t256v2 9.3, t256s 1.3 %: whole characters dropped or replaced
+by a space inside a fade ("Y8EWJ" -> "Y EWJ", "W6P" -> "W P") -- the same interior deletions as trunc_join s2 on real
+clips. Decode bias (space -0.5 / blank -2 + gate) repairs most: s2 2.0, RC1 2.3, t256v2 2.9, trunc_join 1.5,
+q7_m1b 1.2 %. RC1 inherits it from teacher v2 through KD.
+
 **Decode-time calibration (29-30 Dec; runs/offair/bias_preregistered.txt).** Two decoder offsets added to the CTC
 scores before greedy reading: StitchCfg space_bias / blank_bias (eval options `spb=` / `blb=`; 0 = unchanged decode,
 5556/5556 test clips identical; the C-kernel one-pass path applies them too, = PyTorch one-pass on 150/150 clips).
