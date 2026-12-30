@@ -164,10 +164,10 @@ def main():
     torch.set_num_threads(a.threads)
     import decode_wav as dw
     import eval_offair as eo
-    from ok1hra_spots import IQ, LOGS, meta, read_spots, refine, render
+    from ok1hra_spots import find_piece, meta, refine, render, slice_references
     from subnoise.eval.decoder import WIDE, Decoder
     from subnoise.features import stft_complex
-    cf = IQ / a.piece
+    cf = find_piece(a.piece)
     mt = meta(Path(str(cf) + ".meta"))
     rate = mt["rate"]
     mm = np.memmap(cf, np.complex64, "r")
@@ -279,17 +279,15 @@ def main():
                  off=np.cumsum([0] + [len(c[4]) for c in to_cache]), z=np.concatenate([c[4] for c in to_cache]))
         os.replace(tmp, cache_f)
     # references: CW Skimmer on the same receiver, RBN on the band, IonoSpotter's own live spots
-    lo_k, hi_k = (mt["center"] - 0.45 * rate) / 1e3, (mt["center"] + 0.45 * rate) / 1e3
-    w0, w1 = T0 - 300, T0 + a.dur + 300
-    inband = lambda lst: [s for s in lst if lo_k <= s["khz"] <= hi_k]               # noqa: E731
-    skim = inband(read_spots(sorted(LOGS.glob("remote-*.log"))[0], w0, w1, "OK1HRA"))
-    rbn = inband(read_spots(sorted(LOGS.glob("rbn-*.log"))[0], w0, w1))
-    iono = inband(read_spots(sorted(LOGS.glob("local-*.log"))[0], T0, T0 + a.dur))
-    spots["ionospotter (live)"] = [(s["call"], s["khz"] * 1e3, s["t"]) for s in iono]
+    # (outside the feeds' days: the RBN archive, European spotters as the recall truth; see slice_references)
+    refs = slice_references(mt, T0, T0 + a.dur)
+    skim, rbn, iono = refs["skim"], refs["rbn"], refs["iono"]
+    if iono:
+        spots["ionospotter (live)"] = [(s["call"], s["khz"] * 1e3, s["t"]) for s in iono]
     ref = skim + rbn
     # calls anyone on RBN spotted within +-60 min on any band: an unconfirmed spot of such a call is plausible
     # (a real station nobody reported here and now); the rest of the unconfirmed are probably false
-    known = {s["call"] for s in read_spots(sorted(LOGS.glob("rbn-*.log"))[0], T0 - 3600, T0 + a.dur + 3600)}
+    known = refs["known"]
     skim_in = {(s["call"], round(s["khz"])) for s in skim if T0 <= s["t"] <= T0 + a.dur}
     from subnoise.eval.score import lev
     rows = []
@@ -338,8 +336,11 @@ def main():
         with open(Path(a.out) / f"spots_{m.replace(' ', '_')}.json", "w") as f:
             json.dump({"confirmed": conf, "bust": bust, "unconfirmed": [u for u in rest if u not in bust]}, f)
     lines = [f"# Blind skimmer replay: {a.piece}, {a.t0:.0f}-{a.t0 + a.dur:.0f} s ({len(tx)} transmissions)\n",
-             f"References: CW Skimmer on the same receiver ({len(skim)} spots in the window +-5 min, "
-             f"{len(skim_in)} distinct (call, kHz) in the slice), RBN ({len(rbn)}).\n",
+             (f"References: CW Skimmer on the same receiver ({len(skim)} spots in the window +-5 min, "
+              f"{len(skim_in)} distinct (call, kHz) in the slice), RBN ({len(rbn)}).\n" if refs["kind"] == "feeds" else
+              f"References (RBN archive; no same-receiver reference): European RBN spotters as the recall truth "
+              f"({len(skim)} spots in the window +-5 min, {len(skim_in)} distinct (call, kHz) in the slice), "
+              f"all RBN ({len(rbn)}). The 'CW Skimmer recall' column is recall of these.\n"),
              "| decoder | spots | confirmed | plausible (on RBN +-1 h) | busts | likely false | CW Skimmer recall | CPU s / audio s |",
              "|---|---|---|---|---|---|---|---|"]
     for m, n, c, b, u, fnd, cs, pl in rows:

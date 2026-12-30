@@ -27,6 +27,7 @@ import collections
 import glob
 import json
 import re
+import functools
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,6 +70,72 @@ def read_spots(path: Path, t0: float, t1: float, spotter_prefix: str | None = No
             out.append(dict(t=t, spotter=m.group(2), khz=float(m.group(3)), call=m.group(4), snr=int(m.group(5)),
                             wpm=int(m.group(6)), cq=m.group(7) == "CQ"))
     return out
+
+
+# The three telnet feeds (local / remote = CW Skimmer / rbn) cover 2026-11-23 22:21Z to 11-30 01:06Z only.
+FEEDS = (datetime(2026, 11, 23, 22, 21, 35, tzinfo=timezone.utc).timestamp(),
+         datetime(2026, 11, 30, 1, 6, tzinfo=timezone.utc).timestamp())
+RBN_ZIP = Path("/mnt/data/subnoise/rbn/zip")      # the public RBN archive, one zipped CSV per UTC day
+
+
+def find_piece(name: str) -> Path:
+    """An IQ piece by file name: the CQ WW set first, then every other OK1HRA iq-* set."""
+    if (IQ / (name + ".meta")).exists():
+        return IQ / name
+    hits = sorted(OK.glob(f"iq-*/{name}.meta"))
+    return hits[0].with_suffix("") if hits else IQ / name
+
+
+@functools.lru_cache(maxsize=8)
+def _rbn_day(day: str, lo: float, hi: float) -> tuple:
+    """CW spots of one RBN archive day (YYYYMMDD) between lo and hi kHz, as read_spots' dicts (+ the spotter's continent)."""
+    import io
+    import zipfile
+    rows = []
+    with zipfile.ZipFile(RBN_ZIP / f"{day}.zip") as z, z.open(z.namelist()[0]) as f:
+        for line in io.TextIOWrapper(f, errors="ignore"):
+            p = line.rstrip("\r\n").split(",")
+            if len(p) < 13 or p[12] != "CW":                 # the header, other modes
+                continue
+            try:
+                khz = float(p[3])
+            except ValueError:
+                continue
+            if not lo <= khz <= hi:
+                continue
+            t = datetime.strptime(p[10], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+            rows.append(dict(t=t, spotter=p[0], khz=khz, call=p[5], snr=int(p[9] or 0), wpm=int(p[11] or 0),
+                             cq=p[8] == "CQ", cont=p[2]))
+    return tuple(rows)
+
+
+def rbn_archive(t0: float, t1: float, lo: float, hi: float) -> list:
+    out, d = [], datetime.fromtimestamp(t0, timezone.utc).date()
+    while datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() <= t1:
+        out += [r for r in _rbn_day(d.strftime("%Y%m%d"), lo, hi) if t0 <= r["t"] <= t1]
+        d = d.fromordinal(d.toordinal() + 1)
+    return out
+
+
+def slice_references(mt: dict, T0: float, T1: float, pad: float = 300.0) -> dict:
+    """References for a replay slice [T0, T1] of a piece with meta mt, in the piece's band (centre +-0.45 rate):
+    skim (the recall truth), rbn, iono (IonoSpotter's live spots), known (calls on RBN +-1 h), kind.
+    Inside the telnet feeds' days: CW Skimmer on the same receiver (remote feed, OK1HRA spotters), the RBN feed and
+    IonoSpotter's local feed; known = the RBN feed on any band. Outside them (e.g. the October recordings): the RBN
+    archive, with European spotters' spots as the recall truth (no same-receiver reference), no IonoSpotter feed,
+    known = RBN in the band only."""
+    lo, hi = (mt["center"] - 0.45 * mt["rate"]) / 1e3, (mt["center"] + 0.45 * mt["rate"]) / 1e3
+    inband = lambda lst: [s for s in lst if lo <= s["khz"] <= hi]                  # noqa: E731
+    if FEEDS[0] <= T0 and T1 <= FEEDS[1]:
+        rbn_log = sorted(LOGS.glob("rbn-*.log"))[0]
+        return dict(kind="feeds",
+                    skim=inband(read_spots(sorted(LOGS.glob("remote-*.log"))[0], T0 - pad, T1 + pad, "OK1HRA")),
+                    rbn=inband(read_spots(rbn_log, T0 - pad, T1 + pad)),
+                    iono=inband(read_spots(sorted(LOGS.glob("local-*.log"))[0], T0, T1)),
+                    known={s["call"] for s in read_spots(rbn_log, T0 - 3600, T1 + 3600)})
+    rbn = rbn_archive(T0 - pad, T1 + pad, lo, hi)
+    return dict(kind="rbn-archive", skim=[r for r in rbn if r["cont"] == "EU"], rbn=rbn, iono=[],
+                known={r["call"] for r in rbn_archive(T0 - 3600, T1 + 3600, lo, hi)})
 
 
 def meta(path: Path) -> dict:

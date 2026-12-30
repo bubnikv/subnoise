@@ -35,17 +35,14 @@ CQ = Path("/mnt/data/subnoise/derived/cqww")
 
 
 def load_slice(d: Path):
-    from ok1hra_spots import IQ, LOGS, meta, read_spots
+    from ok1hra_spots import find_piece, meta, slice_references
     head = (d / "summary.md").read_text().splitlines()[0]
     m = re.search(r"replay: (\S+\.cf32), (\d+)-(\d+) s", head)
     piece, a, b = m.group(1), float(m.group(2)), float(m.group(3))
-    mt = meta(IQ / (piece + ".meta"))
+    mt = meta(Path(str(find_piece(piece)) + ".meta"))
     T0, T1 = mt["start"] + a, mt["start"] + b
-    lo, hi = (mt["center"] - 0.45 * mt["rate"]) / 1e3, (mt["center"] + 0.45 * mt["rate"]) / 1e3
-    inband = lambda lst: [s for s in lst if lo <= s["khz"] <= hi]                  # noqa: E731
-    skim = inband(read_spots(sorted(LOGS.glob("remote-*.log"))[0], T0 - 300, T1 + 300, "OK1HRA"))
-    rbn = inband(read_spots(sorted(LOGS.glob("rbn-*.log"))[0], T0 - 300, T1 + 300))
-    iono = inband(read_spots(sorted(LOGS.glob("local-*.log"))[0], T0, T1))
+    refs = slice_references(mt, T0, T1)       # outside the feeds' days: the RBN archive (European spotters = skim)
+    skim, rbn, iono = refs["skim"], refs["rbn"], refs["iono"]
     recs = [json.loads(l) for l in open(d / "decodes.jsonl")]
     return dict(name=d.name, piece=piece, T0=T0, T1=T1, skim=skim, ref=skim + rbn, recs=recs,
                 iono=[(s["call"], s["khz"] * 1e3, s["t"]) for s in iono])
