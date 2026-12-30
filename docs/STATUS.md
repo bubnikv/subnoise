@@ -80,6 +80,15 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**30 Dec morning setup.** Queued after RC1 seed 2: q7_m1b_tj_fast (trunc_join + --fast-prob 0.4, single change;
+decision runs/skimmer/fast_preregistered.txt: exact call readings vs tj_1p on 21 slices, CER / slow-speed guards).
+Replay transmission cache (skimmer_replay.py --cache, /mnt/data/subnoise/derived/replay_cache; identical decodes,
+~5x faster). runs/replay_waits.sh: teacher v1 on 4 report slices (GPU, after rc1_s2), trunc_join + bias + gate on 21
+(after the RC1 seed 2 replay), then tj_fast. Off-contest set o1 pre-registered (runs/skimmer/oct17_preregistered.txt:
+17 Oct, 20/30/40 m, 15 mechanical slices, RBN referee + audit) -- needs the download and RBN-only references in the
+replay. runs/pool_watch_n28.sh: 67 more CQ WW 28 Nov pieces into the distillation pool (teacher v1 posteriors).
+eval_bench --space-bias / --blank-bias.
+
 **Exact call readings on the contest replay (30 Dec; scripts/replay_reads.py, IonoSpotter's spot driver: an
 out-of-dictionary call needs >= 3 exact readings).** 21 blind slices, 2,397 CW Skimmer calls, one-pass C decoders vs
 e04 (windowed): mean exact readings per call e04 1.84, tj_1p 1.80, m1b_1p 1.81; busted (one-edit) readings 0.65 /
