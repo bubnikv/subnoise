@@ -80,6 +80,11 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**RC1 (q7_m1b_rc1, online KD from teacher v2) on clips (30 Dec 09:10): worse.** Test pad 1 label prosigns 4.37 % vs
+trunc_join s1 3.05 (+1.32 [+1.12, +1.54]) and s2 3.90 (+0.48 [+0.27, +0.68]); validation 5.84 vs 4.44 / 5.71 (+1.40;
+vs s2 +0.13 n.s.); synthetic bench -0.83 dB (slow-fading +2.86 dB). Consistent with teacher v2's blank over-confidence
+inherited through KD: RC1 is not a release candidate; a KD student needs teacher v1 or a fixed v2.
+
 **int8 accuracy at d128 (30 Dec; runs/offair/int8_d128, independent validation, pad 1, label-tuned, prosigns):**
 W8A8 (weights per channel, activations per frame) vs fp32: q7_t128s (d128 streaming) -0.03 [-0.11, +0.06], run16_real
 (d128 window) -0.01 [-0.06, +0.05], trunc_join (d96) +0.03 [-0.02, +0.09]: int8 is free at d128 too. (Both d128
