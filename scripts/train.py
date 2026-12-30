@@ -201,6 +201,10 @@ def main():
                     help="--teacher: weight of a key-down distillation term on the rows without key-down truth "
                          "(real and unlabeled windows): BCE of the key head to the teacher's key-down probability")
     ap.add_argument("--kd-temp", type=float, default=2.0, help="--teacher: softmax temperature")
+    ap.add_argument("--kd-skip-special", action="store_true",
+                    help="--teacher (online): no distillation on simulated rows with a run-together prosign (a join "
+                         "target 1) or a truncated first / last word (a truncation target 1): a teacher trained "
+                         "without them would contradict their labels; CTC and the heads still train there")
     ap.add_argument("--farnsworth-prob", type=float, default=0.0,
                     help="share of scenes whose target sends Farnsworth (fast characters, stretched gaps; the whole "
                          "transmission or a share of whole words)")
@@ -253,6 +257,8 @@ def main():
         sys.exit("--aux-join needs --prosign-prob and the auxiliary heads (--aux-key)")
     if args.trunc_rule and args.sim != "cpp":
         sys.exit("--trunc-rule / --trunc-prob: the C++ simulator only (--sim cpp)")
+    if args.kd_skip_special and not (args.teacher and (args.aux_trunc > 0 or args.aux_join > 0)):
+        sys.exit("--kd-skip-special needs an online --teacher and --aux-trunc or --aux-join (their targets mark the rows)")
     if args.aux_trunc > 0 and not (args.trunc_rule and use_aux):
         sys.exit("--aux-trunc needs --trunc-rule (or --trunc-prob) and the auxiliary heads (--aux-key)")
     cfg = ModelConfig(in_channels=args.n_ant * per, aux_heads=use_aux, input_norm=args.input_norm,
@@ -560,6 +566,14 @@ def main():
             if teacher is not None:
                 kd_rows = dense_kd_rows(lp, t_lp.transpose(0, 1), tau)
                 kd_on[:] = True
+                if args.kd_skip_special:   # rows whose labels the teacher never learned (NaN = no target there)
+                    sp = torch.zeros_like(kd_on)
+                    for j in ((6, 7) if args.aux_trunc > 0 else ()) + ((8,) if args.aux_join > 0 else ()):
+                        sp |= (torch.nan_to_num(batch[j].to(device, non_blocking=True), nan=0.0) > 0.5).any(1)
+                    kd_on &= ~sp
+                    if step < 3:
+                        print(f"kd-skip-special: step {step}: {int(sp.sum())} of {len(sp)} rows without distillation",
+                              flush=True)
             if cached is not None:      # the cached teacher: sparse top-k KL on every row
                 kd_rows = sparse_kd_rows(lp, cached[0].to(device, non_blocking=True),
                                          cached[1].to(device, non_blocking=True), tau)
@@ -569,7 +583,8 @@ def main():
                 kd_rows = kd_rows.clone()
                 kd_rows[a_:b_] = sparse_kd_rows(lp[:, a_:b_], p_idx, p_lp, tau)
                 kd_on[a_:b_] = True
-            loss_kd = kd_rows[kd_on].mean() * tau * tau
+            loss_kd = (kd_rows[kd_on].sum() / kd_on.sum().clamp(min=1) if args.kd_skip_special
+                       else kd_rows[kd_on].mean()) * tau * tau
             loss = loss + args.kd_weight * loss_kd
         if elem_ctc is not None:
             from subnoise.model import element_targets
