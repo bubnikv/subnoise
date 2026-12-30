@@ -80,6 +80,16 @@ So clip CER differences of ~0.5 point do not reach the skimmer's spots; the repl
 --sign X m1b_1p`) becomes a standard evaluation for M1 candidates, and M1 effort moves to the spot policy. The blind
 set is small (0.67 h, 46 discordant calls): it detects only large changes; more slices would sharpen it.
 
+**Exact call readings on the contest replay (30 Dec; scripts/replay_reads.py, IonoSpotter's spot driver: an
+out-of-dictionary call needs >= 3 exact readings).** 21 blind slices, 2,397 CW Skimmer calls, one-pass C decoders vs
+e04 (windowed): mean exact readings per call e04 1.84, tj_1p 1.80, m1b_1p 1.81; busted (one-edit) readings 0.65 /
+0.79 / 0.73. Paired: e04 has more exact readings on 254 calls, tj_1p on 170 (p 5e-5); >= 3 readings only e04 72 vs
+only tj_1p 45 (p 0.016); m1b_1p the same. The deficit sits at strong (CW Skimmer SNR >= 30 dB: 86 / 48, p 0.001) and
+fast (28-37 WPM) signals, not weak ones. Where e04 reads the call exactly and tj_1p does not: absent / other 161,
+one edit 126, glued to a neighbour (missing word space: "TESTHA7NK", "TUK9AA") 57, split 5. So on contest audio our
+models are slightly WORSE than e04 at exact calls despite 55 % lower clip CER: the clip sets do not represent fast
+strong contest keying. Unknown-list calls (308): same direction (42 / 23, p 0.025).
+
 **Synthetic weak-signal regression = blank over-confidence in slow fading (30 Dec 07:00; scripts/bench_groups.py,
 scripts/slowfade_errs.py).** Bench mean 10 % threshold vs e04: q7_m1b -1.14, pad6 -1.25, trunc -1.36, trunc_join
 -1.08, trunc_join s2 -0.38, RC1 -0.83 dB; teachers t256s -2.14, t256v2 -1.44. Paired per group against q7_m1b the
