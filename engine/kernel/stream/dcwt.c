@@ -10,6 +10,8 @@
  *  - word gate (0 = off): a word prints when one of its characters reaches word_gate (max dilated posterior over its
  *    span) or a confident character of any word ends within word_gate_ctx_s of its span; decided once the stream is
  *    past the word's end + context, or at flush.
+ *  - calibration (dcwt_set_bias; default 0 = off): space_bias / blank_bias are added to the space / blank
+ *    posteriors for the argmax only; the spans' confidences (the word gate, the events) stay unbiased.
  * Text delay: without the gate a character leaves when its span closes (one frame after its last frame + one frame
  * of look-ahead); with the gate when its word is decided.
  *
@@ -21,7 +23,8 @@
  *
  * API: dcwt_open(cfg) -> state (NULL: out of memory); dcwt_push(state, logp [n][42], key [n], n) and
  * dcwt_flush(state) return the number of bytes of new text (-1: out of memory), read by dcwt_text(state)
- * (NUL-terminated, valid until the next call); dcwt_close(state). One state per channel; no global state.
+ * (NUL-terminated, valid until the next call); dcwt_set_bias(state, space_bias, blank_bias) before the first push;
+ * dcwt_close(state). One state per channel; no global state.
  */
 #include <math.h>
 #include <stdlib.h>
@@ -53,6 +56,7 @@ typedef struct {
     long gap_frames, sil_frames, ctx;
     int gated;
     double lg;                   /* log(word_gate) */
+    double space_bias, blank_bias;   /* calibration of the argmax (0: off) */
     long t;                      /* frames decoded */
     float prev[NCLS], cur[NCLS], cur_k;
     int have_prev, have_cur;
@@ -242,7 +246,15 @@ static int frame(dcwt *s, const float *a, const float *b, const float *c, float 
     for (int j = 0; j < NCLS; j++) z += exp(d[j] - m);
     const double lz = m + log(z);
     int best = 0;
-    for (int j = 0; j < NCLS; j++) { d[j] -= lz; if (d[j] > d[best]) best = j; }
+    for (int j = 0; j < NCLS; j++) d[j] -= lz;
+    if (s->space_bias == 0.0 && s->blank_bias == 0.0) {
+        for (int j = 1; j < NCLS; j++) if (d[j] > d[best]) best = j;
+    } else {                                 /* calibrated read; d (the confidences) unbiased */
+        double r[NCLS];
+        memcpy(r, d, sizeof r);
+        r[SPACE] += s->space_bias; r[BLANK] += s->blank_bias;
+        for (int j = 1; j < NCLS; j++) if (r[j] > r[best]) best = j;
+    }
     const long t = s->t++;
     const int keyup = k < 0.f;               /* key-down probability sigmoid(k) < 0.5 */
     if (best == BLANK) {
@@ -294,6 +306,11 @@ DCWT_API dcwt *dcwt_open(int gap_rule, double word_gap_s, double silence_s, doub
     if (grow((void **)&s->buf, &s->capbuf, 256, 1)) { free(s); return NULL; }
     s->buf[0] = 0;
     return s;
+}
+
+/* the argmax calibration (StitchCfg space_bias / blank_bias): before the first push */
+DCWT_API void dcwt_set_bias(dcwt *s, double space_bias, double blank_bias) {
+    s->space_bias = space_bias; s->blank_bias = blank_bias;
 }
 
 DCWT_API void dcwt_close(dcwt *s) {

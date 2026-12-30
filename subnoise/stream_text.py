@@ -11,6 +11,8 @@ evaluation's stitcher decoding (subnoise.eval.stitch.PosteriorStitcher on one wi
 - word gate (0 = off): a word is printed when one of its characters reaches word_gate (its max dilated posterior over
   its span), or (word_gate_ctx_s > 0) a confident character of any word ends within word_gate_ctx_s of the word's
   span; a word is decided once the stream has passed its end + the context (or at flush).
+- calibration (space_bias / blank_bias, 0 = off; StitchCfg's): added to the space / blank posteriors for the argmax
+  only; the confidences (the word gate, the events) stay unbiased.
 Characters leave when their span closes (no gate) or when their word is decided (gate). The key and character
 gates
 of the stitcher are not implemented (unused by the M1 settings).
@@ -44,8 +46,13 @@ MAX_WORD = 64           # longer "words" are decided early (no space inserted)
 
 class StreamText:
     def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 1.2,
-                 word_gate: float = 0.0, word_gate_ctx_s: float = 0.0):
+                 word_gate: float = 0.0, word_gate_ctx_s: float = 0.0, space_bias: float = 0.0,
+                 blank_bias: float = 0.0):
         self.silence = gap_rule == "silence"
+        self.bias = None                 # calibration of the argmax only (StitchCfg space_bias / blank_bias)
+        if space_bias or blank_bias:
+            self.bias = np.zeros(NUM_CLASSES)
+            self.bias[SPACE_INDEX], self.bias[BLANK_INDEX] = space_bias, blank_bias
         self.gap_frames = math.ceil(word_gap_s * FPS - 1e-9) if math.isfinite(word_gap_s) else 1 << 30
         self.sil_frames = max(1, round(silence_s * FPS))
         self.lg = math.log(word_gate) if word_gate > 0 else None
@@ -115,7 +122,7 @@ class StreamText:
         d[BLANK_INDEX] = b[BLANK_INDEX]
         m = d.max()
         d = d - (m + math.log(np.exp(d - m).sum()))
-        s = int(d.argmax())
+        s = int(d.argmax() if self.bias is None else (d + self.bias).argmax())     # d (confidences) unbiased
         t = self.t
         self.t += 1
         keyup = k < 0.0                                         # key-down probability sigmoid(k) < 0.5
@@ -257,7 +264,8 @@ class CStreamText:
     _ev = None
 
     def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 1.2,
-                 word_gate: float = 0.0, word_gate_ctx_s: float = 0.0):
+                 word_gate: float = 0.0, word_gate_ctx_s: float = 0.0, space_bias: float = 0.0,
+                 blank_bias: float = 0.0):
         import ctypes
         from pathlib import Path
         if CStreamText._lib is None:
@@ -274,6 +282,8 @@ class CStreamText:
             lib.dcwt_text.restype = ctypes.c_char_p
             lib.dcwt_text.argtypes = [ctypes.c_void_p]
             lib.dcwt_close.argtypes = [ctypes.c_void_p]
+            if hasattr(lib, "dcwt_set_bias"):
+                lib.dcwt_set_bias.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
             CStreamText._ev = _event_type()
             lib.dcwt_events.restype = ctypes.POINTER(CStreamText._ev)
             lib.dcwt_events.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
@@ -285,6 +295,10 @@ class CStreamText:
                                      word_gate_ctx_s)
         if not self.s:
             raise MemoryError("dcwt_open")
+        if space_bias or blank_bias:
+            if not hasattr(self._lib, "dcwt_set_bias"):
+                raise RuntimeError("libdcwt predates dcwt_set_bias: rebuild (engine/kernel/stream/build.sh)")
+            self._lib.dcwt_set_bias(self.s, space_bias, blank_bias)
         self.events = []
 
     def _text(self, n: int) -> str:

@@ -9,7 +9,9 @@ from subnoise.stream_text import decode
 
 SETTINGS = [{}, dict(word_gate=0.5, word_gate_ctx_s=3.0), dict(gap_rule="silence", word_gate=0.5, word_gate_ctx_s=3.0),
             dict(gap_rule="silence", silence_s=0.25, word_gate=0.97, word_gate_ctx_s=0.5),
-            dict(word_gap_s=0.3, word_gate=0.97), dict(word_gap_s=float("inf"))]
+            dict(word_gap_s=0.3, word_gate=0.97), dict(word_gap_s=float("inf")),
+            dict(space_bias=-0.5, blank_bias=-2.0), dict(space_bias=-0.5, blank_bias=-1.0, word_gate=0.5, word_gate_ctx_s=3.0),
+            dict(gap_rule="silence", space_bias=0.5, blank_bias=-1.0, word_gate=0.5, word_gate_ctx_s=3.0)]
 
 
 def fake_stream(seed, n=1500):
