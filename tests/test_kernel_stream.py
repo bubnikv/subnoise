@@ -241,7 +241,9 @@ def test_int8_matches_emulation(tmp_path, lib):
     fast = k.set_int8(True)
     if lib == "opt":
         import os
-        assert fast == ("avx_vnni" in open("/proc/cpuinfo").read() and os.environ.get("DCWS_ISA") is None)
+        fl = next((ln.split() for ln in open("/proc/cpuinfo") if ln.startswith("flags")), [])
+        has = "avx_vnni" in fl or ("avx512_vnni" in fl and "avx512vl" in fl)    # AVX-VNNI or AVX-512 VNNI + VL
+        assert fast == (has and os.environ.get("DCWS_ISA") in (None, "vnni512"))
     x = np.abs(np.random.default_rng(3).normal(size=(2, 333, 3))).astype(np.float32)
     with torch.no_grad():
         lq = mq(torch.from_numpy(x)[None], return_aux=True)[0][0].numpy()

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the streaming kernel into engine/kernel/build/ (install by rename):
-#   libdcws.so          optimised: on x86-64 AVX2+FMA (+ AVX-VNNI where present: fast int8) or SSE2 picked at load
+#   libdcws.so          optimised: on x86-64 AVX2+FMA (+ AVX-VNNI or AVX-512 VNNI where present: fast int8) or SSE2 picked at load
 #                       (dcws_dispatch.c; DCWS_ISA=sse / avx2 forces), NEON on ARM (AArch64; AArch32 with VFPv4;
 #                       DCWS_ARM_DOTPROD=1: ARMv8.2 dotprod, fast int8, for Pi 5 / recent phones only)
 #   libdcws_sse.so      x86-64: the SSE2 variant alone
@@ -25,11 +25,13 @@ case "$($CC -dumpmachine)" in
     TMP=$(mktemp -d)
     $CC -O3 -march=x86-64-v3 -mavxvnni -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_vnni_ \
         -include "$HERE/dcws_rename.h" -c "$HERE/dcws.c" -o "$TMP/vnni.o"
+    $CC -O3 -march=x86-64-v3 -mavx512f -mavx512vl -mavx512vnni -mprefer-vector-width=256 -ffast-math -fPIC -Wall \
+        -Wextra -DDCWS_VARIANT=dcws_vnni512_ -include "$HERE/dcws_rename.h" -c "$HERE/dcws.c" -o "$TMP/vnni512.o"
     $CC -O3 -march=x86-64-v3 -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_avx2_ -include "$HERE/dcws_rename.h" \
         -c "$HERE/dcws.c" -o "$TMP/avx2.o"
     $CC -O3 -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_sse_ -include "$HERE/dcws_rename.h" \
         -c "$HERE/dcws.c" -o "$TMP/sse.o"
-    $CC -O2 $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws_dispatch.c" "$TMP/vnni.o" "$TMP/avx2.o" "$TMP/sse.o" -lm
+    $CC -O2 $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws_dispatch.c" "$TMP/vnni.o" "$TMP/vnni512.o" "$TMP/avx2.o" "$TMP/sse.o" -lm
     $CC -O3 -ffast-math $F -o "$OUT/libdcws_sse.so.tmp" "$HERE/dcws.c" -lm
     mv "$OUT/libdcws_sse.so.tmp" "$OUT/libdcws_sse.so"
     rm -r "$TMP" ;;

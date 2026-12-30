@@ -395,7 +395,7 @@ ROWS_FN(2, 2 * NEON_NV) ROWS_FN(1, 2 * NEON_NV)
  * (one frame's vector) quantised the same way when used, then an integer dot product and y = acc s_x s_w + b. The
  * reference is subnoise/quant.py (ModelConfig.fake_quant_act 8): the same rounding (to nearest, ties to even);
  * outputs agree to float rounding. Fast on AVX-VNNI (vpdpbusd: u8 x s8, the activations offset by 128 and the
- * column sums subtracted) and on ARMv8.2 dotprod (sdot, s8 x s8); portable C elsewhere (exact, not faster). */
+ * column sums subtracted; or its AVX-512 VNNI form) and on ARMv8.2 dotprod (sdot, s8 x s8); portable C elsewhere (exact, not faster). */
 static __thread int8_t *tls_q8;                        /* quantised rows [rows][kp] (+ 64 bytes slack) */
 static __thread float *tls_q8s;                        /* row scales */
 static __thread size_t tls_q8cap;
@@ -430,8 +430,15 @@ static int q8_rows(const float *X, int ldx, int rows, int k, int kp, int offset)
     return 0;
 }
 
-#if defined(__AVXVNNI__) && ISA_AVX2
+#if (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))) && ISA_AVX2
 #define Q8_OFFSET 128
+/* the same u8 x s8 dot product: VEX (AVX-VNNI: Intel 12th gen, Zen 5) or EVEX at 256 bits (AVX-512 VNNI + VL: Intel
+ * Cascade Lake / Ice Lake / Tiger Lake / Rocket Lake, AMD Zen 4) */
+#ifdef __AVXVNNI__
+#define Q8_DPBUSD _mm256_dpbusd_avx_epi32
+#else
+#define Q8_DPBUSD _mm256_dpbusd_epi32
+#endif
 /* R (1-6, a constant after inlining) rows x 16 columns from j0, named accumulators (GCC keeps an accumulator
  * array partly on the stack around vpdpbusd): per 4-k group two 32-byte weight loads, R x 2 vpdpbusd */
 INLINE void q8_mk_vnni(const int R, const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, int ldy, int j0) {
@@ -446,7 +453,7 @@ INLINE void q8_mk_vnni(const int R, const int8_t *Q, int kp, const lin *L, const
         int32_t v;
         __m256i x;
 #define Q8_ROW(n, qr, A0, A1) if (R > n) { memcpy(&v, (qr) + kk, 4); x = _mm256_set1_epi32(v); \
-        A0 = _mm256_dpbusd_avx_epi32(A0, x, w0); A1 = _mm256_dpbusd_avx_epi32(A1, x, w1); }
+        A0 = Q8_DPBUSD(A0, x, w0); A1 = Q8_DPBUSD(A1, x, w1); }
         Q8_ROW(0, q0, a00, a01) Q8_ROW(1, q1, a10, a11) Q8_ROW(2, q2, a20, a21)
         Q8_ROW(3, q3, a30, a31) Q8_ROW(4, q4, a40, a41) Q8_ROW(5, q5, a50, a51)
 #undef Q8_ROW

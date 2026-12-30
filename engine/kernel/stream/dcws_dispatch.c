@@ -1,8 +1,10 @@
-/* x86 runtime dispatch for the streaming kernel: one library for every x86-64 PC. dcws.c is compiled three times
- * into the same library: AVX2+FMA with AVX-VNNI (fast int8, dcws_set_int8: Intel 12th gen / Zen 4 and later), AVX2+FMA
+/* x86 runtime dispatch for the streaming kernel: one library for every x86-64 PC. dcws.c is compiled four times
+ * into the same library: AVX2+FMA with AVX-VNNI (fast int8, dcws_set_int8: Intel 12th gen, Zen 5 and later), AVX2+FMA
+ * with AVX-512 VNNI + VL at 256 bits (fast int8 on Cascade / Ice / Tiger / Rocket Lake, Zen 4), AVX2+FMA
  * (x86-64-v3, Haswell 2013 and later) and the x86-64 baseline (SSE2),
  * each with its public functions renamed (dcws_rename.h); the public dcws_* functions here forward to the variant
- * the CPU supports, chosen once at load. DCWS_ISA=sse / avx2 in the environment forces that variant (tests).
+ * the CPU supports, chosen once at load. DCWS_ISA=sse / avx2 / vnni / vnni512 in the environment forces that variant
+ * when the CPU has it (tests).
  * Results: AVX2 as libdcws.so built for x86-64-v3; SSE within float rounding of it (tests/test_kernel_stream.py).
  *
  *   cc -O3 -march=x86-64-v3 -ffast-math -fPIC -DDCWS_VARIANT=dcws_avx2_ -include dcws_rename.h -c dcws.c -o a.o
@@ -38,6 +40,7 @@ typedef struct dcws_chan dcws_chan;
     int P##set_int8(dcws_model *m, int on);                                                                         \
     int P##int8_fast(void);
 DCWS_DECL(dcws_vnni_)
+DCWS_DECL(dcws_vnni512_)
 DCWS_DECL(dcws_avx2_)
 DCWS_DECL(dcws_sse_)
 
@@ -67,6 +70,7 @@ typedef struct {
                        P##out_capacity, P##flush_capacity, P##push_multi, P##flush_multi, P##push_multi_aux,         \
                        P##flush_multi_aux, P##push, P##flush, P##set_int8, P##int8_fast}
 static const dcws_vt VT_VNNI = DCWS_VT(dcws_vnni_, "avx2+vnni");
+static const dcws_vt VT_VNNI512 = DCWS_VT(dcws_vnni512_, "avx2+avx512vnni");
 static const dcws_vt VT_AVX2 = DCWS_VT(dcws_avx2_, "avx2");
 static const dcws_vt VT_SSE = DCWS_VT(dcws_sse_, "sse");
 static const dcws_vt *vt = &VT_SSE;
@@ -75,9 +79,14 @@ __attribute__((constructor)) static void dcws_pick(void) {
     const char *f = getenv("DCWS_ISA");
     __builtin_cpu_init();
     const int avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    const int vnni = avx2 && __builtin_cpu_supports("avxvnni");
+    /* libgcc sets the AVX-512 features only when the OS saves the AVX-512 state (XCR0) */
+    const int vnni512 = avx2 && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vl");
     if (f && !strcmp(f, "sse")) vt = &VT_SSE;
     else if (f && !strcmp(f, "avx2") && avx2) vt = &VT_AVX2;
-    else if (avx2 && __builtin_cpu_supports("avxvnni")) vt = &VT_VNNI;
+    else if (f && !strcmp(f, "vnni512") && vnni512) vt = &VT_VNNI512;
+    else if (vnni) vt = &VT_VNNI;
+    else if (vnni512) vt = &VT_VNNI512;
     else if (avx2) vt = &VT_AVX2;
 }
 
