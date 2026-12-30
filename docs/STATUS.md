@@ -122,7 +122,10 @@ simulated rows; real rows always distilled).
   validation 4.75 % (s1 3.05 / 4.44, s2 3.90 / 5.71), fading_speed +2.68 dB. Five seeds of two recipes span 3.05-4.09 %
   on test: the recipe's seed range is ~1 point (windowed decode). trunc s2 (no prosign audio) is the last arm.
 - **The spread is mostly a windowed-decoding effect.** One-pass C (the live decoder), test s1 / s2: 2.69 / 2.79 %
-  (windowed 3.05 / 3.90); validation 3.78 / 4.43 (4.44 / 5.71). One-pass synthetic bench of all seeds: runs/eval/*_op.txt.
+  (windowed 3.05 / 3.90); validation 3.78 / 4.43 (4.44 / 5.71). One-pass synthetic bench (runs/eval/*_op.txt, vs
+  q7_m1b one-pass), fading_speed: trunc_join s1 -0.08, s2 +0.82, s3 -0.32, RC1 -0.06 dB (windowed: +0.84 / +2.96 /
+  +2.68 / +2.86); all three groups: +0.00 / +0.60 / -0.21 / -0.13. The slow-fading regression is a windowed-decoding
+  artefact (window edges); in the live decoder only seed 2 stays worse, by less.
 - Checkpoint selection is not the cause: last.pt (150k) vs best.pt (quick bench), test: trunc_join s2 +1.08, RC1 s1
   +0.21, RC1 s2 +0.15 (all worse); validation +0.48 / +0.21 n.s. / +0.02. EMA (tj_nojoin s1): ema.pt test 3.94 vs
   best.pt 4.09 (-0.16, significant), validation 5.35 vs 5.40 n.s. Late training drifts away from real air; averaging helps.
