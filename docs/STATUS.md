@@ -115,6 +115,33 @@ simulated rows; real rows always distilled).
 **RC1 contest replay:** better than q7_m1b on both pre-registered sets (8 slices 25 / 12 calls, p 0.047; 13 slices 31 /
 15, p 0.026; false spots -3 %).
 
+**30 Dec evening: join head not the cause; seed spread mostly windowed; 0.7 s word-gap rule; release decode.**
+- Join ablation (runs/offair/seedvar_preregistered.txt): prosign audio without the join head, two seeds: test 4.09 /
+  3.33 %, validation 5.40 / 4.61 %, fading_speed +1.38 / +1.38 dB vs q7_m1b. The pre-registered "join supported" needs
+  both within 0.3 points of each other and within +1.0 dB: **fails on both counts**. trunc_join s3: test 3.81 %,
+  validation 4.75 % (s1 3.05 / 4.44, s2 3.90 / 5.71), fading_speed +2.68 dB. Five seeds of two recipes span 3.05-4.09 %
+  on test: the recipe's seed range is ~1 point (windowed decode). trunc s2 (no prosign audio) is the last arm.
+- **The spread is mostly a windowed-decoding effect.** One-pass C (the live decoder), test s1 / s2: 2.69 / 2.79 %
+  (windowed 3.05 / 3.90); validation 3.78 / 4.43 (4.44 / 5.71). One-pass synthetic bench of all seeds: runs/eval/*_op.txt.
+- Checkpoint selection is not the cause: last.pt (150k) vs best.pt (quick bench), test: trunc_join s2 +1.08, RC1 s1
+  +0.21, RC1 s2 +0.15 (all worse); validation +0.48 / +0.21 n.s. / +0.02. EMA (tj_nojoin s1): ema.pt test 3.94 vs
+  best.pt 4.09 (-0.16, significant), validation 5.35 vs 5.40 n.s. Late training drifts away from real air; averaging helps.
+- **Word-gap rule (decode).** The 10 WPM floor is mostly the stitcher's 2.01 s blank rule (a slow digit plus its gap
+  trips it) and the 1.2 s silence threshold above the 10 WPM word gap (0.84 s). Silence rule at 0.7 s, 10 WPM +20 dB:
+  t256s 5.66 -> 0.00 %, q7_m1b 6.92 -> 1.32, trunc_join 8.56 -> 2.52, s2 12.8 -> 6.2 (the rest: real lost letters).
+  Whole bench (trunc_join): fading_speed -1.08 dB, speed -0.21, text_speed -0.20, others +-0.02. Real clips (one-pass
+  C, four models, test and validation): -0.03..-0.05 alone, never worse; with bias + gate RC1 test 2.43 %.
+  silence_s default 0.7; StitchCfg.RELEASE = silence 0.7 + bias -0.5 / -1 + word gate 0.5, ctx 3 (eval option
+  @release; libdcwt header documents it). The comparison default stays the blank rule (registry yardstick).
+- Bias + gate contest stage **passes**: 21 slices vs tj_1p 27 / 10 calls (p 0.008), false spots -5 %.
+- RC1 contest replay, 21 slices: vs q7_m1b 56 / 27 (p 0.002), vs trunc_join 65 / 27 (p 1e-4), false spots -3 / -10 %;
+  exact readings per CW Skimmer call 1.85 = e04 1.84 (193 / 175 calls, n.s.), busted 0.67 vs e04 0.65.
+- Queued (GPU, after trunc s2): q7_m1b_rc1t1 s1 / s2 = RC1 with teacher v1 + --kd-skip-special + EMA (pass bar
+  runs/offair/rc1t1_preregistered.txt). Off-contest o1 replay (pre-registered, 17 Oct 20 m, 5 x 300 s; RBN archive
+  references, ok1hra_spots.slice_references) runs on the CPU tonight. Note: by RBN density 17-18 Oct is a busy CW
+  weekend (EU spots per 30 min 13-16k on Sunday morning vs ~2k on Thursday 15 Oct), so o1 may not be "ordinary
+  traffic"; 15 Oct 20 m is in the KD pool ok1hra_unl_r, so it is not a clean alternative.
+
 **RC1 (q7_m1b_rc1, online KD from teacher v2) on clips (30 Dec 09:10): worse.** Test pad 1 label prosigns 4.37 % vs
 trunc_join s1 3.05 (+1.32 [+1.12, +1.54]) and s2 3.90 (+0.48 [+0.27, +0.68]); validation 5.84 vs 4.44 / 5.71 (+1.40;
 vs s2 +0.13 n.s.); synthetic bench -0.83 dB (slow-fading +2.86 dB). Consistent with teacher v2's blank over-confidence
