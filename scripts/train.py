@@ -67,6 +67,10 @@ def main():
     ap.add_argument("--init-from-onnx", default=None, help="start from deepcw model_narrow.onnx weights")
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "none"])
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--ema", type=float, default=0.0,
+                    help="> 0: also keep an exponential moving average of the weights with this decay per step (e.g. "
+                         "0.9998: a horizon of ~5k steps), saved as ema.pt next to last.pt at every evaluation (training "
+                         "itself unchanged; 0 = off, as before)")
     ap.add_argument("--no-compile", action="store_true", help="eager mode (torch.compile is the default)")
     ap.add_argument("--flex", action="store_true",
                     help="training step's attention through FlexAttention (band as a block mask, relative bias in "
@@ -308,6 +312,12 @@ def main():
     # fixed: batch x duration); evaluation runs `model` itself, whose window lengths vary. Both share the
     # parameters, and checkpoints save `model`'s state dict (no _orig_mod. prefix).
     train_fwd = model if args.no_compile or device != "cuda" else torch.compile(model, mode=args.compile_mode)
+    ema = None
+    if args.ema > 0:    # fp32 shadow of every floating-point tensor of the state dict (parameters and BatchNorm statistics)
+        sd = model.state_dict()
+        ema_keys = [k for k, v in sd.items() if v.is_floating_point()]
+        ema_src = [sd[k] for k in ema_keys]             # (state_dict tensors share the parameters' storage)
+        ema = [v.detach().float().clone() for v in ema_src]
     # flash attention first: with 4 heads of 16, PyTorch's default pick (memory-efficient) is 14 % slower
     attn_backends = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
     step = 0
@@ -623,6 +633,10 @@ def main():
         scaler.step(opt)
         scaler.update()
         step += 1
+        if ema is not None:     # decay warmed up (1 + s) / (10 + s): the average does not start pinned to the init
+            with torch.no_grad():
+                d = min(args.ema, (1 + step) / (10 + step))
+                torch._foreach_lerp_(ema, [v.float() if v.dtype != torch.float32 else v for v in ema_src], 1 - d)
         seen += feats.shape[0]
         # Running means of the logged losses stay on the device (no .item() per step: a host sync each step left
         # the GPU idle while the next batch was prepared, ~18 % at d64); read only when printed.
@@ -667,6 +681,11 @@ def main():
             ck = {"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "cfg": vars(cfg),
                   "quick": q}
             torch.save(ck, out / "last.pt")
+            if ema is not None:
+                esd = model.state_dict()
+                for k, v in zip(ema_keys, ema):
+                    esd[k] = v.to(esd[k].dtype).clone()
+                torch.save({**ck, "model": esd, "opt": None, "ema_decay": args.ema}, out / "ema.pt")
             if q["mean"] < best:
                 best = q["mean"]
                 torch.save(ck, out / "best.pt")

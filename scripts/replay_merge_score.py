@@ -32,7 +32,9 @@ S4 = ["20m_0630", "20m_1030", "20m_1230", "20m_1430", "40m_0130", "40m_0830", "4
 def merge(new, base, out, sl):
     b = [json.loads(l) for l in open(SK / f"{base}_{sl}" / "decodes.jsonl")]
     key = lambda r: (round(r["t0"], 3), round(r["t1"], 3), round(r["khz"], 3))       # noqa: E731
-    n = {key(r): r["hyp"] for r in map(json.loads, open(SK / f"{new}_{sl}" / "decodes.jsonl"))}
+    nl = [json.loads(l) for l in open(SK / f"{new}_{sl}" / "decodes.jsonl")]
+    n = {key(r): r["hyp"] for r in nl}     # (a key shared by two transmissions: detection is deterministic, both
+                                           # decodes are of the same audio, so either hypothesis is the same)
     miss = 0
     for r in b:
         h = n.get(key(r))
@@ -40,7 +42,7 @@ def merge(new, base, out, sl):
             miss += 1
             continue
         r["hyp"].update(h)
-    if miss or len(n) != len(b):
+    if miss or len(nl) != len(b):
         raise SystemExit(f"{sl}: {miss} unmatched of {len(b)} (new {len(n)}): not the same transmissions")
     d = SK / f"{out}_{sl}"
     d.mkdir(exist_ok=True)

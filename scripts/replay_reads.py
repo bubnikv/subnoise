@@ -36,6 +36,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="s3,s4", help="comma-separated slice sets (replay_merge_score's bases)")
     ap.add_argument("--models", nargs="+", required=True)
+    ap.add_argument("--slices", nargs="+", default=None, help="only these slices (e.g. 20m_0854 15m_1400)")
     a = ap.parse_args()
     import spot_policy as sp
     from replay_merge_score import REPORT, S4, TUNE
@@ -44,6 +45,8 @@ def main():
     dirs = []
     for b in a.base.split(","):
         names = S4 if (SK / f"{b}_{S4[0]}").is_dir() else TUNE + REPORT
+        if a.slices:
+            names = [n for n in a.slices if (SK / f"{b}_{n}").is_dir()]
         dirs += [SK / f"{b}_{sl}" for sl in names]
     reads = {m: {} for m in a.models}        # model -> truth key -> (exact, one-edit)
     info = {}                                # truth key -> CW Skimmer's (SNR dB, WPM) of one spot
