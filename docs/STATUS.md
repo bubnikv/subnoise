@@ -6,6 +6,32 @@ posteriors), **M2** DX / contest operator assist, **M3** annotation model (self-
 record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
 data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
 
+**31 Dec 2026 (newest; pre-registrations and verdicts in runs/offair/*_preregistered.txt, local).**
+- **Release candidate: RC1** (q7_m1b_rc1, online KD from teacher v2). rc1t1 (teacher v1 + --kd-skip-special + EMA)
+  passed bench and clips but failed the contest replay: only rc1t1 24 vs only RC1 61 calls (p = 7e-5).
+- **Lead: mr96** (d96, 4 layers at rates 1,2,2,1; cost = d96, int8 exact). Seed 1, one-pass release, validation
+  3.03 % vs d96 (same recipe) 3.52 / 3.63 % (both "worse", 101 / 107 clips against 49 / 45); test level (1.50 vs
+  1.54); int8 + int8 attention +0.03. Gain sits at 0-10 dB SNR and short clips (scripts/clip_diff.py,
+  runs/offair/mr96_clipdiff_*.txt). Seed 2 and the remaining criteria (bench, contest replay, cost) pending.
+  mr96 / d128 were trained on the rc1t1 recipe: compared against d96 rc1t1 seeds; the winner is retrained on RC1's.
+- **Replay call finding.** The detector loses ~0 % of CW Skimmer's contest calls (98.4 % within 150 Hz); the cap is
+  read counting: a runner's run is one detected transmission. **Timed counting adopted** (scripts/policy_timed.py:
+  reads dated by their character offset): contest recall e04 51 -> 84 %, rc1 52 -> 85 %, false / h +31 / +39 %;
+  off-contest (o1m + o2, 22 slices, RBN truth) rc1 27 -> 42 %, rc1 vs e04 36 vs 9 (p = 7e-5). Per band (contest) rc1
+  and e04 are level on 160-15 m.
+- **Synthetic band with known truth** (scripts/synth_band.py; 40 stations / 5 min, S1 20 m-like, S2 --lowband with
+  raw QRN crashes, crackle, close neighbours; /mnt/data/subnoise/derived/synthband). SNR500 at 50 % found: S1 e04
+  -4.1 / rc1 -4.3 dB; S2 e04 -2.5 / rc1 -3.7 dB (19 vs 0, p = 4e-6). Our lead is in harsh conditions.
+  Detector v2 (1 s cell means, frames median-normalised; --detector v2:2) +0.3-0.4 dB only: not adopted. Its noise
+  estimate is the bin's 20th percentile, so a weak line keyed > ~50 % of a slice raises its own floor.
+- **Repeat combining at the CTC posterior level: no gain** (scripts/combine.py, combine_preregistered.txt): peaky
+  posteriors give a repeat that is not read exactly P(contains call) ~ e^-10..-30; as a supplement to timed +0 / +1
+  stations. Contains-scoring must be word-bounded (' c '), or fragments outscore their call.
+- **Impulse front end (user):** a wideband impulse suppressor (SDRIAK ImpulseRepair) will run before the decoder,
+  maybe with a repaired-sample mask input; IonoSpotter has no blanker in its CW chain. Parked until the user says go.
+- Tests: tests/test_replay_policy.py (spots_of, timed reads, policy and rivals, detector v2, combiner scoring).
+- Pending data: o2b / o2d (40 m held-out nights) download; no off-contest 80 / 160 m exists on the server.
+
 **Caveat and per-recording check (27 Dec):** the evidence rests on few large recordings: test = kc2lrc (3,640
 clips), HDSDR 14046 kHz (1,855), forty.wav (61); the independent validation set is 91 % one recording (HDSDR
 7040 kHz, 1,741 of 1,915 clips) plus short websdr snippets. Padded, label-tuned, change against q7_m1b in points
