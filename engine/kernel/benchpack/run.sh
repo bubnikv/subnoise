@@ -59,21 +59,53 @@ for m in $MODELS; do
       if [ $b = dcwsbench ]; then   # int8 matrix layers (fast with AVX-VNNI / dotprod; speed only, no parity here)
         line=$(./$b models/$m.dcws mags.bin --nch $c --reps $REPS --int8 1 2>&1) || true
         printf '%s %s nch %s int8: %s\n' "$m" "$b" "$c" "$(echo "$line" | tr '\n' ' ')" | tee -a "$REP"
+        line=$(./$b models/$m.dcws mags.bin --nch $c --reps $REPS --int8 1 --attn8 1 2>&1) || true
+        printf '%s %s nch %s int8+attn8: %s\n' "$m" "$b" "$c" "$(echo "$line" | tr '\n' ' ')" | tee -a "$REP"
       fi
     done
   done
 done
-# all cores at once (a skimmer's load): one copy per CPU, d96, 16 channels per call; shared caches, memory
-# bandwidth and heat show as a higher per-copy CPU time than the single-copy figure above
+# e04 (DeepCW v2 narrow, the cost yardstick): its fused window kernel (SDRIAK's dcwn, C++), the same audio as
+# e04's stitcher windows (6 s windows every 3 s), one channel; parity against the reference machine
+CXX=${CXX:-$(command -v c++ || command -v clang++ || command -v g++ || true)}
+E04=0
+if [ -n "$CXX" ] && [ -f models/e04.fused ]; then
+  D=dcwn
+  case "$T" in
+    x86_64*) $CXX -O3 -mavx2 -mfma -c -o avx2.o $D/deepcw_narrow_kernel_avx2.cpp ;;
+    *) $CXX -O3 -c -o avx2.o $D/deepcw_narrow_kernel_avx2.cpp ;;
+  esac
+  $CXX -O3 -ffp-contract=off -c -o fused.o $D/deepcw_narrow_fused.cpp
+  $CXX -O3 -o e04bench -x c++ e04bench.c -x none avx2.o fused.o $D/dcwn_capi.cpp $D/skim_sha256.cpp \
+    $D/deepcw_narrow_kernel_generic.cpp $D/deepcw_narrow_kernel_sse.cpp $D/deepcw_narrow_kernel_neon.cpp -lm && E04=1
+  rm -f avx2.o fused.o
+fi
+if [ $E04 = 1 ]; then
+  echo "e04 build: $CXX -O3 (dcwn picks its SIMD at load)" | tee -a "$REP"
+  line=$(./e04bench models/e04.fused tiles.bin --reps $REPS --ref ref/e04.bin 2>&1) || fail=1
+  printf 'e04 e04bench nch 1: %s\n' "$(echo "$line" | tr '\n' ' ')" | tee -a "$REP"
+else
+  echo "e04: no C++ compiler (Termux: pkg install clang; Debian: sudo apt install g++): skipped" | tee -a "$REP"
+fi
+# all cores at once (a skimmer's load): one copy per CPU; d96 and mr96 at 16 channels per call, e04 per channel;
+# shared caches, memory bandwidth and heat show as a higher per-copy CPU time than the single-copy figures above
 N=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
-[ "${QUICK:-0}" = 1 ] || {
+allcores() {   # NAME COMMAND...
+  name=$1; shift
   i=0
-  while [ $i -lt "$N" ]; do ./dcwsbench models/d96.dcws mags.bin --nch 16 --reps 3 > par.$i.txt 2>&1 & i=$((i + 1)); done
+  while [ $i -lt "$N" ]; do "$@" > par.$i.txt 2>&1 & i=$((i + 1)); done
   wait
-  cat par.*.txt | awk -v n="$N" '{for (i = 1; i <= NF; i++) if ($i == "min") s += $(i + 1)} END {
-    printf "d96 all cores (%d copies at once, nch 16): mean cpu_ms_per_chs %.4f, channels_per_core %.0f, machine %.0f\n",
-           n, s / n, 1 / (s / n) * 1000, n * 1000 / (s / n)}' | tee -a "$REP"
+  cat par.*.txt | awk -v n="$N" -v m="$name" '{for (i = 1; i <= NF; i++) if ($i == "min") s += $(i + 1)} END {
+    printf "%s all cores (%d copies at once): mean cpu_ms_per_chs %.4f, channels_per_core %.0f, machine %.0f\n",
+           m, n, s / n, 1 / (s / n) * 1000, n * 1000 / (s / n)}' | tee -a "$REP"
   rm -f par.*.txt
+}
+[ "${QUICK:-0}" = 1 ] || {
+  allcores "d96 (nch 16)" ./dcwsbench models/d96.dcws mags.bin --nch 16 --reps 3
+  allcores "d96 int8+attn8 (nch 16)" ./dcwsbench models/d96.dcws mags.bin --nch 16 --reps 3 --int8 1 --attn8 1
+  [ -f models/mr96.dcws ] && allcores "mr96 (nch 16)" ./dcwsbench models/mr96.dcws mags.bin --nch 16 --reps 3
+  [ -f models/mr96.dcws ] && allcores "mr96 int8+attn8 (nch 16)" ./dcwsbench models/mr96.dcws mags.bin --nch 16 --reps 3 --int8 1 --attn8 1
+  [ $E04 = 1 ] && allcores "e04" ./e04bench models/e04.fused tiles.bin --reps 3
 }
 state after | tee -a "$REP"
 [ $fail = 0 ] && echo "all parity checks passed" | tee -a "$REP" || echo "SOME PARITY CHECKS FAILED" | tee -a "$REP"
