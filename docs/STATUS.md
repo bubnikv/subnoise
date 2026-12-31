@@ -115,6 +115,16 @@ simulated rows; real rows always distilled).
 **RC1 contest replay:** better than q7_m1b on both pre-registered sets (8 slices 25 / 12 calls, p 0.047; 13 slices 31 /
 15, p 0.026; false spots -3 %).
 
+**31 Dec morning: the seed spread comes with the truncation rule (slow-speed floor), not capacity, int8 or overfitting.**
+- Quick bench "12 WPM @+10 dB" (mean of the last 5 evals): 16 runs without --trunc-prob 1.4-4.0 % (q7_m1b s1 / s2
+  2.8 / 1.6); 16 runs with it 2.0-13.2 % (trunc s1 / s2 2.4 / 12.2, trunc_join s1 / s2 / s3 3.9 / 11.5 / 10.3, RC1
+  s1 / s2 13.2 / 4.7), teacher v2 (d256, trunc) 18.9 %. Bad seeds jump at 40-70k steps and stay. Training-distribution
+  CER is the same for all (24.6-25.3 %, loss 0.69-0.73, lr decayed to 2e-5): the seeds fit the training data alike and
+  differ where its labels are ambiguous (trunc rule: characters with < 2 dits of silence to the window edge unlabelled,
+  a speed-relative rule the net must infer at slow speed) -- underspecification; a 4x wider net has it too.
+- int8 (W8A8 + int8 attention, one-pass C, release) vs float on 6 seeds: test -0.03..+0.02 all n.s.; validation level
+  on 5, trunc_s2 +0.09 (13 clips). Seed-to-seed differences move ~180 of 1915 validation clips; int8 moves 8-14.
+
 **31 Dec night: seed spread is the base recipe's; one-pass shrinks it; rc1t1 s1 leads; o1 level.**
 - Base recipe seed 2 (q7_m1b_trunc_s2, no prosign audio, no join head), windowed: test 3.63 % vs s1 2.89 (+0.74),
   validation 5.26 vs 4.24 (+1.02), fading_speed +3.84 dB vs q7_m1b (s1 +0.06). Seed-spread item 4: neither the prosign
