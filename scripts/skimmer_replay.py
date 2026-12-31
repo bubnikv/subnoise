@@ -144,6 +144,19 @@ def unglue(tok: str, known):
     return out
 
 
+def posteriors(d, z, mag):
+    """Per-frame CTC log-probabilities [T, 42] of one transmission as decoder d sees it (--save-post): the one-pass
+    C kernel's stream, or (a window decoder, e04) the plain splice of L/G/S 1/2/3 windows."""
+    from subnoise.eval.decoder import Stitch, TileMaker, splice, tiles_for_over
+    if getattr(d, "onepass", False):
+        from subnoise.streaming import stream_features
+        f = stream_features(mag, TileMaker(mag, "running").running, d.fps)
+        lp, _ = d.k.run(np.ascontiguousarray(f.transpose(1, 0, 2)), block=64)
+        return np.asarray(lp, np.float32)
+    tiles, plan = tiles_for_over(z if d.wants_complex else mag, Stitch(), d.fps, d.norm, d.repr)
+    return splice(d._run(tiles), plan).astype(np.float32)
+
+
 def spots_of(text: str, f_hz: float, t_s: float, despace: bool = True):
     """Call-shaped tokens; despace: also runs of 3-8 single-character tokens joined (a slow or Farnsworth sender's
     'O K 1 A B C', as SDRIAK's call extractor's despace option), the longest valid join per run start."""
@@ -193,6 +206,9 @@ def main():
                                                         "over the mean noise; runs/offair/callfind_preregistered.txt)")
     ap.add_argument("--no-refs", action="store_true", help="no on-air references (a synthetic piece: --piece is a path "
                                                            "to a .cf32 with its .meta; scored by synth_band.py)")
+    ap.add_argument("--save-post", default="", help="comma-separated model names: also write their per-frame "
+                    "log-probabilities of every transmission to posts.npz in --out (fp16; repeat combining, "
+                    "runs/offair/combine_preregistered.txt)")
     ap.add_argument("--cache", default=None,
                     help="directory of per-slice transmission caches (times, frequency, the STFT of each transmission): "
                          "written on the first replay of a slice, read by later ones (detection, line refinement and "
@@ -275,6 +291,8 @@ def main():
                                       for d in decs.values()):
             raise SystemExit("--cache: a decoder here reads the audio, which the cache does not keep")
         os.makedirs(a.out, exist_ok=True)
+    save_post = [m for m in a.save_post.split(",") if m]
+    posts = {}
     with open(Path(a.out) / ("decodes.jsonl" if not a.rescore else "rescore.tmp"), "w") as fo:
         for k, (t0, t1, f_off) in enumerate([] if a.rescore else tx):
             if cached is not None:                  # meta rows: the record's t0, t1, kHz, audio samples
@@ -315,10 +333,16 @@ def main():
                 rec["hyp"][m] = "".join(tt for _, tt in timed)
                 for ts, tt in timed:
                     spots[m] += spots_of(tt, rec["khz"] * 1e3, rec["t0"] + ts)      # Hz, as the references
+                if m in save_post:
+                    posts[f"{m}__{k}"] = posteriors(d, z, mag).astype(np.float16)
             fo.write(json.dumps(rec) + "\n")
             if (k + 1) % 50 == 0:
                 fo.flush()
                 print(f"{k + 1} / {len(tx)} transmissions", flush=True)
+    if posts:                                       # written whole, then renamed
+        tmp = Path(a.out) / f"posts.tmp{os.getpid()}.npz"
+        np.savez(tmp, **posts)
+        os.replace(tmp, Path(a.out) / "posts.npz")
     if to_cache:                                    # written whole, then renamed: a cache is complete or absent
         cache_f.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_f.with_name(cache_f.name + f".tmp{os.getpid()}.npz")

@@ -146,16 +146,18 @@ def sign_p(a, b):
     return min(1.0, 2 * sum(comb(n, i) for i in range(k + 1)) / 2 ** n) if n else 1.0
 
 
-def policy_keys(recs, model):
+def policy_keys(recs, model, timed=False):
     """The replay's spot policy (spot_policy.Prepared): (call, kHz of the first spot) for calls spotted in >= 2
-    transmissions (start times >= 3 s apart) within +-1 kHz and not a one-edit variant of a call spotted more there."""
+    transmissions (start times >= 3 s apart) within +-1 kHz and not a one-edit variant of a call spotted more there.
+    timed: each read dated inside its transmission (policy_timed.spots_timed)."""
     from skimmer_replay import spots_of
     from spot_policy import one_edit
+    from policy_timed import spots_timed
     sp = []
     for r in recs:
         h = r["hyp"].get(model)
         if h:
-            sp += spots_of(h, r["khz"] * 1e3, r["t0"])
+            sp += spots_timed(h, r["khz"] * 1e3, r["t0"], r["t1"]) if timed else spots_of(h, r["khz"] * 1e3, r["t0"])
     times = collections.defaultdict(set)
     first = {}
     for c, f, t in sp:
