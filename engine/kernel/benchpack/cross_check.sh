@@ -28,6 +28,7 @@ done
 if grep -qw avx_vnni /proc/cpuinfo; then
   gcc -O3 -march=x86-64-v3 -mavxvnni -ffast-math -o "$TMP/x86q" "$TMP/dcwsbench.c" -lm
   aarch64-linux-gnu-gcc $W -march=armv8.2-a+dotprod -o "$TMP/a64dp" "$TMP/dcwsbench.c" -lm
+  aarch64-linux-gnu-gcc $W -march=armv8.2-a+dotprod+i8mm -o "$TMP/a64mm" "$TMP/dcwsbench.c" -lm
   for m in $MODELS; do
     "$TMP/x86q" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --int8 1 --write-ref "$TMP/$m.q8.bin" > /dev/null
     # int8 matrix layers and int8 attention (dcws_set_attn8): the x86 VNNI reference of both
@@ -52,6 +53,11 @@ if grep -qw avx_vnni /proc/cpuinfo; then
         v=$(echo "$r" | awk '{d = $4 + 0; f = $9 + 0; print (d <= 1e-3 && f <= 0.05) ? "PASS" : "FAIL"}')
         [ "$v" = PASS ] || fail=1
         printf '%-9s %-5s nch %-2s %s %s -> %s (vs ARM portable C)\n' a64dp $m $c $lab "$(echo "$r" | sed "s/: [A-Z]*$//")" "$v"
+        r=$(qemu-aarch64 -cpu max "$TMP/a64mm" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c $opt \
+            --ref "$TMP/$m.$suf.arm$c.bin" 2>&1 | grep -o 'parity.*') || true
+        v=$(echo "$r" | awk '{d = $4 + 0; f = $9 + 0; print (d <= 1e-3 && f <= 0.05) ? "PASS" : "FAIL"}')
+        [ "$v" = PASS ] || fail=1
+        printf '%-9s %-5s nch %-2s %s %s -> %s (vs ARM portable C)\n' a64mm $m $c $lab "$(echo "$r" | sed "s/: [A-Z]*$//")" "$v"
       done
     done
   done
@@ -64,13 +70,15 @@ if [ -f "$SRC/stream/dcws_dispatch.c" ]; then
   D="-O3 -ffast-math -Wall -Wextra -Werror"
   aarch64-linux-gnu-gcc $D -march=armv8.2-a+dotprod -DDCWS_VARIANT=dcws_dot_ -include "$TMP/dcws_rename.h" \
       -c "$TMP/dcws.c" -o "$TMP/dot.o"
+  aarch64-linux-gnu-gcc $D -march=armv8.2-a+dotprod+i8mm -DDCWS_VARIANT=dcws_mm_ -include "$TMP/dcws_rename.h" \
+      -c "$TMP/dcws.c" -o "$TMP/mm.o"
   aarch64-linux-gnu-gcc $D -march=armv8-a -DDCWS_VARIANT=dcws_neon_ -include "$TMP/dcws_rename.h" \
       -c "$TMP/dcws.c" -o "$TMP/neon.o"
   aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -c "$TMP/dcws_dispatch.c" -o "$TMP/disp.o"
   aarch64-linux-gnu-gcc $W -march=armv8-a -DDCWS_EXTERN -o "$TMP/a64disp" "$TMP/dcwsbench.c" "$TMP/disp.o" \
-      "$TMP/dot.o" "$TMP/neon.o" -lm
-  for cpu in cortex-a53 max; do
-    want=neon; [ $cpu = max ] && want=neon+dotprod
+      "$TMP/mm.o" "$TMP/dot.o" "$TMP/neon.o" -lm
+  for cpu in cortex-a53 neoverse-n1 max; do
+    want=neon; [ $cpu = neoverse-n1 ] && want=neon+dotprod; [ $cpu = max ] && want=neon+dotprod+i8mm
     for m in $MODELS; do
       for c in 1 16; do
         r=$(qemu-aarch64 -cpu $cpu "$TMP/a64disp" "$PACK/models/$m.dcws" "$PACK/mags.bin" --reps 1 --nch $c \

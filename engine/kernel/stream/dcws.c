@@ -493,6 +493,76 @@ static void q8_gemm_core(const int8_t *Q, int kp, int rows, const lin *L, const 
             tail[rows - r](Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
 }
 #define Q8_FAST 1
+#elif ISA_NEON && defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_DOTPROD)
+#define Q8_OFFSET 0
+/* ARMv8.6 i8mm (smmla: a 2 x 8 by 8 x 2 int8 block into 2 x 2 int32; Cortex-A510 / A710 / X2 and later, Neoverse
+ * V1 / N2): twice sdot's multiply-adds per instruction. Weights stay in the shared [kp/4][np][4] layout: two 4-k groups
+ * zipped by 32-bit lanes give a column pair's 8 k. 2 or 4 rows x 16 columns from j0; a k tail of 4 (kp % 8 == 4)
+ * multiplies the next 4 row bytes (the next row or the buffer's slack) by zero weights. Exact integer sums: the same
+ * output as the sdot and portable C cores. */
+INLINE void q8_mk_mmla(const int R, const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, int ldy,
+                       int j0) {
+    const int np = L->np;
+    const int8_t *w = L->wq + (size_t)j0 * 4;
+    int32x4_t a[2][8];                                 /* [row pair][column pair] = (r c, r c+1, r+1 c, r+1 c+1) */
+    for (int p = 0; p < R / 2; p++)
+        for (int v = 0; v < 8; v++) a[p][v] = vdupq_n_s32(0);
+    for (int kk = 0; kk < kp; kk += 8, w += (size_t)np * 8) {
+        const int full = kk + 4 < kp;
+        int8x16_t b[8];
+        for (int g = 0; g < 4; g++) {                  /* columns j0 + 4g .. +3: group kk and group kk + 4 */
+            const int32x4_t lo = vreinterpretq_s32_s8(vld1q_s8(w + 16 * g));
+            const int32x4_t hi = full ? vreinterpretq_s32_s8(vld1q_s8(w + (size_t)np * 4 + 16 * g)) : vdupq_n_s32(0);
+            b[2 * g] = vreinterpretq_s8_s32(vzip1q_s32(lo, hi));
+            b[2 * g + 1] = vreinterpretq_s8_s32(vzip2q_s32(lo, hi));
+        }
+        for (int p = 0; p < R / 2; p++) {
+            const int8x16_t x = vcombine_s8(vld1_s8(Q + (size_t)(2 * p) * kp + kk), vld1_s8(Q + (size_t)(2 * p + 1) * kp + kk));
+            for (int v = 0; v < 8; v++) a[p][v] = vmmlaq_s32(a[p][v], x, b[v]);
+        }
+    }
+    for (int g = 0; g < 4; g++) {
+        const int j = j0 + 4 * g;
+        const float32x4_t ws = vld1q_f32(L->ws + j), bb = vld1q_f32(L->b + j);
+        for (int p = 0; p < R / 2; p++) {
+            const int64x2_t c0 = vreinterpretq_s64_s32(a[p][2 * g]), c1 = vreinterpretq_s64_s32(a[p][2 * g + 1]);
+            const int32x4_t r0 = vreinterpretq_s32_s64(vzip1q_s64(c0, c1)), r1 = vreinterpretq_s32_s64(vzip2q_s64(c0, c1));
+            vst1q_f32(Y + (size_t)(2 * p) * ldy + j, vfmaq_f32(bb, vcvtq_f32_s32(r0), vmulq_n_f32(ws, sx[2 * p])));
+            vst1q_f32(Y + (size_t)(2 * p + 1) * ldy + j, vfmaq_f32(bb, vcvtq_f32_s32(r1), vmulq_n_f32(ws, sx[2 * p + 1])));
+        }
+    }
+}
+/* one leftover row: sdot (i8mm cores have dotprod) */
+INLINE void q8_mk_sdot1(const int8_t *Q, int kp, const lin *L, const float *sx, float *Y, int j0) {
+    const int np = L->np;
+    const int8_t *w = L->wq + (size_t)j0 * 4;
+    int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+    for (int kk = 0; kk < kp; kk += 4, w += (size_t)np * 4) {
+        int32_t xv;
+        memcpy(&xv, Q + kk, 4);
+        const int8x16_t x = vreinterpretq_s8_s32(vdupq_n_s32(xv));
+        a0 = vdotq_s32(a0, vld1q_s8(w), x); a1 = vdotq_s32(a1, vld1q_s8(w + 16), x);
+        a2 = vdotq_s32(a2, vld1q_s8(w + 32), x); a3 = vdotq_s32(a3, vld1q_s8(w + 48), x);
+    }
+    const int32x4_t acc[4] = {a0, a1, a2, a3};
+    for (int v = 0; v < 4; v++) {
+        const int j = j0 + 4 * v;
+        vst1q_f32(Y + j, vfmaq_f32(vld1q_f32(L->b + j), vcvtq_f32_s32(acc[v]), vmulq_n_f32(vld1q_f32(L->ws + j), sx[0])));
+    }
+}
+static void q8_gemm_core(const int8_t *Q, int kp, int rows, const lin *L, const float *sx, float *Y, int ldy) {
+    const int np = L->np;
+    int r = 0;
+    for (; r + 4 <= rows; r += 4)
+        for (int j0 = 0; j0 < np; j0 += 16)
+            q8_mk_mmla(4, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+    for (; r + 2 <= rows; r += 2)
+        for (int j0 = 0; j0 < np; j0 += 16)
+            q8_mk_mmla(2, Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, ldy, j0);
+    for (; r < rows; r++)
+        for (int j0 = 0; j0 < np; j0 += 16) q8_mk_sdot1(Q + (size_t)r * kp, kp, L, sx + r, Y + (size_t)r * ldy, j0);
+}
+#define Q8_FAST 1
 #elif ISA_NEON && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 #define Q8_OFFSET 0
 /* R rows x 16 columns from j0: per 16 k (4 groups) one 16-byte load of each row, sdot by lane */

@@ -2,7 +2,7 @@
 # Build the streaming kernel into engine/kernel/build/ (install by rename):
 #   libdcws.so          optimised: on x86-64 AVX2+FMA (+ AVX-VNNI or AVX-512 VNNI where present: fast int8) or SSE2 picked at load
 #                       (dcws_dispatch.c; DCWS_ISA=sse / avx2 / vnni512 forces), NEON on ARM (AArch64: ARMv8.2
-#                       dotprod (fast int8: Pi 5, recent phones) or plain ARMv8, picked at load; AArch32 with VFPv4)
+#                       dotprod (fast int8: Pi 5, recent phones), ARMv8.6 i8mm (newer phones) or plain ARMv8, picked at load; AArch32 with VFPv4)
 #   libdcws_sse.so      x86-64: the SSE2 variant alone
 #   libdcws_generic.so  optimised code in portable C (no SIMD: DCWS_NO_SIMD)
 #   libdcws_ref.so      the scalar reference (parity tests)
@@ -37,11 +37,13 @@ case "$($CC -dumpmachine)" in
     rm -r "$TMP" ;;
   aarch64*|arm64*)   # dotprod and plain NEON variants, picked at load (dcws_dispatch.c: HWCAP_ASIMDDP)
     TMP=$(mktemp -d)
+    $CC -O3 -march=armv8.2-a+dotprod+i8mm -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_mm_ \
+        -include "$HERE/dcws_rename.h" -c "$HERE/dcws.c" -o "$TMP/mm.o"
     $CC -O3 -march=armv8.2-a+dotprod -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_dot_ \
         -include "$HERE/dcws_rename.h" -c "$HERE/dcws.c" -o "$TMP/dot.o"
     $CC -O3 -march=armv8-a -ffast-math -fPIC -Wall -Wextra -DDCWS_VARIANT=dcws_neon_ \
         -include "$HERE/dcws_rename.h" -c "$HERE/dcws.c" -o "$TMP/neon.o"
-    $CC -O2 $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws_dispatch.c" "$TMP/dot.o" "$TMP/neon.o" -lm
+    $CC -O2 $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws_dispatch.c" "$TMP/mm.o" "$TMP/dot.o" "$TMP/neon.o" -lm
     rm -r "$TMP" ;;
   *) $CC -O3 $ISA -ffast-math $F -o "$OUT/libdcws.so.tmp" "$HERE/dcws.c" -lm ;;
 esac

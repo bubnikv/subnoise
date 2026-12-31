@@ -13,7 +13,8 @@
  *
  * AArch64: two variants, ARMv8.2 dotprod (sdot: fast int8; Cortex-A55 / A75 / A76 and later, Pi 5, most phones since
  * ~2018) and plain ARMv8 NEON (Cortex-A53 / A72 / A73: Pi 3 / 4, older phones), chosen by getauxval(AT_HWCAP)
- * HWCAP_ASIMDDP; DCWS_ISA=neon forces the plain one.
+ * HWCAP_ASIMDDP; DCWS_ISA=neon forces the plain one. A third, ARMv8.6 i8mm (smmla: Cortex-A510 / A710 / X2 and
+ * later), is preferred where AT_HWCAP2 has HWCAP2_I8MM; DCWS_ISA=dot forces the dotprod one.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,9 @@
 #include <sys/auxv.h>
 #ifndef HWCAP_ASIMDDP
 #define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
 #endif
 #endif
 
@@ -51,6 +55,7 @@ typedef struct dcws_chan dcws_chan;
     int P##int8_fast(void);                                                                                        \
     int P##set_attn8(dcws_model *m, int on);
 #if defined(__aarch64__)
+DCWS_DECL(dcws_mm_)
 DCWS_DECL(dcws_dot_)
 DCWS_DECL(dcws_neon_)
 #else
@@ -87,6 +92,7 @@ typedef struct {
                        P##out_capacity, P##flush_capacity, P##push_multi, P##flush_multi, P##push_multi_aux,         \
                        P##flush_multi_aux, P##push, P##flush, P##set_int8, P##int8_fast, P##set_attn8}
 #if defined(__aarch64__)
+static const dcws_vt VT_MM = DCWS_VT(dcws_mm_, "neon+dotprod+i8mm");
 static const dcws_vt VT_DOT = DCWS_VT(dcws_dot_, "neon+dotprod");
 static const dcws_vt VT_NEON = DCWS_VT(dcws_neon_, "neon");
 static const dcws_vt *vt = &VT_NEON;
@@ -94,7 +100,10 @@ static const dcws_vt *vt = &VT_NEON;
 __attribute__((constructor)) static void dcws_pick(void) {
     const char *f = getenv("DCWS_ISA");
     const int dot = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+    const int mm = dot && (getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0;
     if (f && !strcmp(f, "neon")) vt = &VT_NEON;
+    else if (f && !strcmp(f, "dot") && dot) vt = &VT_DOT;
+    else if (mm) vt = &VT_MM;
     else if (dot) vt = &VT_DOT;
 }
 #else
