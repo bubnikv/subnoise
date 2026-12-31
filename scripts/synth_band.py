@@ -69,16 +69,24 @@ def messages(rng, c: str) -> str:
                            f"CQ CQ DE {c} {c} K"]))
 
 
-def make_piece(seed: int, n_st: int, dur: float, calls: list[str], out: Path):
+def make_piece(seed: int, n_st: int, dur: float, calls: list[str], out: Path, lowband: bool = False):
+    """lowband (callfind_preregistered.txt E): stations >= 120 Hz apart, half of them 120-300 Hz from an earlier one
+    (QRM), lightning crashes (1 per s, a piece level 15-30 dB over the noise) and crackle (p 1e-3, 15 dB)."""
     from subnoise.sim.channel import gaussian_doppler_process
     from subnoise.sim.morse import key_text
     rng = np.random.default_rng(seed)
     N, M = int(dur * FS), int(dur * FS_LOW)
     Y = np.zeros(N, np.complex128)
     freqs: list[float] = []
+    sep = 120 if lowband else 400
     while len(freqs) < n_st:
-        f = float(rng.uniform(-40000, 40000))
-        if all(abs(f - g) >= 400 for g in freqs):
+        if lowband and freqs and rng.random() < 0.5:
+            f = freqs[int(rng.integers(len(freqs)))] + float(rng.choice([-1, 1]) * rng.uniform(120, 300))
+            if abs(f) > 40000:
+                continue
+        else:
+            f = float(rng.uniform(-40000, 40000))
+        if all(abs(f - g) >= sep for g in freqs):
             freqs.append(f)
     picks = rng.choice(len(calls), size=n_st, replace=False) if n_st else []
     fk = np.fft.fftfreq(M, 1 / FS_LOW)
@@ -112,13 +120,24 @@ def make_piece(seed: int, n_st: int, dur: float, calls: list[str], out: Path):
     x = np.fft.ifft(Y).astype(np.complex64)
     del Y
     x += ((rng.standard_normal(N) + 1j * rng.standard_normal(N)) / np.sqrt(2)).astype(np.complex64)
-    name = f"sb{seed:02d}" if n_st else f"sbnoise{seed}"
+    qrn_db = None
+    if lowband:
+        from subnoise.sim.noise import crackle, qrn_crashes
+        qrn_db = float(rng.uniform(15, 30))
+        q = qrn_crashes(2, N, FS, rng, rate_hz=1.0, level_db=qrn_db, correlation=0.0) / np.sqrt(2)
+        x += (q[0] + 1j * q[1]).astype(np.complex64)
+        del q
+        c = crackle(2, N, rng, prob=1e-3, level_db=15.0) / np.sqrt(2)
+        x += (c[0] + 1j * c[1]).astype(np.complex64)
+        del c
+    name = (f"sl{seed:02d}" if lowband else f"sb{seed:02d}") if n_st else f"sbnoise{seed}"
     x.tofile(out / f"{name}.cf32")
     start = 1_800_000_000.0 + seed * 1000
     (out / f"{name}.cf32.meta").write_text(f"file: {name}.cf32 (synthetic, scripts/synth_band.py seed {seed})\n"
                                           f"start_unix: {start}\ncenter_hz: {CENTER:.0f}\nrate_hz: {FS}\nframes: {N}\n"
                                           f"duration_s: {dur}\n---\n")
-    (out / f"{name}.truth.json").write_text(json.dumps(dict(seed=seed, start=start, dur=dur, stations=stations), indent=1))
+    (out / f"{name}.truth.json").write_text(json.dumps(dict(seed=seed, start=start, dur=dur, lowband=lowband,
+                                                            qrn_db=qrn_db, stations=stations), indent=1))
     print(f"{name}: {n_st} stations, {sum(len(s['tx']) for s in stations)} transmissions", flush=True)
 
 
@@ -253,6 +272,7 @@ def main():
     mk.add_argument("--stations", type=int, default=40)
     mk.add_argument("--dur", type=float, default=300.0)
     mk.add_argument("--out", required=True)
+    mk.add_argument("--lowband", action="store_true", help="QRN crashes + crackle and close neighbours (sl<seed>)")
     sc = sub.add_parser("score")
     sc.add_argument("--truth", required=True)
     sc.add_argument("--runs", required=True)
@@ -263,7 +283,7 @@ def main():
         out.mkdir(parents=True, exist_ok=True)
         calls = call_list() if a.stations else []
         for s in seeds_of(a.seeds):
-            make_piece(s, a.stations, a.dur, calls, out)
+            make_piece(s, a.stations, a.dur, calls, out, a.lowband)
     else:
         score(a)
 

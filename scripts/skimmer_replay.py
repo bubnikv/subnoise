@@ -93,6 +93,10 @@ def find_transmissions_v2(P: np.ndarray, rate: float, min_db=2.0, gap_s=6.0, min
     bin's mean noise by min_db. The mean noise is v1's floor (20th percentile of the 20 ms frame power, robust to a
     station keyed all slice long: its key-up frames) / 0.223 (an exponential's 20th percentile is 0.223 of its mean).
     Averaging ~50 frames before the decision is what buys the sensitivity; peaks, joining and min_cells as v1."""
+    # amendment (before any v2 result): each frame divided by its median over all bins first. A lightning crash is
+    # broadband and lifts every bin of its frames (unnormalised, 1 s cell means fired 6879 times in 5 min of
+    # synthetic QRN); CW lines fill a few bins of 3840, so the median is the frame's noise.
+    P = P / (np.median(P, axis=1, keepdims=True) + 1e-20)
     noise = (np.percentile(P, 20, axis=0) + 1e-20) / 0.223
     fpc = int(round(1.0 / (HOP / rate)))
     nc = P.shape[0] // fpc
