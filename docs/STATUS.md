@@ -122,6 +122,12 @@ simulated rows; real rows always distilled).
   CER is the same for all (24.6-25.3 %, loss 0.69-0.73, lr decayed to 2e-5): the seeds fit the training data alike and
   differ where its labels are ambiguous (trunc rule: characters with < 2 dits of silence to the window edge unlabelled,
   a speed-relative rule the net must infer at slow speed) -- underspecification; a 4x wider net has it too.
+- Diagnostic (40 overs, 12 WPM, +10 dB): **windowed** trunc s1 / s2 3.09 / 9.47 %, RC1 s2 / s1 3.85 / 11.41 %: the bad
+  seeds delete characters and turn them into spaces ("93YKST" -> "3YKST", "D6QLY" -> "D QLY") where windows join;
+  **one-pass** 1.52 / 1.90 / 1.69 / 1.52 %, the same errors for all (split letters inside words, the word-gap rule at
+  12 WPM). The slow-speed spread is windowed decoding × the truncation rule (a 12 WPM character outlasts the margin a
+  3 s window can give it), not the live decoder. The quick bench (best.pt choice) is windowed. Seed screening on this
+  item withdrawn before it acted.
 - int8 (W8A8 + int8 attention, one-pass C, release) vs float on 6 seeds: test -0.03..+0.02 all n.s.; validation level
   on 5, trunc_s2 +0.09 (13 clips). Seed-to-seed differences move ~180 of 1915 validation clips; int8 moves 8-14.
 
