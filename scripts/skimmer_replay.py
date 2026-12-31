@@ -88,6 +88,40 @@ def find_transmissions(P: np.ndarray, rate: float, min_db=12.0, active=0.2, gap_
     return sorted(out)
 
 
+def find_transmissions_v2(P: np.ndarray, rate: float, min_db=2.0, gap_s=6.0, min_cells=3):
+    """Detector v2 (runs/offair/callfind_preregistered.txt A): a 1 s cell is active when its MEAN power exceeds the
+    bin's mean noise by min_db. The mean noise is v1's floor (20th percentile of the 20 ms frame power, robust to a
+    station keyed all slice long: its key-up frames) / 0.223 (an exponential's 20th percentile is 0.223 of its mean).
+    Averaging ~50 frames before the decision is what buys the sensitivity; peaks, joining and min_cells as v1."""
+    noise = (np.percentile(P, 20, axis=0) + 1e-20) / 0.223
+    fpc = int(round(1.0 / (HOP / rate)))
+    nc = P.shape[0] // fpc
+    score = P[:nc * fpc].reshape(nc, fpc, -1).mean(1)
+    cell = score > noise * 10 ** (min_db / 10)
+    peak = cell & (score >= np.roll(score, 1, 1)) & (score >= np.roll(score, -1, 1))
+    events, open_ = [], {}
+    for c in range(nc):
+        for j in np.flatnonzero(peak[c]):
+            key = next((k for k in open_ if abs(k - j) <= 2), None)
+            if key is None:
+                open_[j] = [c, c, [j]]
+            else:
+                e = open_.pop(key)
+                e[1] = c
+                e[2].append(j)
+                open_[int(np.median(e[2]))] = e
+        for k in [k for k, e in open_.items() if c - e[1] > gap_s]:
+            events.append(open_.pop(k))
+    events += list(open_.values())
+    out = []
+    for c0, c1, bins in events:
+        if len(bins) < min_cells:
+            continue
+        j = int(np.median(bins))
+        out.append((c0 * 1.0, (c1 + 1) * 1.0, (j - NFFT // 2) * rate / NFFT))
+    return sorted(out)
+
+
 UNGLUE = False      # --unglue (with --rescore): calls inside tokens whose word spaces were lost
 
 
@@ -151,6 +185,10 @@ def main():
                                                                     "the transmission's start)")
     ap.add_argument("--unglue", action="store_true", help="also call-shaped pieces of glued tokens (see unglue)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--detector", default="v1", help="v1 (default: 12 dB per 20 ms frame) | v2[:MIN_DB] (1 s cell mean "
+                                                        "over the mean noise; runs/offair/callfind_preregistered.txt)")
+    ap.add_argument("--no-refs", action="store_true", help="no on-air references (a synthetic piece: --piece is a path "
+                                                           "to a .cf32 with its .meta; scored by synth_band.py)")
     ap.add_argument("--cache", default=None,
                     help="directory of per-slice transmission caches (times, frequency, the STFT of each transmission): "
                          "written on the first replay of a slice, read by later ones (detection, line refinement and "
@@ -167,7 +205,7 @@ def main():
     from ok1hra_spots import find_piece, meta, refine, render, slice_references
     from subnoise.eval.decoder import WIDE, Decoder
     from subnoise.features import stft_complex
-    cf = find_piece(a.piece)
+    cf = Path(a.piece) if a.no_refs else find_piece(a.piece)
     mt = meta(Path(str(cf) + ".meta"))
     rate = mt["rate"]
     mm = np.memmap(cf, np.complex64, "r")
@@ -198,7 +236,8 @@ def main():
                             extra += [(c_, rec["khz"] * 1e3, rec["t0"]) for c_ in unglue(tok, kn)]
                 spots[m] += extra
     t = time.time()
-    cache_f = Path(a.cache) / f"{Path(a.piece).stem}_{a.t0:.0f}_{a.dur:.0f}.npz" if a.cache else None
+    dtag = "" if a.detector == "v1" else "_" + a.detector.replace(":", "")
+    cache_f = Path(a.cache) / f"{Path(a.piece).stem}_{a.t0:.0f}_{a.dur:.0f}{dtag}.npz" if a.cache else None
     cached = None
     if not a.rescore and cache_f is not None and cache_f.exists():
         with np.load(cache_f) as zc:
@@ -207,7 +246,11 @@ def main():
         print(f"{len(tx)} transmissions in {a.dur:.0f} s (cache {cache_f})", flush=True)
     elif not a.rescore:
         P = spectrogram(iq)
-        tx = find_transmissions(P, rate)
+        if a.detector == "v1":
+            tx = find_transmissions(P, rate)
+        else:
+            _, _, db = a.detector.partition(":")
+            tx = find_transmissions_v2(P, rate, **({"min_db": float(db)} if db else {}))
         del P
         print(f"{len(tx)} transmissions in {a.dur:.0f} s ({time.time() - t:.0f} s)", flush=True)
     to_cache = [] if (cache_f is not None and cached is None and not a.rescore) else None
@@ -280,6 +323,11 @@ def main():
         os.replace(tmp, cache_f)
     # references: CW Skimmer on the same receiver, RBN on the band, IonoSpotter's own live spots
     # (outside the feeds' days: the RBN archive, European spotters as the recall truth; see slice_references)
+    if a.no_refs:
+        Path(a.out, "summary.md").write_text(f"# Blind skimmer replay: {a.piece}, {a.t0:.0f}-{a.t0 + a.dur:.0f} s "
+                                             f"({len(tx)} transmissions; detector {a.detector}; no references)\n")
+        print(f"{len(tx)} transmissions decoded -> {a.out}/decodes.jsonl (no references)")
+        return
     refs = slice_references(mt, T0, T0 + a.dur)
     skim, rbn, iono = refs["skim"], refs["rbn"], refs["iono"]
     if iono:
