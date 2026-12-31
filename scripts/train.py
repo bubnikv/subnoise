@@ -61,6 +61,9 @@ def main():
     ap.add_argument("--curriculum-steps", type=int, default=20_000, help="ramp difficulty 0.2 -> 1")
     ap.add_argument("--val-size", type=int, default=512)
     ap.add_argument("--quick-overs", type=int, default=8, help="overs a point of the in-loop quick bench")
+    ap.add_argument("--quick-decode", choices=("windowed", "onepass", "both"), default="windowed",
+                    help="how the in-loop quick bench decodes (best.pt is chosen on it): windowed (default), onepass "
+                         "(the live decoder; stream-ready models), both (chosen on onepass, windowed printed as [quickw])")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--out", default="checkpoints/narrow")
     ap.add_argument("--resume", default=None)
@@ -689,7 +692,11 @@ def main():
             c, by = evaluate(model, val, device)
             print(f"[eval] step {step} train-dist CER {c * 100:.2f}%  by SNR500 (10 dB bins): " +
                   " ".join(f"{k}:{v * 100:.1f}" for k, v in by.items()), flush=True)
-            q = quick(model, device)
+            q = quick(model, device, stream=args.quick_decode != "windowed")
+            if args.quick_decode == "both":
+                qw = quick(model, device)
+                print(f"[quickw] step {step} mean CER {qw['mean'] * 100:.2f}%  " +
+                      "  ".join(f"{k}:{v * 100:.1f}" for k, v in qw.items() if k != "mean"), flush=True)
             model.train()
             print(f"[quick] step {step} mean CER {q['mean'] * 100:.2f}%  " +
                   "  ".join(f"{k}:{v * 100:.1f}" for k, v in q.items() if k != "mean"), flush=True)

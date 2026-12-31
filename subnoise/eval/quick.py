@@ -52,9 +52,10 @@ class QuickBench:
             self._short[short_win] = out
         return self._short[short_win]
 
-    def __call__(self, model, device: str | None = None) -> dict[str, float]:
-        """Payload CER per 'condition @SNR', plus 'mean' over them. Leaves the model in eval mode."""
-        dec = Decoder(model, device=device)
+    def __call__(self, model, device: str | None = None, stream: bool = False) -> dict[str, float]:
+        """Payload CER per 'condition @SNR', plus 'mean' over them. Leaves the model in eval mode.
+        stream: one pass over each over, as the live decoder (else windowed + stitched, the default)."""
+        dec = Decoder(model, device=device, stream=stream)
         sw = model_short_win(model)
         if sw > 0:
             hyps = dec.decode_many(self.short_mags(sw))
