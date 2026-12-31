@@ -8,7 +8,7 @@ Pool: the union of both models' spots at the current policy (2 transmissions, ri
 confirm (spot_policy status "false" or "bust"), one item per (slice, call, kHz). Random sample (--seed). Per item up
 to two transmissions in which a model read the call, cut from the OK1HRA IQ (+-1 s) and rendered at 700 Hz as 8 kHz
 WAV. The page shows only the call and the audio (no model names, no decodes); the key (which model spotted it,
-status, readings) goes to key.json, which the page does not load. Answers autosave in the browser and are exported
+status, readings) goes to key.json; per item the listener answers whether the call is sent and who sends it (runner / caller / QSO), which the page does not load. Answers autosave in the browser and are exported
 as audit_labels.json. Everything stays local (OK1HRA's recordings are never uploaded or committed).
 """
 from __future__ import annotations
@@ -46,13 +46,14 @@ border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--
 #bar{position:sticky;top:0;background:var(--bg);padding:8px 0;display:flex;gap:10px;align-items:center;z-index:1}
 </style></head><body>
 <h1>Unconfirmed spot audit</h1>
-<p class="m">For each item: is the shown call actually sent in the audio? Model names are hidden. Answers save in this browser; export when done.</p>
+<p class="m">For each item: is the shown call actually sent in the audio, and who sends it? Model names are hidden. Answers save in this browser; export when done.</p>
 <div id="bar"><span id="pr"></span><button id="ex">Export audit_labels.json</button></div>
 <div id="list"></div>
 <script>
 const ITEMS = __ITEMS__;
 const KEY = "subnoise_audit___TAG__";
 const OPTS = [["yes","Call is sent (real)"],["bust","Similar call sent (bust)"],["no","Not there (invented)"],["unsure","Can't tell"]];
+const ROLES = [["runner","Runner (CQ / TEST, holds the frequency)"],["caller","Caller (answers someone)"],["qso","In a QSO (DE / ragchew)"],["unsure","Can't tell"]];
 let lab = {}; try { lab = JSON.parse(localStorage.getItem(KEY) || "{}"); } catch (e) { lab = {}; }
 function save(){ try { localStorage.setItem(KEY, JSON.stringify(lab)); } catch (e) {} pr(); }
 function pr(){ document.getElementById("pr").textContent = Object.values(lab).filter(v=>v.a).length + " / " + ITEMS.length + " answered"; }
@@ -61,12 +62,16 @@ ITEMS.forEach((it, i) => {
   const d = document.createElement("div"); d.className = "it";
   d.innerHTML = `<div class="hd"><span class="call">${it.call}</span><span class="m">#${i+1} · ${it.khz} kHz</span></div>` +
     it.wav.map(w => `<audio controls preload="none" src="${w}"></audio>`).join("") + `<div class="b"></div>` +
+    `<div class="m" style="margin:8px 0 4px">Who sends it?</div><div class="b r"></div>` +
     `<input placeholder="note (what you hear, optional)">`;
-  const b = d.querySelector(".b"), inp = d.querySelector("input"), cur = lab[it.id] || {};
+  const b = d.querySelector(".b"), br = d.querySelector(".b.r"), inp = d.querySelector("input"), cur = lab[it.id] || {};
   inp.value = cur.note || "";
   OPTS.forEach(([v, t]) => { const x = document.createElement("button"); x.textContent = t; if (cur.a === v) x.className = "on";
     x.onclick = () => { lab[it.id] = Object.assign(lab[it.id] || {}, {a: v}); b.querySelectorAll("button").forEach(y => y.className = "");
       x.className = "on"; save(); }; b.appendChild(x); });
+  ROLES.forEach(([v, t]) => { const x = document.createElement("button"); x.textContent = t; if (cur.role === v) x.className = "on";
+    x.onclick = () => { lab[it.id] = Object.assign(lab[it.id] || {}, {role: v}); br.querySelectorAll("button").forEach(y => y.className = "");
+      x.className = "on"; save(); }; br.appendChild(x); });
   inp.oninput = () => { lab[it.id] = Object.assign(lab[it.id] || {}, {note: inp.value}); save(); };
   L.appendChild(d);
 });
