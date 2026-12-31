@@ -115,6 +115,26 @@ simulated rows; real rows always distilled).
 **RC1 contest replay:** better than q7_m1b on both pre-registered sets (8 slices 25 / 12 calls, p 0.047; 13 slices 31 /
 15, p 0.026; false spots -3 %).
 
+**31 Dec night: seed spread is the base recipe's; one-pass shrinks it; rc1t1 s1 leads; o1 level.**
+- Base recipe seed 2 (q7_m1b_trunc_s2, no prosign audio, no join head), windowed: test 3.63 % vs s1 2.89 (+0.74),
+  validation 5.26 vs 4.24 (+1.02), fading_speed +3.84 dB vs q7_m1b (s1 +0.06). Seed-spread item 4: neither the prosign
+  audio nor the join head; the recipe itself spreads this much between seeds.
+- One-pass C clips (runs/offair/opseeds_*; plain / release): trunc s1 2.49 / 2.34 test, 3.56 / 3.41 val; s2 2.77 / 2.48,
+  4.00 / 3.69. The s1-s2 gap is 0.28 / 0.14 (test) and 0.44 / 0.28 (val) against 0.74 / 1.02 windowed: about 2-3x
+  smaller in the live decoder. Release decode better on every model by 0.1-0.3.
+- rc1t1 s1 (teacher v1): one-pass release test 2.25 %, val 3.52 % (RC1 s1 2.43 / 3.83, RC1 s2 2.27 / 3.57; q7_m1b
+  3.09 / 5.84). Windowed bench fading_speed +0.86 dB vs RC1 +2.86; ALL +0.03 vs +0.35. Verdict needs s2 (~10:30); s3
+  queued after it for release selection (the pass test stays two-seed as written).
+- EMA (ema.pt vs best.pt, windowed): test -0.16 / -0.05 / +0.12 (trunc_s2 worse), validation n.s. ×3. Weight
+  averaging (best+last, best+ema+last; one-pass release) NOT adopted (runs/offair/wavg_result.txt): significant on
+  validation in 1 of 7 runs; it helps weaker seeds (RC1 s1 test -0.14, val -0.20) and not the good ones.
+- Off-contest o1 (17 Oct 20 m, 5 × 300 s, RBN truth; runs/skimmer/oct17_preregistered.txt): every pair LEVEL on found
+  calls (rc1 vs e04 10 / 5, p 0.30). Exact readings per RBN call: rc1 1.15, e04 1.09 (24 / 10 calls, p 0.024). rc1 has
+  +29-35 % more unconfirmed spots than m1b_1p / tj_1p (+15 % vs e04), almost all in the 08:47 slice (contest traffic):
+  13 of 18 rc1-only are known calls the other models read once, many apparently callers answering a CQ (RBN spots only
+  CQing stations). Listening audit pending (scripts/audit_prepare.py, 50 items, local page).
+- Speed pilot replay (information only; it failed its bench guard): 74 / 21 calls vs tj_1p (p 4e-8), false -10 %.
+
 **30 Dec evening: join head not the cause; seed spread mostly windowed; 0.7 s word-gap rule; release decode.**
 - Join ablation (runs/offair/seedvar_preregistered.txt): prosign audio without the join head, two seeds: test 4.09 /
   3.33 %, validation 5.40 / 4.61 %, fading_speed +1.38 / +1.38 dB vs q7_m1b. The pre-registered "join supported" needs
