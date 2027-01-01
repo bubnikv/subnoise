@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT (engine/kernel/stream/LICENSE) */
 /* Renames dcws.c's public functions to DCWS_VARIANT<name> (x86 runtime dispatch: dcws_dispatch.c), and keeps them
  * out of the library's exported symbols (only the dispatcher's dcws_* are exported). Used with -include. */
 #define DCWS_CAT2(a, b) a##b

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT (engine/kernel/stream/LICENSE) */
 /* Streaming kernel for a stream-ready narrow conformer (docs/STREAMING_KERNEL.md): the SCALAR REFERENCE
  * (libdcws_ref.so; the optimised kernel is dcws.c), kept for parity tests.
  *

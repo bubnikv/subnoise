@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT (engine/kernel/stream/LICENSE) */
 /* Streaming kernel for a stream-ready narrow conformer (docs/STREAMING_KERNEL.md), optimised.
  *
  * Same results as the scalar reference dcws_ref.c (and one PyTorch pass over the whole stream), restructured for

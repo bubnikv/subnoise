@@ -1,0 +1,28 @@
+MIT License
+
+Copyright (c) 2026-2027 Vojtech Bubnik, OK1IAK
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+---------------------------------------------------------------------------------------------------------------------
+Scope (2027-01-01): this licence covers the files of this directory (engine/kernel/stream: dcws.c, dcws_dispatch.c,
+dcws_ref.c, dcws_rename.h, dcwt.c, build.sh) and the subnoise Python bindings of these libraries
+(subnoise/kernel_stream.py, subnoise/stream_text.py, subnoise/export_stream.py), and the model weight files
+(.dcws blobs) the subnoise project distributes for this kernel. Other parts of the repository are not covered by this
+file: in particular engine/src/engine (SDRIAK's DeepCW narrow kernel, GPL-3.0-or-later per its file headers) and
+third-party material keep their own terms.
+
+Weights: trained models are shared with a note of their training data and its credits (e.g. the cw-morse1 dataset,
+whose recordings carry their own terms: owner-authorised, CC0-1.0, CC-BY-4.0 with attribution). The MIT licence is
+granted by the copyright holder for what the holder can license; it does not relicense third-party training data.

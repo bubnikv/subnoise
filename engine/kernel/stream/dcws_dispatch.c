@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT (engine/kernel/stream/LICENSE) */
 /* x86 runtime dispatch for the streaming kernel: one library for every x86-64 PC. dcws.c is compiled four times
  * into the same library: AVX2+FMA with AVX-VNNI (fast int8, dcws_set_int8: Intel 12th gen, Zen 5 and later), AVX2+FMA
  * with AVX-512 VNNI + VL at 256 bits (fast int8 on Cascade / Ice / Tiger / Rocket Lake, Zen 4), AVX2+FMA

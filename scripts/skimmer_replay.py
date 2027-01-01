@@ -144,17 +144,20 @@ def unglue(tok: str, known):
     return out
 
 
-def posteriors(d, z, mag):
+def posteriors(d, z, mag, with_key: bool = False):
     """Per-frame CTC log-probabilities [T, 42] of one transmission as decoder d sees it (--save-post): the one-pass
-    C kernel's stream, or (a window decoder, e04) the plain splice of L/G/S 1/2/3 windows."""
+    C kernel's stream, or (a window decoder, e04) the plain splice of L/G/S 1/2/3 windows. with_key: (log-probs,
+    key-down logits [T] of the one-pass kernel (the release decode's silence rule reads them), None otherwise)."""
     from subnoise.eval.decoder import Stitch, TileMaker, splice, tiles_for_over
     if getattr(d, "onepass", False):
         from subnoise.streaming import stream_features
         f = stream_features(mag, TileMaker(mag, "running").running, d.fps)
-        lp, _ = d.k.run(np.ascontiguousarray(f.transpose(1, 0, 2)), block=64)
-        return np.asarray(lp, np.float32)
+        lp, kl = d.k.run(np.ascontiguousarray(f.transpose(1, 0, 2)), block=64)
+        lp = np.asarray(lp, np.float32)
+        return (lp, None if kl is None else np.asarray(kl, np.float32)) if with_key else lp
     tiles, plan = tiles_for_over(z if d.wants_complex else mag, Stitch(), d.fps, d.norm, d.repr)
-    return splice(d._run(tiles), plan).astype(np.float32)
+    lp = splice(d._run(tiles), plan).astype(np.float32)
+    return (lp, None) if with_key else lp
 
 
 def spots_of(text: str, f_hz: float, t_s: float, despace: bool = True):
@@ -334,7 +337,10 @@ def main():
                 for ts, tt in timed:
                     spots[m] += spots_of(tt, rec["khz"] * 1e3, rec["t0"] + ts)      # Hz, as the references
                 if m in save_post:
-                    posts[f"{m}__{k}"] = posteriors(d, z, mag).astype(np.float16)
+                    lp, kl = posteriors(d, z, mag, with_key=True)
+                    posts[f"{m}__{k}"] = lp.astype(np.float16)
+                    if kl is not None:              # the key-down logits (the silence rule; grammar beam re-decodes)
+                        posts[f"{m}__{k}__key"] = kl.astype(np.float16)
             fo.write(json.dumps(rec) + "\n")
             if (k + 1) % 50 == 0:
                 fo.flush()

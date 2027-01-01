@@ -265,11 +265,15 @@ class CStreamText:
 
     def __init__(self, gap_rule: str = "blank", word_gap_s: float = 2.01, silence_s: float = 0.7,
                  word_gate: float = 0.0, word_gate_ctx_s: float = 0.0, space_bias: float = 0.0,
-                 blank_bias: float = 0.0):
+                 blank_bias: float = 0.0, beam: int = 0, beam_delay_s: float = 2.0, grammar=None, memory=None):
+        """beam > 0: the grammar beam (dcwt_set_beam; docs/GRAMMAR_BEAM.md) of that width, delay bound beam_delay_s;
+        grammar: a Grammar (or None: acoustics only); memory: a CallMemory shared by a track's streams (or None)."""
         import ctypes
+        import os
         from pathlib import Path
         if CStreamText._lib is None:
-            lib = ctypes.CDLL(str(Path(__file__).resolve().parents[1] / "engine/kernel/build/libdcwt.so"))
+            lib = ctypes.CDLL(os.environ.get("SUBNOISE_LIBDCWT")
+                              or str(Path(__file__).resolve().parents[1] / "engine/kernel/build/libdcwt.so"))
             lib.dcwt_open.restype = ctypes.c_void_p
             lib.dcwt_open.argtypes = [ctypes.c_int] + [ctypes.c_double] * 4
             lib.dcwt_push.restype = ctypes.c_long
@@ -284,6 +288,19 @@ class CStreamText:
             lib.dcwt_close.argtypes = [ctypes.c_void_p]
             if hasattr(lib, "dcwt_set_bias"):
                 lib.dcwt_set_bias.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+            if hasattr(lib, "dcwt_set_beam"):
+                lib.dcwt_set_beam.restype = ctypes.c_int
+                lib.dcwt_set_beam.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_void_p,
+                                              ctypes.c_void_p]
+                lib.dcwg_load.restype = ctypes.c_void_p
+                lib.dcwg_load.argtypes = [ctypes.c_char_p]
+                lib.dcwg_free.argtypes = [ctypes.c_void_p]
+                lib.dcwg_class.restype = ctypes.c_int
+                lib.dcwg_class.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                lib.dcwm_new.restype = ctypes.c_void_p
+                lib.dcwm_new.argtypes = [ctypes.c_int]
+                lib.dcwm_add.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                lib.dcwm_free.argtypes = [ctypes.c_void_p]
             CStreamText._ev = _event_type()
             lib.dcwt_events.restype = ctypes.POINTER(CStreamText._ev)
             lib.dcwt_events.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
@@ -299,6 +316,13 @@ class CStreamText:
             if not hasattr(self._lib, "dcwt_set_bias"):
                 raise RuntimeError("libdcwt predates dcwt_set_bias: rebuild (engine/kernel/stream/build.sh)")
             self._lib.dcwt_set_bias(self.s, space_bias, blank_bias)
+        if beam:
+            if not hasattr(self._lib, "dcwt_set_beam"):
+                raise RuntimeError("libdcwt predates the grammar beam: rebuild (engine/kernel/stream/build.sh)")
+            self._grammar, self._memory = grammar, memory          # kept alive as long as the stream
+            if self._lib.dcwt_set_beam(self.s, int(beam), float(beam_delay_s), grammar.h if grammar else None,
+                                       memory.h if memory else None):
+                raise ValueError("dcwt_set_beam: width 1..64")
         self.events = []
 
     def _text(self, n: int) -> str:
@@ -348,3 +372,42 @@ def decode(logp: np.ndarray, key_logit: np.ndarray, chunk: int = 0, c: bool = Fa
 
 
 assert NUM_CLASSES == 42 and BLANK_INDEX == 41
+
+
+class Grammar:
+    """A grammar table for the beam (libdcwt dcwg_load; format in engine/kernel/stream/dcwt.c)."""
+    CLASSES = ("BOS", "PROC", "REPORT", "NUM", "CALL", "WORD", "NONWORD")
+
+    def __init__(self, path):
+        CStreamText()                                  # loads the library
+        self._lib = CStreamText._lib
+        self.h = self._lib.dcwg_load(str(path).encode())
+        if not self.h:
+            raise OSError(f"dcwg_load {path}")
+
+    def word_class(self, w: str) -> str:
+        return self.CLASSES[self._lib.dcwg_class(self.h, w.encode())]
+
+    def __del__(self):
+        if getattr(self, "h", None):
+            self._lib.dcwg_free(self.h)
+            self.h = None
+
+
+class CallMemory:
+    """The last `cap` calls read on one frequency track (libdcwt dcwm); its streams share it."""
+
+    def __init__(self, cap: int = 64):
+        CStreamText()
+        self._lib = CStreamText._lib
+        self.h = self._lib.dcwm_new(int(cap))
+        if not self.h:
+            raise MemoryError("dcwm_new")
+
+    def add(self, call: str):
+        self._lib.dcwm_add(self.h, call.encode())
+
+    def __del__(self):
+        if getattr(self, "h", None):
+            self._lib.dcwm_free(self.h)
+            self.h = None

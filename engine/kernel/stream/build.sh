@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT (engine/kernel/stream/LICENSE)
 # Build the streaming kernel into engine/kernel/build/ (install by rename):
 #   libdcws.so          optimised: on x86-64 AVX2+FMA (+ AVX-VNNI or AVX-512 VNNI where present: fast int8) or SSE2 picked at load
 #                       (dcws_dispatch.c; DCWS_ISA=sse / avx2 / vnni512 forces), NEON on ARM (AArch64: ARMv8.2
