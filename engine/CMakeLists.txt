@@ -62,6 +62,7 @@ if (OPT_BUILD_CW_DEEPCW)
         src/engine/deepcw_narrow_kernel_avx2.cpp
         src/engine/deepcw_narrow_kernel_neon.cpp
         src/engine/deepcw_narrow_kernel_sse.cpp
+        src/engine/deepcw_narrow_kernel_vnni.cpp
         src/engine/ort_shim.cpp
         src/engine/skim_sha256.cpp)
     # The narrow model's fused kernel (deepcw_narrow_fused.h): its AVX2
@@ -75,6 +76,11 @@ if (OPT_BUILD_CW_DEEPCW)
             set_source_files_properties(src/engine/deepcw_narrow_kernel_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         else ()
             set_source_files_properties(src/engine/deepcw_narrow_kernel_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+            include(CheckCXXCompilerFlag)
+            check_cxx_compiler_flag(-mavxvnni DCWN_HAVE_AVXVNNI)
+            if (DCWN_HAVE_AVXVNNI)
+                set_source_files_properties(src/engine/deepcw_narrow_kernel_vnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mavxvnni")
+            endif ()
         endif ()
     endif ()
     # The front end reproduces ONNX Runtime's GroupNorm to the bit (its

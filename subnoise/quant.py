@@ -38,18 +38,20 @@ def fake_quant_rows(x: torch.Tensor, dim: int, bits: int) -> torch.Tensor:
     return torch.round(x / s).clamp(-q, q) * s
 
 
-def _matrix_layers(model: nn.Module):
+def _matrix_layers(model: nn.Module, skip: tuple = ()):
     for name, mod in model.named_modules():
+        if name in skip:
+            continue
         if isinstance(mod, nn.Linear):
             yield name, mod
         elif isinstance(mod, nn.Conv1d) and mod.kernel_size == (1,) and mod.groups == 1:
             yield name, mod
 
 
-def quantize_weights_(model: nn.Module, bits: int = 8) -> int:
+def quantize_weights_(model: nn.Module, bits: int = 8, skip: tuple = ()) -> int:
     n = 0
     with torch.no_grad():
-        for _, mod in _matrix_layers(model):
+        for _, mod in _matrix_layers(model, skip):
             quantize_weight_(mod.weight, bits)
             n += 1
         for mod in model.modules():            # the attention's QKV projection (a bare parameter, model._in_proj)
@@ -59,10 +61,10 @@ def quantize_weights_(model: nn.Module, bits: int = 8) -> int:
     return n
 
 
-def apply_act_quant(model: nn.Module, bits: int = 8) -> int:
-    """Wrap the matrix layers' forward: the input quantised per frame vector first."""
+def apply_act_quant(model: nn.Module, bits: int = 8, skip: tuple = ()) -> int:
+    """Wrap the matrix layers' forward: the input quantised per frame vector first (layers named in skip stay float)."""
     n = 0
-    for _, mod in _matrix_layers(model):
+    for _, mod in _matrix_layers(model, skip):
         if isinstance(mod, nn.Linear):
             def fwd(x, m=mod):
                 return F.linear(fake_quant_rows(x, -1, bits), m.weight, m.bias)
@@ -94,3 +96,21 @@ def attn_int8(q, k, v, mask, bits: int = 8):
     umax = 2 ** bits - 1
     ps = pw.detach().amax(-1, keepdim=True).clamp(min=1e-30) / umax
     return (torch.round(pw / ps).clamp(0, umax) * ps) @ v8
+
+
+def quantize_model_(model: nn.Module, act_bits: int = 8, attn_bits: int = 0, w_bits: int = 8, skip: tuple = ()) -> int:
+    """In place on a built model (e.g. e04 imported from its ONNX, whose front-end QDQ scales a checkpoint would
+    lose): the weights as quantize_weights_, the activations as apply_act_quant (act_bits > 0), the attention
+    products as attn_int8 (attn_bits > 0) -- what ModelConfig.fake_quant_act / fake_quant_attn do at construction.
+    skip: matrix layers (module names) left float, e.g. e04's input_projection and classifier (q8m)."""
+    n = quantize_weights_(model, w_bits, skip)
+    if act_bits > 0:
+        apply_act_quant(model, act_bits, skip)
+    if attn_bits > 0:
+        for mod in model.modules():
+            if isinstance(mod, nn.MultiheadAttention):
+                mod.fake_quant_attn = attn_bits
+    return n
+
+
+E04_Q8M_SKIP = ("input_projection", "classifier")   # q8m: e04's input projection and classifier stay float

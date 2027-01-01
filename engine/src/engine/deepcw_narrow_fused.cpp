@@ -67,6 +67,23 @@ bool cpu_has_avx2_fma() {
 
 // The QDQ pair of a uint8 tensor with zero point 0: round half to even,
 // clamp to 0..255, back to float (ONNX QuantizeLinear, DequantizeLinear).
+bool cpu_has_avx_vnni() {   // CPUID.(EAX=7, ECX=1):EAX bit 4 (AVX-VNNI, VEX); AVX state checked by cpu_has_avx2_fma
+#if defined(DCWN_X86) && !defined(_MSC_VER)
+    unsigned a, b, c, d;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    if (a < 7)
+        return false;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(1));
+    return cpu_has_avx2_fma() && ((a >> 4) & 1);
+#elif defined(DCWN_X86)
+    int r[4];
+    __cpuidex(r, 7, 1);
+    return cpu_has_avx2_fma() && ((r[0] >> 4) & 1);
+#else
+    return false;
+#endif
+}
+
 inline float qdq_u8(float x, float scale) {
     float q = std::nearbyint(x / scale);
     q = q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : q);
@@ -528,13 +545,20 @@ void DeepcwNarrowFused::run(const float *tile, unsigned T, float *logp, Isa forc
     s.feat.resize(static_cast<size_t>(T1) * kC1);
     front_end(tile, T, s.feat.data(), s, isa);
     const float *pe = position_code(T1, s.pe);
-    s.work.resize(dcwn::work_floats(T1));
     s.logits.resize(static_cast<size_t>(T1) * dcwn::kClassesPad);
-    const auto encode = isa == Isa::kAvx2 ? dcwn::encode_avx2
-                      : isa == Isa::kSse  ? dcwn::encode_sse
-                      : isa == Isa::kNeon ? dcwn::encode_neon
-                                          : dcwn::encode_generic;
-    encode(m_net, s.feat.data(), pe, T1, s.logits.data(), s.work.data());
+    if (m_int8) {
+        static const bool vnni = dcwn::vnni_compiled() && cpu_has_avx_vnni();
+        s.work.resize(dcwn::work_floats_q8(T1));
+        const auto encode = vnni && isa == Isa::kAvx2 ? dcwn::encode_q8_vnni : dcwn::encode_q8_generic;
+        encode(m_net, m_q8, s.feat.data(), pe, T1, s.logits.data(), s.work.data());
+    } else {
+        s.work.resize(dcwn::work_floats(T1));
+        const auto encode = isa == Isa::kAvx2 ? dcwn::encode_avx2
+                          : isa == Isa::kSse  ? dcwn::encode_sse
+                          : isa == Isa::kNeon ? dcwn::encode_neon
+                                              : dcwn::encode_generic;
+        encode(m_net, s.feat.data(), pe, T1, s.logits.data(), s.work.data());
+    }
     // LogSoftmax over the 42 classes
     for (unsigned t = 0; t < T1; t++) {
         const float *z = s.logits.data() + static_cast<size_t>(t) * dcwn::kClassesPad;
@@ -556,4 +580,66 @@ void DeepcwNarrowFused::run(const float *tile, unsigned T, float *logp, Isa forc
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
     __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
 #endif
+}
+
+// int8 matrix layers: each float matrix [K][N] -> q [K / 4][N][4], per column s = max |w| / 127 (max clamped to
+// 1e-12, as subnoise/quant.py), q = round(w / s) to nearest even, cs = 128 · Σ_k q.
+void DeepcwNarrowFused::set_int8(int mode) {
+    if (mode && m_q8w.empty()) {
+        struct M { const float *w; unsigned K, N; dcwn::QMat *q; };
+        std::vector<M> ms;
+        ms.push_back({ m_net.proj_w, dcwn::kFeat, dcwn::kD, &m_q8.proj });
+        for (unsigned l = 0; l < dcwn::kLayers; l++) {
+            const dcwn::Layer &L = m_net.layer[l];
+            dcwn::LayerQ8 &Q = m_q8.layer[l];
+            ms.push_back({ L.ffn1_w1, dcwn::kD, dcwn::kFF, &Q.ffn1_w1 });
+            ms.push_back({ L.ffn1_w2, dcwn::kFF, dcwn::kD, &Q.ffn1_w2 });
+            ms.push_back({ L.qkv_w, dcwn::kD, 3 * dcwn::kD, &Q.qkv });
+            ms.push_back({ L.out_w, dcwn::kD, dcwn::kD, &Q.out });
+            ms.push_back({ L.pwin_w, dcwn::kD, dcwn::kFF, &Q.pwin });
+            ms.push_back({ L.pwout_w, dcwn::kD, dcwn::kD, &Q.pwout });
+            ms.push_back({ L.ffn2_w1, dcwn::kD, dcwn::kFF, &Q.ffn2_w1 });
+            ms.push_back({ L.ffn2_w2, dcwn::kFF, dcwn::kD, &Q.ffn2_w2 });
+        }
+        ms.push_back({ m_net.cls_w, dcwn::kD, dcwn::kClassesPad, &m_q8.cls });
+        size_t nw = 0, nc = 0;
+        for (const M &m : ms) {
+            nw += static_cast<size_t>(m.K) * m.N;
+            nc += m.N;
+        }
+        m_q8w.assign(nw + 64, 0);
+        m_q8s.assign(nc, 0.0f);
+        m_q8cs.assign(nc, 0);
+        size_t ow = 0, oc = 0;
+        for (const M &m : ms) {
+            int8_t *q = m_q8w.data() + ow;
+            float *sc = m_q8s.data() + oc;
+            int32_t *cs = m_q8cs.data() + oc;
+            for (unsigned n = 0; n < m.N; n++) {
+                float mx = 0.0f;
+                for (unsigned k = 0; k < m.K; k++)
+                    mx = std::max(mx, std::fabs(m.w[static_cast<size_t>(k) * m.N + n]));
+                const float sn = std::max(mx, 1e-12f) / 127.0f;
+                int32_t sum = 0;
+                for (unsigned k = 0; k < m.K; k++) {
+                    float v = std::nearbyint(m.w[static_cast<size_t>(k) * m.N + n] / sn);
+                    v = std::min(127.0f, std::max(-127.0f, v));
+                    q[(static_cast<size_t>(k / 4) * m.N + n) * 4 + k % 4] = static_cast<int8_t>(v);
+                    sum += static_cast<int32_t>(v);
+                }
+                sc[n] = sn;
+                cs[n] = 128 * sum;
+            }
+            *m.q = dcwn::QMat{ q, sc, cs };
+            ow += static_cast<size_t>(m.K) * m.N;
+            oc += m.N;
+        }
+    }
+    m_int8 = mode ? 1 : 0;
+}
+
+const char *DeepcwNarrowFused::int8_isa() const {
+    if (!m_int8)
+        return "";
+    return dcwn::vnni_compiled() && cpu_has_avx_vnni() && m_isa == Isa::kAvx2 ? "vnni" : "generic";
 }

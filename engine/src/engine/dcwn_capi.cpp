@@ -43,4 +43,12 @@ int dcwn_has_key(void *h) { return static_cast<DeepcwNarrowFused *>(h)->has_key(
 
 const char *dcwn_isa(void *h) { return static_cast<DeepcwNarrowFused *>(h)->isa(); }
 
+// int8 matrix layers (DeepcwNarrowFused::set_int8): mode 0 float, 1 int8. Returns the int8 encoder in use ("vnni",
+// "generic") or "" for float.
+const char *dcwn_set_int8(void *h, int mode) {
+    auto *m = static_cast<DeepcwNarrowFused *>(h);
+    m->set_int8(mode);
+    return m->int8_isa();
+}
+
 }

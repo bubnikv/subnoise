@@ -148,7 +148,7 @@ def tune(x: np.ndarray, fs: int, tone, how: str = "peak", off_hz: float = 40.0) 
 
 
 def load_models(specs):
-    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,sil=S,release,kernel,onepass,int8,attn8,cuda] | name=onnx:narrow.onnx (our tile decoder) |
+    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,sil=S,release,kernel,onepass,int8,attn8,q8,q8a,q8m,cuda] | name=onnx:narrow.onnx (our tile decoder) |
     name=kernel:blob (a window-kernel blob, e04's: the C kernel) | name=deepcw:model.onnx[:mode][:L,G,S] (an external
     adapter, subnoise.eval.external: it reads the raw clip audio its own way). Option kernel: the model step in C
     (subnoise.eval.kernel_decoder: window kernel for e04-shaped models, streaming kernel for stream-ready ones)."""
@@ -173,6 +173,9 @@ def load_models(specs):
             elif o in ("int8", "attn8"):  # streaming kernel: int8 matrix layers / int8 attention (in C)
                 q8[o] = True
                 use_kernel = True
+            elif o in ("q8", "q8a", "q8m"):  # int8 emulation (subnoise/quant.py) of a PyTorch-decoded model, e.g. e04's ONNX:
+                q8["emul"] = o                # q8 matrix layers W8A8, q8a + attention products, q8m = q8a with e04's
+                                              # input projection and classifier float
             elif o == "cuda":            # the PyTorch decoder on the GPU (large models, e.g. a teacher on the replay)
                 device = "cuda"
             elif o == "silence":
@@ -197,17 +200,23 @@ def load_models(specs):
                 kw["blank_bias"] = float(o[4:])
             else:
                 raise ValueError(f"unknown model option {o!r}")
+        if use_kernel and q8.get("emul"):
+            raise ValueError("q8 / q8a emulate int8 in PyTorch: not with the C kernel (use int8 / attn8 there)")
         if use_kernel:
             from subnoise.eval.kernel_decoder import KernelDecoder
             if path.startswith("kernel:"):
                 if onepass:
                     raise ValueError("onepass needs a stream-ready checkpoint, not a window-kernel blob")
-                out[name] = KernelDecoder(blob=path[7:], stitch=StitchCfg(**kw))
+                out[name] = KernelDecoder(blob=path[7:], stitch=StitchCfg(**kw), **q8)
             else:
                 out[name] = KernelDecoder(dw.load_model(path, None).eval(), stitch=StitchCfg(**kw), onepass=onepass,
                                           **q8)
             continue
         m = dw.load_model(None, path[5:]) if path.startswith("onnx:") else dw.load_model(path, None)
+        if q8.get("emul"):
+            from subnoise.quant import quantize_model_
+            from subnoise.quant import E04_Q8M_SKIP
+            quantize_model_(m, 8, 0 if q8["emul"] == "q8" else 8, skip=E04_Q8M_SKIP if q8["emul"] == "q8m" else ())
         out[name] = Decoder(m.eval(), device=device, stitch=StitchCfg(**kw), stream=onepass)
     return out
 

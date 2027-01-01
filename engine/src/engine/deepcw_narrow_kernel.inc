@@ -112,6 +112,193 @@ void gemm(const float *X, unsigned ldx, unsigned M, unsigned K, const float *W, 
                             Y + static_cast<size_t>(m) * ldy, ldy, scale);
 }
 
+// ---- int8 matrix layers (DCWN_ENCODE_Q8; deepcw_narrow_kernel.h QMat) ----
+// The quantised rows: u8 = q + 128 [M][kFF] (K <= kFF = 128, a multiple of 4), the row scales sx [M].
+struct Q8Rows {
+    uint8_t *qx;
+    float   *sx;
+};
+
+#if defined(DCWN_Q8_VNNI)
+// quant_rows on AVX2: the same s (max |x| / 127, the division in float), x / s rounded to nearest even
+// (vroundps), clamped, + 128, 8 values a step packed to bytes (K a multiple of 8: 24, 64, 128).
+inline void quant_rows(const float *X, unsigned ldx, unsigned M, unsigned K, Q8Rows r) {
+    const __m256 sign = _mm256_set1_ps(-0.0f), lo = _mm256_set1_ps(-127.0f), hi = _mm256_set1_ps(127.0f);
+    const __m256i off = _mm256_set1_epi32(128);
+    const __m256i pick = _mm256_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                                          0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    for (unsigned m = 0; m < M; m++) {
+        const float *x = X + static_cast<size_t>(m) * ldx;
+        __m256 mx = _mm256_setzero_ps();
+        for (unsigned k = 0; k < K; k += 8)
+            mx = _mm256_max_ps(mx, _mm256_andnot_ps(sign, _mm256_loadu_ps(x + k)));
+        const float amax = vhmax(mx);
+        const float s = (amax > 1e-12f ? amax : 1e-12f) / 127.0f;
+        const __m256 vs = _mm256_set1_ps(s);
+        uint8_t *q = r.qx + static_cast<size_t>(m) * kFF;
+        for (unsigned k = 0; k < K; k += 8) {
+            __m256 v = _mm256_round_ps(_mm256_div_ps(_mm256_loadu_ps(x + k), vs),
+                                       _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            v = _mm256_min_ps(hi, _mm256_max_ps(lo, v));
+            const __m256i b = _mm256_shuffle_epi8(_mm256_add_epi32(_mm256_cvtps_epi32(v), off), pick);
+            const __m128i b8 = _mm_unpacklo_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+            _mm_storel_epi64(reinterpret_cast<__m128i *>(q + k), b8);
+        }
+        r.sx[m] = s;
+    }
+}
+#else
+// Each row of X as subnoise/quant.fake_quant_rows: s = max(max |x|, 1e-12) / 127, q = round(x / s) to nearest even,
+// in [-127, 127] (x / s is at most 127 in magnitude: 1.5 · 2^23 added and taken away rounds it to nearest even).
+inline void quant_rows(const float *X, unsigned ldx, unsigned M, unsigned K, Q8Rows r) {
+    for (unsigned m = 0; m < M; m++) {
+        const float *x = X + static_cast<size_t>(m) * ldx;
+        float mx = 0.0f;
+        for (unsigned k = 0; k < K; k++) {
+            const float a = x[k] < 0.0f ? -x[k] : x[k];
+            mx = a > mx ? a : mx;
+        }
+        const float s = (mx > 1e-12f ? mx : 1e-12f) / 127.0f;
+        uint8_t *q = r.qx + static_cast<size_t>(m) * kFF;
+        for (unsigned k = 0; k < K; k++) {
+            const float big = 12582912.0f;              // two roundings (no -ffast-math in these units)
+            float v = x[k] / s;
+            v = (v + big) - big;
+            v = v > 127.0f ? 127.0f : (v < -127.0f ? -127.0f : v);
+            q[k] = static_cast<uint8_t>(static_cast<int>(v) + 128);
+        }
+        r.sx[m] = s;
+    }
+}
+#endif
+
+#if !defined(DCWN_Q8_VNNI)
+// the portable core: R rows x 16 columns from n, exact integer sums
+template <int R>
+inline void q8_dot16(const uint8_t *qx, unsigned K, const QMat &W, unsigned N, unsigned n, int32_t acc[][16]) {
+    for (int r = 0; r < R; r++) {
+        const uint8_t *x = qx + static_cast<size_t>(r) * kFF;
+        for (unsigned j = 0; j < 16; j++) {
+            int32_t a = 0;
+            for (unsigned k = 0; k < K; k += 4) {
+                const int8_t *w = W.w + (static_cast<size_t>(k / 4) * N + n + j) * 4;
+                a += static_cast<int32_t>(x[k]) * w[0] + static_cast<int32_t>(x[k + 1]) * w[1] +
+                     static_cast<int32_t>(x[k + 2]) * w[2] + static_cast<int32_t>(x[k + 3]) * w[3];
+            }
+            acc[r][j] = a;
+        }
+    }
+}
+#endif
+
+#if defined(DCWN_Q8_VNNI)
+// R quantised rows of Y = X W + b on AVX-VNNI, the epilogue in registers: v = (acc − cs) · (s_x s_w) + b.
+template <int R, int E>
+inline void gemm_q8_rows(const uint8_t *qx, const float *sx, unsigned K, const QMat &W, unsigned N, const float *bias,
+                         float *Y, unsigned ldy, float scale) {
+    for (unsigned n = 0; n < N; n += 16) {
+        __m256i a0[R], a1[R];
+        for (int r = 0; r < R; r++) {
+            a0[r] = _mm256_setzero_si256();
+            a1[r] = _mm256_setzero_si256();
+        }
+        const int8_t *w = W.w + static_cast<size_t>(n) * 4;
+        for (unsigned k = 0; k < K; k += 4, w += static_cast<size_t>(N) * 4) {
+            const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w));
+            const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + 32));
+            for (int r = 0; r < R; r++) {
+                int32_t x4;
+                __builtin_memcpy(&x4, qx + static_cast<size_t>(r) * kFF + k, 4);
+                const __m256i x = _mm256_set1_epi32(x4);
+                a0[r] = _mm256_dpbusd_avx_epi32(a0[r], x, w0);
+                a1[r] = _mm256_dpbusd_avx_epi32(a1[r], x, w1);
+            }
+        }
+        const __m256i c0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(W.cs + n));
+        const __m256i c1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(W.cs + n + 8));
+        const __m256 s0 = _mm256_loadu_ps(W.s + n), s1 = _mm256_loadu_ps(W.s + n + 8);
+        const __m256 b0 = _mm256_loadu_ps(bias + n), b1 = _mm256_loadu_ps(bias + n + 8);
+        for (int r = 0; r < R; r++) {
+            float *y = Y + static_cast<size_t>(r) * ldy + n;
+            const __m256 xs = _mm256_set1_ps(sx[r]);
+            __m256 v0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(a0[r], c0)), _mm256_mul_ps(xs, s0), b0);
+            __m256 v1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(a1[r], c1)), _mm256_mul_ps(xs, s1), b1);
+            if (E == kResidual) {
+                const __m256 sc = _mm256_set1_ps(scale);
+                v0 = _mm256_fmadd_ps(v0, sc, _mm256_loadu_ps(y));
+                v1 = _mm256_fmadd_ps(v1, sc, _mm256_loadu_ps(y + 8));
+            }
+            _mm256_storeu_ps(y, v0);
+            _mm256_storeu_ps(y + 8, v1);
+        }
+    }
+    if (E == kSilu) {
+        for (int r = 0; r < R; r++)
+            silu_inplace(Y + static_cast<size_t>(r) * ldy, N);
+    }
+}
+#else
+// R quantised rows of Y = X W + b, then the epilogue as gemm_rows: v = (acc − cs) · s_x s_w + b.
+template <int R, int E>
+inline void gemm_q8_rows(const uint8_t *qx, const float *sx, unsigned K, const QMat &W, unsigned N, const float *bias,
+                         float *Y, unsigned ldy, float scale) {
+    alignas(32) int32_t acc[R > 0 ? R : 1][16];
+    for (unsigned n = 0; n < N; n += 16) {
+        q8_dot16<R>(qx, K, W, N, n, acc);
+        for (int r = 0; r < R; r++) {
+            float *y = Y + static_cast<size_t>(r) * ldy + n;
+            for (unsigned j = 0; j < 16; j++) {
+                const float v = static_cast<float>(acc[r][j] - W.cs[n + j]) * (sx[r] * W.s[n + j]) + bias[n + j];
+                y[j] = E == kResidual ? y[j] + v * scale : v;
+            }
+        }
+    }
+    if (E == kSilu) {
+        for (int r = 0; r < R; r++)
+            silu_inplace(Y + static_cast<size_t>(r) * ldy, N);
+    }
+}
+
+#endif
+
+template <int E, int R>
+inline void gemm_q8_tail(unsigned left, const uint8_t *qx, const float *sx, unsigned K, const QMat &W, unsigned N,
+                         const float *bias, float *y, unsigned ldy, float scale) {
+    if constexpr (R > 0) {
+        if (left == static_cast<unsigned>(R))
+            gemm_q8_rows<R, E>(qx, sx, K, W, N, bias, y, ldy, scale);
+        else
+            gemm_q8_tail<E, R - 1>(left, qx, sx, K, W, N, bias, y, ldy, scale);
+    }
+}
+
+template <int E>
+void gemm_q8(const float *X, unsigned ldx, unsigned M, unsigned K, const QMat &W, unsigned N, const float *bias,
+             float *Y, unsigned ldy, float scale, Q8Rows q) {
+    quant_rows(X, ldx, M, K, q);
+#if defined(DCWN_Q8_VNNI)
+    constexpr int kQ8Rows = 6;                           // 12 accumulators + 2 weights + 1 broadcast
+#else
+    constexpr int kQ8Rows = 4;
+#endif
+    unsigned m = 0;
+    for (; m + kQ8Rows <= M; m += kQ8Rows)
+        gemm_q8_rows<kQ8Rows, E>(q.qx + static_cast<size_t>(m) * kFF, q.sx + m, K, W, N, bias,
+                                 Y + static_cast<size_t>(m) * ldy, ldy, scale);
+    gemm_q8_tail<E, kQ8Rows - 1>(M - m, q.qx + static_cast<size_t>(m) * kFF, q.sx + m, K, W, N, bias,
+                                 Y + static_cast<size_t>(m) * ldy, ldy, scale);
+}
+
+// A matrix layer: float (Q false: gemm, the code of before) or int8 (gemm_q8 with the layer's QMat).
+template <int E, bool Q>
+inline void mm(const float *X, unsigned ldx, unsigned M, unsigned K, const float *W, const QMat *WQ, unsigned N,
+               const float *bias, float *Y, unsigned ldy, float scale, Q8Rows q) {
+    if constexpr (Q)
+        gemm_q8<E>(X, ldx, M, K, *WQ, N, bias, Y, ldy, scale, q);
+    else
+        gemm<E>(X, ldx, M, K, W, N, bias, Y, ldy, scale);
+}
+
 // LayerNormalization over the 64 channels of each row: the mean, the
 // variance from the deviations (two passes: E[x²] − E[x]² cancels where the
 // residual stream's mean is large), then (x − mean) · (1 / sd) · g + b.
@@ -295,20 +482,18 @@ void dwconv_silu(const float *x, unsigned T1, const float *w, const float *b, fl
 }
 
 // The macaron FFN's half step: h += 0.5 · W2 SiLU(W1 LN(h)).
+template <bool Q>
 void ffn(float *h, unsigned T1, const float *ng, const float *nb, const float *w1, const float *b1, const float *w2,
-         const float *b2, float *y, float *big) {
+         const float *b2, float *y, float *big, const QMat *q1, const QMat *q2, Q8Rows q) {
     layer_norm(h, T1, ng, nb, y);
-    gemm<kSilu>(y, kD, T1, kD, w1, kFF, b1, big, kFF);
-    gemm<kResidual>(big, kFF, T1, kFF, w2, kD, b2, h, kD, 0.5f);
+    mm<kSilu, Q>(y, kD, T1, kD, w1, q1, kFF, b1, big, kFF, 1.0f, q);
+    mm<kResidual, Q>(big, kFF, T1, kFF, w2, q2, kD, b2, h, kD, 0.5f, q);
 }
 
-} // namespace
-
-void DCWN_MATMUL(const float *X, unsigned M, unsigned K, const float *W, unsigned N, const float *b, float *Y) {
-    gemm<kStore>(X, K, M, K, W, N, b, Y, N);
-}
-
-void DCWN_ENCODE(const Net &net, const float *feat, const float *pe, unsigned T1, float *logits, float *work) {
+// The encoder; Q: the matrix layers in int8 (q8 and the rows' buffers used), else float (q8 nullptr).
+template <bool Q>
+void encode_body(const Net &net, const NetQ8 *q8, const float *feat, const float *pe, unsigned T1, float *logits,
+                 float *work) {
     const unsigned T1p = round16(T1);
     float *h   = work;                                   // [T1][64] the residual stream
     float *y   = h + static_cast<size_t>(T1) * kD;       // [T1][64]
@@ -317,32 +502,68 @@ void DCWN_ENCODE(const Net &net, const float *feat, const float *pe, unsigned T1
     float *kt  = big + static_cast<size_t>(T1) * 3 * kD; // [16][T1p]
     float *vh  = kt + static_cast<size_t>(kHeadDim) * T1p; // [T1p][16]
     float *sc  = vh + static_cast<size_t>(kHeadDim) * T1p; // [6][T1p]
+    Q8Rows q{ nullptr, nullptr };
+    if constexpr (Q) {                                   // after work_floats(T1): the rows' scales, then the rows
+        q.sx = sc + 6 * static_cast<size_t>(T1p);
+        q.qx = reinterpret_cast<uint8_t *>(q.sx + T1);
+    }
+    const QMat *P = nullptr, *C = nullptr;
+    if constexpr (Q) {
+        P = &q8->proj;
+        C = &q8->cls;
+    }
 
-    gemm<kStore>(feat, kFeat, T1, kFeat, net.proj_w, kD, net.proj_b, h, kD);
+    mm<kStore, Q>(feat, kFeat, T1, kFeat, net.proj_w, P, kD, net.proj_b, h, kD, 1.0f, q);
     layer_norm(h, T1, net.proj_ng, net.proj_nb, h);
     for (size_t i = 0; i < static_cast<size_t>(T1) * kD; i += 8)
         vstore(h + i, vadd(vload(h + i), vload(pe + i)));
 
     for (unsigned l = 0; l < kLayers; l++) {
         const Layer &L = net.layer[l];
-        ffn(h, T1, L.ffn1_ng, L.ffn1_nb, L.ffn1_w1, L.ffn1_b1, L.ffn1_w2, L.ffn1_b2, y, big);
+        const LayerQ8 *LQ = nullptr;
+        if constexpr (Q)
+            LQ = &q8->layer[l];
+        ffn<Q>(h, T1, L.ffn1_ng, L.ffn1_nb, L.ffn1_w1, L.ffn1_b1, L.ffn1_w2, L.ffn1_b2, y, big,
+               Q ? &LQ->ffn1_w1 : nullptr, Q ? &LQ->ffn1_w2 : nullptr, q);
 
         layer_norm(h, T1, L.attn_ng, L.attn_nb, y);
-        gemm<kStore>(y, kD, T1, kD, L.qkv_w, 3 * kD, L.qkv_b, big, 3 * kD);
+        mm<kStore, Q>(y, kD, T1, kD, L.qkv_w, Q ? &LQ->qkv : nullptr, 3 * kD, L.qkv_b, big, 3 * kD, 1.0f, q);
         attention(big, T1, z, kt, vh, sc);
-        gemm<kResidual>(z, kD, T1, kD, L.out_w, kD, L.out_b, h, kD, 1.0f);
+        mm<kResidual, Q>(z, kD, T1, kD, L.out_w, Q ? &LQ->out : nullptr, kD, L.out_b, h, kD, 1.0f, q);
 
         layer_norm(h, T1, L.conv_ng, L.conv_nb, y);
-        gemm<kStore>(y, kD, T1, kD, L.pwin_w, kFF, L.pwin_b, big, kFF);
+        mm<kStore, Q>(y, kD, T1, kD, L.pwin_w, Q ? &LQ->pwin : nullptr, kFF, L.pwin_b, big, kFF, 1.0f, q);
         glu(big, T1, z);
         dwconv_silu(z, T1, L.dw_w, L.dw_b, y);
-        gemm<kResidual>(y, kD, T1, kD, L.pwout_w, kD, L.pwout_b, h, kD, 1.0f);
+        mm<kResidual, Q>(y, kD, T1, kD, L.pwout_w, Q ? &LQ->pwout : nullptr, kD, L.pwout_b, h, kD, 1.0f, q);
 
-        ffn(h, T1, L.ffn2_ng, L.ffn2_nb, L.ffn2_w1, L.ffn2_b1, L.ffn2_w2, L.ffn2_b2, y, big);
+        ffn<Q>(h, T1, L.ffn2_ng, L.ffn2_nb, L.ffn2_w1, L.ffn2_b1, L.ffn2_w2, L.ffn2_b2, y, big,
+               Q ? &LQ->ffn2_w1 : nullptr, Q ? &LQ->ffn2_w2 : nullptr, q);
         layer_norm(h, T1, L.final_ng, L.final_nb, h);
     }
     layer_norm(h, T1, net.out_ng, net.out_nb, h);
-    gemm<kStore>(h, kD, T1, kD, net.cls_w, kClassesPad, net.cls_b, logits, kClassesPad);
+    mm<kStore, Q>(h, kD, T1, kD, net.cls_w, C, kClassesPad, net.cls_b, logits, kClassesPad, 1.0f, q);
 }
+
+} // namespace
+
+#ifdef DCWN_MATMUL
+void DCWN_MATMUL(const float *X, unsigned M, unsigned K, const float *W, unsigned N, const float *b, float *Y) {
+    gemm<kStore>(X, K, M, K, W, N, b, Y, N);
+}
+#endif
+
+#ifdef DCWN_ENCODE
+void DCWN_ENCODE(const Net &net, const float *feat, const float *pe, unsigned T1, float *logits, float *work) {
+    encode_body<false>(net, nullptr, feat, pe, T1, logits, work);
+}
+#endif
+
+#ifdef DCWN_ENCODE_Q8
+void DCWN_ENCODE_Q8(const Net &net, const NetQ8 &q8, const float *feat, const float *pe, unsigned T1, float *logits,
+                    float *work) {
+    encode_body<true>(net, &q8, feat, pe, T1, logits, work);
+}
+#endif
 
 } // namespace dcwn

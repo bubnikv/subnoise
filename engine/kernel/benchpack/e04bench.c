@@ -2,7 +2,11 @@
  * dcwsbench: CPU time per second of audio on one channel. Input: the window tiles e04's stitcher (L/G/S 1/2/3 s)
  * makes of the pack's simulator streams (tiles.bin), run one after another as a skimmer runs a channel's windows.
  *
- *   e04bench e04.fused tiles.bin [--reps N] [--ref f | --write-ref f] [--isa generic|sse|avx2|neon]
+ *   e04bench e04.fused tiles.bin [--reps N] [--ref f | --write-ref f] [--isa generic|sse|avx2|neon] [--int8 1]
+ *
+ * --int8 1: the matrix layers in int8 (dcwn_set_int8; AVX-VNNI where the CPU has it, else portable C). Its parity
+ * against a float reference is reported, not judged (int8 is a different rounding; its accuracy is measured on
+ * clips, not here).
  *
  * Timing: thread CPU time (min and median of N), wall time; no hardware counters needed. Parity as dcwsbench:
  * log-probabilities within 0.02 and the top class differing in <= 0.1 % of frames. Built with a C++ compiler
@@ -21,6 +25,7 @@ void *dcwn_load(const char *path, int verify, const char *isa, char *err, int er
 unsigned dcwn_out_frames(unsigned T);
 void dcwn_run(void *h, const float *tile, unsigned T, float *logp, const char *isa, float *key);
 const char *dcwn_isa(void *h);
+const char *dcwn_set_int8(void *h, int mode);
 #ifdef __cplusplus
 }
 #endif
@@ -57,14 +62,15 @@ static int cmpd(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: e04bench e04.fused tiles.bin [--reps N] [--ref f | --write-ref f] [--isa I]\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: e04bench e04.fused tiles.bin [--reps N] [--ref f | --write-ref f] [--isa I] [--int8 1]\n"); return 2; }
     const char *blob = argv[1], *data = argv[2], *ref = NULL, *wref = NULL, *isa = "";
-    int reps = 5;
+    int reps = 5, int8 = 0;
     for (int i = 3; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--reps")) reps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--ref")) ref = argv[i + 1];
         else if (!strcmp(argv[i], "--write-ref")) wref = argv[i + 1];
         else if (!strcmp(argv[i], "--isa")) isa = argv[i + 1];
+        else if (!strcmp(argv[i], "--int8")) int8 = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (reps < 1) return 2;
@@ -72,6 +78,7 @@ int main(int argc, char **argv) {
     char err[512] = "";
     void *mod = dcwn_load(blob, 0, isa, err, sizeof err);
     if (!mod) { fprintf(stderr, "%s\n", err); return 1; }
+    const char *q8 = int8 ? dcwn_set_int8(mod, 1) : "";
     size_t tot = 0;
     for (int i = 0; i < k.n; i++) tot += dcwn_out_frames((unsigned)k.T[i]);
     float *dump = (float *)calloc(tot * 43, sizeof(float));
@@ -92,8 +99,8 @@ int main(int argc, char **argv) {
     }
     double s = k.secs, first = cpu[0], last = cpu[reps - 1];
     qsort(cpu, reps, sizeof(double), cmpd);
-    printf("isa %s | cpu_ms_per_chs min %.4f median %.4f | last/first %.2f | wall_ms_per_chs %.4f | channels_per_core %.0f"
-           " | %.1f min audio, %d tiles, reps %d\n", dcwn_isa(mod), cpu[0] / s, cpu[reps / 2] / s, last / first,
+    printf("isa %s%s%s | cpu_ms_per_chs min %.4f median %.4f | last/first %.2f | wall_ms_per_chs %.4f | channels_per_core %.0f"
+           " | %.1f min audio, %d tiles, reps %d\n", dcwn_isa(mod), *q8 ? " int8 " : "", q8, cpu[0] / s, cpu[reps / 2] / s, last / first,
            wall_best / s, s * 1e3 / cpu[0], s / 60, k.n, reps);
     if (wref) {
         FILE *f = fopen(wref, "wb");
@@ -119,6 +126,11 @@ int main(int argc, char **argv) {
             flip += ia != ib;
         }
         double fl = 100.0 * flip / tot;
+        if (*q8) {
+            printf("int8 vs the float reference: max |diff| %.2e, top class differs in %.3f %% of %zu frames (reported)\n",
+                   dmax, fl, tot);
+            return 0;
+        }
         printf("parity: max |diff| %.2e, top class differs in %.3f %% of %zu frames: %s\n", dmax, fl, tot,
                dmax <= 0.02 && fl <= 0.1 ? "PASS" : "FAIL");
         if (!(dmax <= 0.02 && fl <= 0.1)) return 3;

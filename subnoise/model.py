@@ -181,7 +181,8 @@ class ConformerBlock(nn.Module):
         x = x + 0.5 * self.ffn1(x)
         if isinstance(band, tuple):
             y = self.flex_attention(self.attn_norm(x), pad_mask, band[1:] if len(band) == 3 else None)
-        elif band is None and not hasattr(self, "rel_bias"):
+        elif band is None and not hasattr(self, "rel_bias") and not (getattr(self.self_attn, "fake_quant_bits", 0)
+                                                              or getattr(self.self_attn, "fake_quant_attn", 0)):
             y = self.attn_norm(x).transpose(0, 1)  # MHA is seq-first in the reference
             y, _ = self.self_attn(y, y, y, key_padding_mask=pad_mask, need_weights=False)
             y = y.transpose(0, 1)

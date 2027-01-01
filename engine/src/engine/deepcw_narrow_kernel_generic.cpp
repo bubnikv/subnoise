@@ -54,9 +54,14 @@ inline float ssqrt(float x) { return std::sqrt(x); }
 
 #define DCWN_ENCODE encode_generic
 #define DCWN_MATMUL matmul_generic
+#define DCWN_ENCODE_Q8 encode_q8_generic
 #include "deepcw_narrow_kernel.inc"
 
 size_t dcwn::work_floats(unsigned T1) {
     const size_t T1p = (T1 + 15u) & ~15u;
     return static_cast<size_t>(T1) * (3 * kD + 3 * kD) + T1p * (2 * kHeadDim + 6);
+}
+
+size_t dcwn::work_floats_q8(unsigned T1) {   // + the rows' scales [T1] and the u8 rows [T1][kFF] (4 to a float)
+    return work_floats(T1) + T1 + static_cast<size_t>(T1) * kFF / 4 + 16;
 }

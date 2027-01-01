@@ -24,10 +24,19 @@ class FusedKernel:
         L.dcwn_has_key.argtypes = [ctypes.c_void_p]
         L.dcwn_isa.restype = ctypes.c_char_p
         L.dcwn_isa.argtypes = [ctypes.c_void_p]
+        if hasattr(L, "dcwn_set_int8"):
+            L.dcwn_set_int8.restype = ctypes.c_char_p
+            L.dcwn_set_int8.argtypes = [ctypes.c_void_p, ctypes.c_int]
         err = ctypes.create_string_buffer(512)
         self.h = L.dcwn_load(str(blob).encode(), int(verify), isa.encode(), err, 512)
         if not self.h:
             raise RuntimeError(f"dcwn_load {blob}: {err.value.decode()}")
+
+    def set_int8(self, on: bool = True) -> str:
+        """int8 matrix layers (DeepcwNarrowFused::set_int8) -> the int8 encoder in use ("vnni", "generic"), "" float."""
+        if not hasattr(self.lib, "dcwn_set_int8"):
+            raise RuntimeError("this libdcwn.so has no int8 path: rebuild it (engine/kernel/build.sh)")
+        return self.lib.dcwn_set_int8(self.h, int(on)).decode()
 
     @property
     def isa(self) -> str:

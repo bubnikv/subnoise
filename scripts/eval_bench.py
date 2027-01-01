@@ -85,7 +85,12 @@ def load_model(a):
     import torch
     if a.onnx:
         from subnoise.onnx_io import load_reference_onnx
-        return load_reference_onnx(a.onnx, emulate_qdq=True)
+        m = load_reference_onnx(a.onnx, emulate_qdq=True)
+        if a.q8:                                # int8 emulation (subnoise/quant.py): 1 matrix layers, 2 + attention
+            from subnoise.quant import quantize_model_
+            from subnoise.quant import E04_Q8M_SKIP
+            quantize_model_(m, 8, 8 if a.q8 >= 2 else 0, skip=E04_Q8M_SKIP if a.q8 == 3 else ())
+        return m
     from subnoise.config import ModelConfig
     from subnoise.model import NarrowConformer
     ck = torch.load(a.ckpt, map_location="cpu")
@@ -134,6 +139,9 @@ def main():
     ap.add_argument("--blank-bias", type=float, default=0.0, help="decode-time calibration (StitchCfg blank_bias)")
     ap.add_argument("--kernel", action="store_true",
                     help="the model step in C (subnoise.eval.kernel_decoder; e04-shaped or stream-ready models)")
+    ap.add_argument("--q8", type=int, default=0, choices=(0, 1, 2, 3),
+                    help="--onnx: int8 emulation (subnoise/quant.py): 1 matrix layers W8A8, 2 also the attention products, "
+                         "3 = 2 with e04's input projection and classifier float (q8m)")
     ap.add_argument("--kernel-blob", default=None, help="a window-kernel blob (e04's) instead of --ckpt / --onnx")
     ap.add_argument("--stream", action="store_true",
                     help="no windows: each over as one stream (stream-ready models; subnoise/streaming.py)")
@@ -152,6 +160,8 @@ def main():
     sel = [i for i, c in enumerate(CONDS) if c.group in a.groups]
     jobs = [(i, s) for i in sel for s in range(max(1, round(a.overs * CONDS[i].overs_scale)))]
     pool = mp.get_context("fork").Pool(a.workers)      # before torch touches CUDA
+    if a.q8 and (a.kernel or a.kernel_blob or not a.onnx):
+        raise SystemExit("--q8 is PyTorch int8 emulation of an --onnx model (not with --kernel / --kernel-blob)")
     if a.kernel or a.kernel_blob:
         from subnoise.eval.kernel_decoder import KernelDecoder
         sc = StitchCfg(*a.stitch, gap_rule=a.gap_rule, silence_s=a.silence_s, word_gate=a.word_gate,

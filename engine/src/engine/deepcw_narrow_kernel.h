@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace dcwn {
 
@@ -46,8 +47,37 @@ struct Net {
     const float *cls_w, *cls_b;          // [64][48], [48]: columns 42.. zero
 };
 
+// int8 matrix layers (DeepcwNarrowFused::set_int8; subnoise/quant.py's W8A8 emulation): each matrix per output
+// channel symmetric, q = round(w / s) in [-127, 127], s = max |w| / 127, stored [K / 4][N][4] (four consecutive k
+// of one column together: vpdpbusd's and sdot's operand); cs[n] = 128 · Σ_k q (the correction for the
+// activations' u8 offset). Each input row is quantised the same way when used; y = Σ q_x q_w · s_x s_w + b.
+struct QMat {
+    const int8_t  *w;
+    const float   *s;
+    const int32_t *cs;
+};
+struct LayerQ8 {
+    QMat ffn1_w1, ffn1_w2, qkv, out, pwin, pwout, ffn2_w1, ffn2_w2;
+};
+struct NetQ8 {
+    QMat    proj;
+    LayerQ8 layer[kLayers];
+    QMat    cls;
+};
+
 // Scratch floats encode_*() needs for T1 encoder frames.
 size_t work_floats(unsigned T1);
+// ... and encode_q8_*(): the same plus the quantised rows [T1][128] (bytes) and their scales [T1].
+size_t work_floats_q8(unsigned T1);
+
+// encode_*() with the matrix layers in int8 (attention, depthwise conv, norms and the front end stay float):
+// generic = portable C (exact, not faster), vnni = AVX2 + AVX-VNNI (vpdpbusd). The same integers, so the two
+// agree to float rounding.
+void encode_q8_generic(const Net &net, const NetQ8 &q8, const float *feat, const float *pe, unsigned T1,
+                       float *logits, float *work);
+void encode_q8_vnni(const Net &net, const NetQ8 &q8, const float *feat, const float *pe, unsigned T1,
+                    float *logits, float *work);
+bool vnni_compiled();
 
 // feat [T1][24] (the front end's output) and pe [T1][64] (the position
 // code) -> logits [T1][48] (before the log-softmax; columns 42.. unused).
