@@ -21,7 +21,8 @@ from .stitch import StitchCfg
 
 class KernelDecoder(Decoder):
     def __init__(self, model=None, blob: str | None = None, stitch=None, kind: str | None = None,
-                 onepass: bool = False, int8: bool = False, attn8: bool = False):
+                 onepass: bool = False, int8: bool = False, attn8: bool = False, beam: int = 0,
+                 grammar: str | None = None):
         """model: a NarrowConformer (exported to a temporary blob), or blob: a window-kernel blob (e04's).
         int8 / attn8 (streaming kernel): int8 matrix layers (dcws_set_int8) / int8 attention (dcws_set_attn8);
         int8 with a window-kernel blob: its matrix layers in int8 (dcwn_set_int8)."""
@@ -50,6 +51,13 @@ class KernelDecoder(Decoder):
         if onepass and kind != "stream":
             raise ValueError("onepass needs the streaming kernel (a stream-ready conformer)")
         self.onepass = onepass
+        if (beam or grammar) and not onepass:
+            raise ValueError("the grammar beam runs in libdcwt: onepass only")
+        self.beam = beam
+        self.grammar = None
+        if grammar:
+            from ..stream_text import Grammar
+            self.grammar = Grammar(grammar)
         if (int8 or attn8) and kind != "stream":
             raise ValueError("int8 / attn8 need the streaming kernel")
         fd, self._tmp = tempfile.mkstemp(suffix=".blob")
@@ -90,7 +98,7 @@ class KernelDecoder(Decoder):
         for m, fp in zip(mags, fixed_p or [None] * len(mags)):
             f = stream_features(m, TileMaker(m, "running").running, self.fps, fixed_p=fp)      # [2, T, 3]
             lp, kl = self.k.run(np.ascontiguousarray(f.transpose(1, 0, 2)), block=64)
-            st = CStreamText(**kw)
+            st = CStreamText(beam=self.beam, grammar=self.grammar, **kw) if self.beam else CStreamText(**kw)
             out.append(st.push(lp, kl) + st.flush())
         return out
 

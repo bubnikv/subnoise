@@ -66,11 +66,13 @@ def cty_known(c: str, prefixes, exact) -> bool:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--sets", required=True)
+    ap.add_argument("--clean", type=int, default=0, help="off-contest referee cleaned by RBN consensus (scripts/rbn_clean.py)")
     ap.add_argument("--models", nargs="+", default=["rc1", "e04"])
     ap.add_argument("--dicts", default=str(DICTS))
     ap.add_argument("--roles", action="store_true", help="D: the tiers with role evidence (R1, RH, RK, RHK)")
     a = ap.parse_args()
     import spot_policy as sp
+    sp.CLEAN = a.clean
     from eval_offair import norm
     from policy_timed import raw_timed
     from role_score import roles_v2

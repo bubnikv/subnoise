@@ -148,7 +148,7 @@ def tune(x: np.ndarray, fs: int, tone, how: str = "peak", off_hz: float = 40.0) 
 
 
 def load_models(specs):
-    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,sil=S,release,kernel,onepass,int8,attn8,q8,q8a,q8m,cuda] | name=onnx:narrow.onnx (our tile decoder) |
+    """name=checkpoint.pt[@gate=G,cgate=C,wgate=W,wctx=S,spb=B,blb=B,silence,sil=S,release,kernel,onepass,int8,attn8,beam=W,gram=PATH,q8,q8a,q8m,q8v=V,cuda] | name=onnx:narrow.onnx (our tile decoder) |
     name=kernel:blob (a window-kernel blob, e04's: the C kernel) | name=deepcw:model.onnx[:mode][:L,G,S] (an external
     adapter, subnoise.eval.external: it reads the raw clip audio its own way). Option kernel: the model step in C
     (subnoise.eval.kernel_decoder: window kernel for e04-shaped models, streaming kernel for stream-ready ones)."""
@@ -172,6 +172,12 @@ def load_models(specs):
                 onepass = True
             elif o in ("int8", "attn8"):  # streaming kernel: int8 matrix layers / int8 attention (in C)
                 q8[o] = True
+                use_kernel = True
+            elif o.startswith("beam="):    # one-pass kernel: libdcwt's grammar beam of that width (docs/GRAMMAR_BEAM.md)
+                q8["beam"] = int(o[5:])
+                use_kernel = True
+            elif o.startswith("gram="):    # ... and its grammar table (scripts/build_grammar.py)
+                q8["grammar"] = o[5:]
                 use_kernel = True
             elif o.startswith("q8v="):     # a named int8 variant (subnoise/quant.e04_variant_, scripts/quant_scan.py)
                 q8["emul"] = o

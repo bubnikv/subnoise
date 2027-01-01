@@ -48,9 +48,11 @@ def raw_timed(sl, model):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--sets", required=True)
+    ap.add_argument("--clean", type=int, default=0, help="off-contest referee cleaned by RBN consensus (scripts/rbn_clean.py)")
     ap.add_argument("--sign", nargs=2, action="append", default=[], metavar=("A", "B"))
     a = ap.parse_args()
     import spot_policy as sp
+    sp.CLEAN = a.clean
     from role_score import sign_p
     dirs = sorted(d for s in a.sets.split(",") for d in SK.glob(f"{s}_*") if d.is_dir() and (d / "decodes.jsonl").exists())
     onair = sp.OnAir()

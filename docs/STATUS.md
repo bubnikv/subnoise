@@ -6,7 +6,33 @@ posteriors), **M2** DX / contest operator assist, **M3** annotation model (self-
 record of 2026-12-25 is docs/SESSION_2026-12-25.md. Direction since 26 Dec: docs/TEACHER_PLAN.md (broad synthetic
 data, a large full-context teacher, distillation on unlabeled real air; call labels and station lists parked).
 
-**31 Dec 2026 (newest; pre-registrations and verdicts in runs/offair/*_preregistered.txt, local).**
+**1 Jan 2027 (newest; pre-registrations in runs/offair and runs/skimmer *_preregistered.txt, local).**
+- **Log referee for contests** (scripts/logref_score.py): a station counts as running where >= 3 CQ WW loggers logged
+  it within +-0.5 kHz of their median in +-120 s, and our detector saw a line within 0.15 kHz. 21 contest slices,
+  4,324 runners: RC1 65.1 %, e04 63.8 % (only RC1 110 / only e04 56, p = 3e-5), CW Skimmer 23.9 % (its 10-minute
+  re-spot interval understates it). The CW Skimmer referee confirms only what it read itself: there both tie.
+- **mr96** (rc1t1 recipe): validation 3.03 / 3.24 vs d96 3.52 / 3.63, test 2.07 / 2.19 vs 2.25 / 2.45, bench +0.5 dB,
+  int8 +0.00; contest replay level with d96 so far (13 slices: 20 / 12, p = 0.22). Retrained on RC1's recipe
+  (q7_mr96_rc1, 2 seeds). d128 rejected (validation -0.12 against the -0.3 bar). mr128, mr5: evals pending.
+- **Spot policies:** tiered dictionaries (P1: unknown calls need 3 reads) cut contest false + bust spots 37-43 % at
+  -0.1 recall but only 3-6 % off-contest: fails its bar, confirmation on fresh slices (s5) running. Role evidence RHK
+  (CQ / DE evidence plus known call) adopted off-contest: bad spots 447 -> 140 / h at recall 42.3 %.
+- **Weak stations:** off-contest RC1 ahead at referee SNR 10-20 dB (18 / 1, p 8e-5); contest tie per SNR bin.
+- **Grammar beam in libdcwt** (docs/GRAMMAR_BEAM.md, tests/test_grammar_beam.py): token-passing beam over word
+  classes with dictionary and track-memory priors; boundary-only (changes spaces, never letters); width 1 = greedy
+  exactly. Synthetic tuning: changes 10-20 % of transmissions (torn calls joined, glued words split), found and false
+  spots identical to greedy. Off-air CER (M2 text): worse, validation +0.47, test +0.55 points (letters identical):
+  NONWORD is scored per word, so the beam joins fragments the sender spaced ("N G" -> "NG"); needs a fix round.
+- **Off-contest referee cleaned by RBN consensus** (scripts/rbn_clean.py, --clean 2): 1238 -> 1062 referee calls,
+  the removed ones read by no decoder; rc1 timed recall 42.4 -> 49.3 %, e04 40.2 -> 46.8 %; no verdict flips.
+- **Temperature for Dan's extractor** (scripts/calib_temp.py): RC1 T = 1.6, mr96 T = 1.8 bring err@0.9 to e04's
+  level while more characters stay above 0.9 (68-76 % vs e04 59 %).
+- **e04 int8:** exact emulation q8 / q8a / q8m +0.11-0.13 / +0.08 (validation), +0.13 / +0.10 (test): q8m fails the
+  +0.10 bar by 0.002; the C kernel (AVX-VNNI) reproduces it (7.0 -> 7.1 % test) at 1.16x speed on an E-core.
+  Round C (asymmetric activations, SmoothQuant folded into the LayerNorms, a per-group scan) queued.
+- **Licence:** engine/kernel/stream (the streaming kernel, bindings, .dcws weights) MIT; SDRIAK's dcwn stays GPL.
+
+**31 Dec 2026 (pre-registrations and verdicts in runs/offair/*_preregistered.txt, local).**
 - **Release candidate: RC1** (q7_m1b_rc1, online KD from teacher v2). rc1t1 (teacher v1 + --kd-skip-special + EMA)
   passed bench and clips but failed the contest replay: only rc1t1 24 vs only RC1 61 calls (p = 7e-5).
 - **Lead: mr96** (d96, 4 layers at rates 1,2,2,1; cost = d96, int8 exact). Seed 1, one-pass release, validation

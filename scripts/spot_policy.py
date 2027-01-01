@@ -34,6 +34,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 CQ = Path("/mnt/data/subnoise/derived/cqww")
 
 
+CLEAN = 0    # > 0: the off-contest referee cleaned by RBN consensus with that many spotters (scripts/rbn_clean.py)
+
+
 def load_slice(d: Path):
     from ok1hra_spots import find_piece, meta, slice_references
     head = (d / "summary.md").read_text().splitlines()[0]
@@ -42,6 +45,9 @@ def load_slice(d: Path):
     mt = meta(Path(str(find_piece(piece)) + ".meta"))
     T0, T1 = mt["start"] + a, mt["start"] + b
     refs = slice_references(mt, T0, T1)       # outside the feeds' days: the RBN archive (European spotters = skim)
+    if CLEAN:
+        from rbn_clean import clean_refs
+        refs = clean_refs(refs, mt, T0, T1, CLEAN)
     skim, rbn, iono = refs["skim"], refs["rbn"], refs["iono"]
     recs = [json.loads(l) for l in open(d / "decodes.jsonl")]
     return dict(name=d.name, piece=piece, T0=T0, T1=T1, skim=skim, ref=skim + rbn, recs=recs,
