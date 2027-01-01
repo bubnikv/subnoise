@@ -173,6 +173,8 @@ def load_models(specs):
             elif o in ("int8", "attn8"):  # streaming kernel: int8 matrix layers / int8 attention (in C)
                 q8[o] = True
                 use_kernel = True
+            elif o.startswith("q8v="):     # a named int8 variant (subnoise/quant.e04_variant_, scripts/quant_scan.py)
+                q8["emul"] = o
             elif o in ("q8", "q8a", "q8m"):  # int8 emulation (subnoise/quant.py) of a PyTorch-decoded model, e.g. e04's ONNX:
                 q8["emul"] = o                # q8 matrix layers W8A8, q8a + attention products, q8m = q8a with e04's
                                               # input projection and classifier float
@@ -216,7 +218,13 @@ def load_models(specs):
         if q8.get("emul"):
             from subnoise.quant import quantize_model_
             from subnoise.quant import E04_Q8M_SKIP
-            quantize_model_(m, 8, 0 if q8["emul"] == "q8" else 8, skip=E04_Q8M_SKIP if q8["emul"] == "q8m" else ())
+            if q8["emul"].startswith("q8v="):
+                import torch
+                from subnoise.quant import e04_variant_
+                cal = Path("runs/offair/e04int8_calib.pt")
+                e04_variant_(m, q8["emul"][4:], torch.load(cal, weights_only=True) if cal.exists() else None)
+            else:
+                quantize_model_(m, 8, 0 if q8["emul"] == "q8" else 8, skip=E04_Q8M_SKIP if q8["emul"] == "q8m" else ())
         out[name] = Decoder(m.eval(), device=device, stitch=StitchCfg(**kw), stream=onepass)
     return out
 

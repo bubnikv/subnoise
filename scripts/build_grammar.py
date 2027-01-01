@@ -32,9 +32,67 @@ def load_scp(path: Path) -> set[str]:
         return {l.strip().upper() for l in f if l.strip() and l[0] not in "#!"}
 
 
+GLUED_MARKERS = ("CQCQ", "CQCQCQ", "CQDE", "CQCQDE", "CQCQCQDE", "CQDX", "CQTEST", "TESTDE", "CQPOTA", "CQSOTA",
+                 "CQWWFF", "CQSKCC", "CQCWT", "CQFD", "CQNA", "CQSS", "QRZDE", "TUDE", "DEDE")
+SHORT_OK = {"OM", "UR", "HR", "ES", "FB", "GM", "GE", "GA", "GN", "CU", "VY", "WX", "OP", "DR", "OK", "SN", "NW",
+            "AL", "ED", "JO", "BO", "CY", "DX", "HI", "QRP", "AGE"}
+
+
+def _word_ok(w: str) -> bool:
+    import re
+    from eval_falsetext import CALL_RE
+    return bool(re.fullmatch(r"[A-Z]{2,12}", w)) and not CALL_RE.match(w) and (len(w) >= 3 or w in SHORT_OK)
+
+
+def step2_words(corpus: Path):
+    """Names (SKCC, CWops rosters; N1MM call histories' Name column), towns (SKCC; the corpus's words after QTH / NR),
+    frequent multi-letter corpus words, glued CQ markers. -> (proc set, word set, info)."""
+    import collections
+    import csv
+    import json
+    names, towns = collections.Counter(), collections.Counter()
+    with open(DICTS / "skcc/skccdata.txt", errors="replace") as f:
+        for r in csv.DictReader(f, delimiter="|"):
+            names[(r.get("NAME") or "").strip().upper()] += 1
+            towns[(r.get("QTH") or "").strip().upper()] += 1
+    rows = list(csv.reader(open(DICTS / "cwops/roster.csv", errors="replace")))
+    hi = next((i for i, r in enumerate(rows) if "Callsign" in r), None)
+    if hi is not None:
+        ni = next((j for j, c in enumerate(rows[hi]) if c.strip().lower().startswith("first")), None)
+        for r in rows[hi + 1:]:
+            if ni is not None and ni < len(r):
+                names[r[ni].strip().upper()] += 1
+    for fp in (DICTS / "n1mm_callhistory/files").glob("*.txt"):
+        cols = None
+        for l in open(fp, errors="replace"):
+            if l.startswith("!!Order!!"):
+                cols = [c.strip().lower() for c in l.strip().split(",")]
+                continue
+            if l.startswith("#") or cols is None or "name" not in cols:
+                continue
+            f = l.rstrip("\n").split(",")
+            k = cols.index("name")
+            if k < len(f):
+                names[f[k].strip().upper()] += 1
+    corpus_words = collections.Counter()
+    if corpus.exists():
+        st = json.loads(corpus.read_text())
+        for w, n in st.get("top_other", []):
+            corpus_words[w] = n
+        for ctx, tgt in (("OP", names), ("NAME", names), ("QTH", towns), ("NR", towns)):
+            for w, n in st.get("after", {}).get(ctx, []):
+                tgt[w] += 10 * n                               # heard on the air in that context
+    nm = {w for w, n in names.items() if n >= 2 and _word_ok(w)}
+    tw = {w for w, n in towns.items() if n >= 2 and _word_ok(w)}
+    cw = {w for w, n in corpus_words.items() if n >= 20 and _word_ok(w) and len(w) >= 3}
+    info = f"names {len(nm)}, towns {len(tw)}, corpus words {len(cw)}"
+    return set(GLUED_MARKERS), nm | tw | cw, info
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--step", type=int, default=1, choices=(1,))
+    ap.add_argument("--step", type=int, default=1, choices=(1, 2))
+    ap.add_argument("--corpus", default="/mnt/data/subnoise/derived/grammar/corpus/corpus_stats.json")
     ap.add_argument("--lw", type=float, default=1.0, help="grammar weight (class bigram)")
     ap.add_argument("--lb", type=float, default=0.0, help="per-word boundary bonus (nats)")
     ap.add_argument("--nonword", type=float, default=-4.0, help="log-score of a NONWORD (before lw)")
@@ -51,6 +109,11 @@ def main():
     for x in classes:
         lines.append(f"bigram {x} NONWORD {a.nonword}")
     lines += [f"proc {w}" for w in PROC] + [f"word {w}" for w in WORDS]
+    if a.step >= 2:
+        proc2, words2, info = step2_words(Path(a.corpus))
+        lines += [f"proc {w}" for w in sorted(proc2 - set(PROC))]
+        lines += [f"word {w}" for w in sorted(words2 - set(WORDS) - set(PROC) - proc2)]
+        lines[0] += " | " + info
     if a.dicts:
         lines += [f"tier A {a.tier_a}", f"tier B {a.tier_b}"]
         A = load_scp(DICTS / "master_scp/MASTER.SCP")

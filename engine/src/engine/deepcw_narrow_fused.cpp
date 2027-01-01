@@ -631,11 +631,17 @@ void DeepcwNarrowFused::set_int8(int mode) {
                 cs[n] = 128 * sum;
             }
             *m.q = dcwn::QMat{ q, sc, cs };
+            if (m.q == &m_q8.proj) m_q8_proj = *m.q;
+            if (m.q == &m_q8.cls) m_q8_cls = *m.q;
             ow += static_cast<size_t>(m.K) * m.N;
             oc += m.N;
         }
     }
     m_int8 = mode ? 1 : 0;
+    if (mode) {                                        // 2 (q8m): the input projection and the classifier stay float
+        m_q8.proj = mode == 2 ? dcwn::QMat{} : m_q8_proj;
+        m_q8.cls = mode == 2 ? dcwn::QMat{} : m_q8_cls;
+    }
 }
 
 const char *DeepcwNarrowFused::int8_isa() const {

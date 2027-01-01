@@ -500,6 +500,8 @@ static int report_shape(const char *w) {       /* 5NN, 599, ENN, 579 ...: RST / 
     return strchr("12345E", w[0]) && (isD(w[1]) || w[1] == 'N') && (isD(w[2]) || w[2] == 'N') && w[1] != '0';
 }
 
+static int cut_number(const char *w);
+
 /* can the open word still become a call ([pre/]core[/suf], core = (L|LL|LD|DL) D{1,4} L{1,4})? A '/' keeps it open. */
 static int call_viable(const char *w) {
     if (strchr(w, '/')) return 1;
@@ -528,9 +530,20 @@ static int call_viable(const char *w) {
 /* the open word can still close as something other than NONWORD */
 static int word_viable(const dcwg *g, const char *w) {
     if (!*w) return 1;
-    if (set_get(&g->wpre, w) >= 0 || call_viable(w) || all_digits(w)) return 1;
+    if (set_get(&g->wpre, w) >= 0 || call_viable(w) || all_digits(w) || cut_number(w)) return 1;
     const int n = (int)strlen(w);                    /* a report's prefix: 5, 5N, 59 ... */
     return n <= 3 && strchr("12345E", w[0]) && (n < 2 || isD(w[1]) || w[1] == 'N') && (n < 3 || isD(w[2]) || w[2] == 'N');
+}
+
+/* a cut number: serials and zones sent with T / O for 0, A for 1, N for 9, E for 5 ("T12", "A223", "2N"): 1-5
+ * characters of those and digits, at least one digit (so "TEE" or "NE" stay words or non-words) */
+static int cut_number(const char *w) {
+    int n = 0, dig = 0;
+    for (; w[n]; n++) {
+        if (isD(w[n])) dig = 1;
+        else if (!strchr("TOANE", w[n])) return 0;
+    }
+    return dig && n >= 1 && n <= 5;
 }
 
 static int classify(const dcwg *g, const char *w) {
@@ -539,6 +552,7 @@ static int classify(const dcwg *g, const char *w) {
     if (report_shape(w)) return GC_REPORT;
     if (all_digits(w)) return GC_NUM;
     if (call_shape(w)) return GC_CALL;
+    if (cut_number(w)) return GC_NUM;
     return GC_NONWORD;
 }
 

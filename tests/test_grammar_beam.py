@@ -81,6 +81,9 @@ def test_word_classes(tmp_path):
     assert g.word_class("CQ") == "PROC"
     assert g.word_class("5NN") == "REPORT"
     assert g.word_class("14") == "NUM"
+    for w in ("T12", "A223", "2N", "5T"):                 # cut numbers (T/O 0, A 1, N 9, E 5)
+        assert g.word_class(w) == "NUM"
+    assert g.word_class("TEE") == "NONWORD"
     for w in ("CQOK1ABC", "OK1ABCTEST", "UA0AXXTEST"):
         assert g.word_class(w) == "NONWORD"
 

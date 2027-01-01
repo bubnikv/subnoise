@@ -293,10 +293,13 @@ void gemm_q8(const float *X, unsigned ldx, unsigned M, unsigned K, const QMat &W
 template <int E, bool Q>
 inline void mm(const float *X, unsigned ldx, unsigned M, unsigned K, const float *W, const QMat *WQ, unsigned N,
                const float *bias, float *Y, unsigned ldy, float scale, Q8Rows q) {
-    if constexpr (Q)
-        gemm_q8<E>(X, ldx, M, K, *WQ, N, bias, Y, ldy, scale, q);
-    else
-        gemm<E>(X, ldx, M, K, W, N, bias, Y, ldy, scale);
+    if constexpr (Q) {
+        if (WQ && WQ->w) {
+            gemm_q8<E>(X, ldx, M, K, *WQ, N, bias, Y, ldy, scale, q);
+            return;
+        }
+    }
+    gemm<E>(X, ldx, M, K, W, N, bias, Y, ldy, scale);       // float (and int8 mode's float layers: QMat w nullptr)
 }
 
 // LayerNormalization over the 64 channels of each row: the mean, the

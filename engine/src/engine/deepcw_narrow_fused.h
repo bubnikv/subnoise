@@ -62,7 +62,8 @@ public:
     void run(const float *tile, unsigned T, float *logp, Isa isa = Isa::kAuto, float *key = nullptr) const;
     bool has_key() const { return m_has_key; }
 
-    // int8 matrix layers (subnoise/quant.py's W8A8; deepcw_narrow_kernel.h QMat): 0 float (the default), 1 int8.
+    // int8 matrix layers (subnoise/quant.py's W8A8; deepcw_narrow_kernel.h QMat): 0 float (the default), 1 int8,
+    // 2 int8 with the input projection and the classifier float (q8m).
     // The weights are quantised on the first call. Set it before run() is called from other threads. int8 runs
     // on AVX-VNNI where the CPU has it and the float encoder in use is avx2, else the portable C one (the same
     // integers; exact, not faster).
@@ -102,6 +103,7 @@ private:
     static constexpr unsigned kKeyColumn = 42;        // the first of the 6 padding columns
     int                  m_int8 = 0;
     dcwn::NetQ8          m_q8{};
+    dcwn::QMat           m_q8_proj{}, m_q8_cls{};     // the quantised input projection / classifier (mode 1 uses them)
     std::vector<int8_t>  m_q8w;                      // the int8 matrices, [K / 4][N][4] each
     std::vector<float>   m_q8s;                      // their per-column scales
     std::vector<int32_t> m_q8cs;                     // 128 · Σ_k q per column
